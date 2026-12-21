@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -24,6 +24,7 @@ from unifi_access_intercom import (
     RING_WEBHOOK_EVENTS,
     AccessEvent,
     AccessMethods,
+    ClientStats,
     EmergencyStatus,
     LockRule,
     Topology,
@@ -106,6 +107,19 @@ def recorded_topology() -> Topology:
 
 
 @pytest.fixture(autouse=True)
+def no_reported_calls(caplog: pytest.LogCaptureFixture) -> Generator[None]:
+    """Fail a test when Home Assistant reports a deprecated or blocking call."""
+    yield
+    reported = [
+        record.getMessage()
+        for phase in ("setup", "call")
+        for record in caplog.get_records(phase)
+        if record.name in {"homeassistant.helpers.frame", "homeassistant.util.loop"}
+    ]
+    assert not reported
+
+
+@pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
     """Let HA load the integration from custom_components."""
 
@@ -132,6 +146,10 @@ class FakeEventStream:
         self.running = False
         self.cancelled = False
         self.runs = 0
+        self.connects = 0
+        self.frames = 0
+        self.unreadable = 0
+        self.last_frame_at: datetime | None = None
         self._ran = asyncio.Condition()
 
     async def reached(self, runs: int) -> None:
@@ -155,6 +173,7 @@ class FakeEventStream:
             raise
 
     def push(self, event: AccessEvent) -> None:
+        self.frames += 1
         self.on_event(event)
 
     def set_connected(self, connected: bool) -> None:  # noqa: FBT001
@@ -209,6 +228,7 @@ async def _updated_endpoint(
 def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     """Replace the library client everywhere the integration creates one."""
     client = MagicMock()
+    client.stats = ClientStats()
     client.get_topology = AsyncMock(return_value=recorded_topology())
     client.missing_permissions = AsyncMock(return_value=set())
     client.get_static = AsyncMock(return_value=THUMBNAIL)

@@ -129,11 +129,8 @@ def _door(
     """Resolve a Door device to its coordinator, Door id and Intercom id."""
     device = dr.async_get(hass).async_get(device_id)
     ids = [i for d, i in device.identifiers if d == DOMAIN] if device else []
-    for entry_id in device.config_entries if device else ():
-        entry = hass.config_entries.async_get_entry(entry_id)
-        if entry is None or entry.domain != DOMAIN:
-            continue
-        coordinator = _coordinator(hass, entry_id)
+    if device is not None and ids:
+        coordinator = _coordinator(hass, device.config_entry_id)
         topology = coordinator.data
         for door in topology.doors:
             if door.id in ids and (intercom := topology.intercom_of(door)):

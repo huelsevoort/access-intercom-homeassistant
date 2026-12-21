@@ -90,7 +90,8 @@ class StaleDevices:
     with it the entities and the owner's settings on them) goes: one odd
     answer, such as an Intercom briefly without its location, removes
     nothing. A Topology without any Intercom counts as a hiccup outright.
-    Call targets sync on their own.
+    Call targets sync on their own, and a HomeKit doorbell's device belongs to
+    its subentry: the controller knows nothing of it.
     """
 
     def __init__(
@@ -111,15 +112,13 @@ class StaleDevices:
         registry = dr.async_get(self._hass)
         missing: dict[str, datetime] = {}
         for device in dr.async_entries_for_config_entry(registry, self._entry.entry_id):
-            if device.model == CALL_TARGET_MODEL:
+            if device.model == CALL_TARGET_MODEL or device.config_subentry_id:
                 continue
             if {i for d, i in device.identifiers if d == DOMAIN} & current:
                 continue
             since = self._missing_since.get(device.id, now)
             if now - since >= STALE_AFTER:
-                registry.async_update_device(
-                    device.id, remove_config_entry_id=self._entry.entry_id
-                )
+                registry.async_remove_device(device.id)
             else:
                 missing[device.id] = since
         self._missing_since = missing
@@ -173,6 +172,22 @@ def async_add_tracked_entities(
 
 
 @callback
+def async_known_call_targets(
+    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
+) -> dict[str, str]:
+    """Return the names of the Call targets that have a device, by id."""
+    return {
+        identifier: device.name or ""
+        for device in dr.async_entries_for_config_entry(
+            dr.async_get(hass), entry.entry_id
+        )
+        if device.model == CALL_TARGET_MODEL
+        for domain, identifier in device.identifiers
+        if domain == DOMAIN
+    }
+
+
+@callback
 def async_sync_call_target_devices(
     hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
 ) -> None:
@@ -202,9 +217,7 @@ def async_sync_call_target_devices(
             continue
         ids = {i for d, i in device.identifiers if d == DOMAIN}
         if not ids & coordinator.call_targets.keys():
-            registry.async_update_device(
-                device.id, remove_config_entry_id=entry.entry_id
-            )
+            registry.async_remove_device(device.id)
 
 
 class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator]):

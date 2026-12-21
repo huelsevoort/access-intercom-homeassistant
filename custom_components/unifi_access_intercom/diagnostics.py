@@ -125,6 +125,7 @@ async def async_get_config_entry_diagnostics(
         "connection_losses": coordinator.connection_losses,
         "token_rejections": coordinator.token_rejections,
         "last_update_success": coordinator.last_update_success,
+        "traffic": _plain(coordinator.traffic()),
         "rings": {
             # Library errors can quote the controller's address.
             "webhook_error": (

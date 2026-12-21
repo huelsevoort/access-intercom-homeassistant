@@ -41,6 +41,7 @@ from homeassistant.helpers.dispatcher import (
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.util import dt as dt_util
+from pyhap.loader import get_loader
 from unifi_access_intercom import AccessLogEntry, Device, Door, UnifiAccessError
 
 from .config_flow import InvalidStreamError, normalize_stream_url
@@ -498,6 +499,7 @@ class HomeKitDoorbells:
             async_zeroconf_instance=await zeroconf.async_get_async_instance(self.hass),
             zeroconf_server=f"{DOMAIN}-{subentry_id}-hap.local.",
             prebuffer=self._prebuffer,
+            loader=await self.hass.async_add_executor_job(get_loader),
         )
         await self.hass.async_add_executor_job(server.setup)
         try:
