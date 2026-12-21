@@ -82,13 +82,13 @@ def cmd_tone(args: argparse.Namespace) -> int:
                 ["say", "-v", args.voice, "-o", str(speech), args.text], check=True
             )
             sources += ["-i", str(speech)]
-            filt = "[0:a][1:a]concat=n=2:v=0:a=1[a]"
+            filt = "[0:a][1:a]concat=n=2:v=0:a=1,arealtime[a]"
         else:
-            filt = "[0:a]anull[a]"
+            filt = "[0:a]arealtime[a]"
         # --encode-rate 24000 mimics what iOS sends (Opus 24 kHz), i.e. the
         # passthrough path; RTP for Opus always runs on a 48 kHz clock.
         cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "warning", "-re", *sources,
+            "ffmpeg", "-hide_banner", "-loglevel", "warning", *sources,
             "-filter_complex", filt, "-map", "[a]",
             "-c:a", "libopus", "-application", "voip", "-ac", "1",
             "-ar", str(args.encode_rate), "-b:a", "32k", "-frame_duration", "20",
