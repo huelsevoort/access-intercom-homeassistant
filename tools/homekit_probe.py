@@ -164,6 +164,15 @@ def cmd_tone(args: argparse.Namespace) -> int:
 # -------------------------------------------------------------- doorbell ---
 
 
+def _tlv_int(value: object, default: int) -> int:
+    """HAP-python hands some stream values over as raw little-endian bytes."""
+    if value is None:
+        return default
+    if isinstance(value, (bytes, bytearray)):
+        return int.from_bytes(value, "little")
+    return int(value)  # type: ignore[call-overload]
+
+
 class TalkbackForwarder:
     """Re-packetize HomeKit's Opus payloads into the Protect talkback session."""
 
@@ -407,6 +416,7 @@ def build_doorbell(args: argparse.Namespace):
                 c.get("a_packet_time"),
             )
             srtp = "AES_CM_128_HMAC_SHA1_80"
+            mtu = _tlv_int(c.get("v_max_mtu"), 1378)
             cmd = [
                 "ffmpeg",
                 "-hide_banner",
@@ -431,7 +441,7 @@ def build_doorbell(args: argparse.Namespace):
                 c["v_srtp_key"],
                 (
                     f"srtp://{c['address']}:{c['v_port']}?rtcpport={c['v_port']}"
-                    f"&localrtcpport={c['v_port']}&pkt_size={c.get('v_max_mtu', 1378)}"
+                    f"&localrtcpport={c['v_port']}&pkt_size={mtu}"
                 ),
                 "-map",
                 "0:a:0",
