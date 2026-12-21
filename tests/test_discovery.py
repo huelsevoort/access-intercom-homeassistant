@@ -187,6 +187,7 @@ async def test_router_is_preselected(
     flow_id = result["flow_id"]
     await hass.config_entries.flow.async_configure(flow_id, USER_INPUT)
     result = await hass.config_entries.flow.async_configure(flow_id, {})
+    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["result"].unique_id == MAC
 
@@ -257,6 +258,7 @@ async def test_discovered_console_needs_only_the_token(
     result = await hass.config_entries.flow.async_configure(flow_id, TOKEN_INPUT)
     assert result["step_id"] == "camera"
     result = await hass.config_entries.flow.async_configure(flow_id, {})
+    await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"] == USER_INPUT
     assert result["result"].unique_id == MAC
@@ -350,5 +352,6 @@ async def test_reconfigure_without_an_answer_keeps_the_mac(
     entry.add_to_hass(hass)
     result = await entry.start_reconfigure_flow(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"
     assert entry.unique_id == MAC
