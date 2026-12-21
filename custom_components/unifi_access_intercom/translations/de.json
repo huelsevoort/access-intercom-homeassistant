@@ -277,7 +277,7 @@
     },
     "homekit_port": {
       "title": "HomeKit-Türklingel {name} läuft nicht: Port belegt",
-      "description": "Ein anderes Programm auf diesem Gerät benutzt Port {port}, deshalb kann die HomeKit-Türklingel {name} nicht starten. Die Integration versucht es von selbst erneut.\n\nBeende das andere Programm oder gib der Türklingel in ihren Einstellungen einen anderen Port."
+      "description": "Ein anderes Programm auf diesem Gerät benutzt Port {port}, deshalb kann die HomeKit-Türklingel {name} nicht starten. Die Integration versucht es von selbst erneut.\n\nBeende das andere Programm oder lass es einen anderen Port benutzen. Wenn du nicht auf den nächsten Versuch warten willst, lade die Integration neu."
     }
   },
   "selector": {

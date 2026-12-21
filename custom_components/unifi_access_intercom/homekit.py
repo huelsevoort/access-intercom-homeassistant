@@ -460,7 +460,7 @@ class HomeKitDoorbells:
                 "answers",
                 err,
             )
-        self._note(f"Protect API failed: {err}")
+        self._note(f"Protect API failed: {err.kind}")
         self.protect_error = type(err).__name__
         self._protect_failures += 1
         if (
@@ -549,6 +549,9 @@ class HomeKitDoorbells:
             return
         self._clear_port_issues(subentry_id)
         self.doorbells[subentry_id] = Doorbell(subentry, server)
+        # Hubs reconnect while the start still waits for mDNS.
+        if address := server.accessory.status.last_controller_address:
+            self._handle_controller(subentry_id, address)
         self._handle_pairing(subentry_id, paired=server.paired)
         if failures:
             self._note("HomeKit doorbell started late")

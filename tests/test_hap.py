@@ -37,7 +37,6 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     live_args,
     motion_args,
     recording_args,
-    redact,
     snapshot_args,
     tlv_int,
     url_host,
@@ -53,6 +52,7 @@ from custom_components.unifi_access_intercom.hap.prebuffer import (
 )
 from custom_components.unifi_access_intercom.hap.pull import Pull
 from custom_components.unifi_access_intercom.hap.recorder import IntercomRecorder
+from custom_components.unifi_access_intercom.hap.redact import redact
 from custom_components.unifi_access_intercom.hap.talkback import (
     TalkbackForwarder,
     rtp_header,
@@ -168,6 +168,47 @@ def test_controller_address_must_be_an_ip() -> None:
 def test_redact_hides_stream_keys() -> None:
     text = f"Error opening input file {HIGH}?enableSrtp: srtp://192.0.2.5:1 failed"
     assert redact(text) == "Error opening input file rtsps://... srtp://... failed"
+
+
+@pytest.mark.parametrize(
+    ("text", "clean"),
+    [
+        # ffmpeg, aiohttp and the resolver as they really put it.
+        (
+            (
+                "[tcp @ 0x55e43c450f40] Connection to tcp://192.0.2.1:7441?timeout=0 "
+                "failed: Connection refused"
+            ),
+            "[tcp @ 0x55e43c450f40] Connection to tcp://... failed: Connection refused",
+        ),
+        (
+            "Failed to resolve hostname console.home: Name or service not known",
+            "Failed to resolve hostname <address>: Name or service not known",
+        ),
+        (
+            "getaddrinfo(console.home, 5000): Name or service not known",
+            "getaddrinfo(<address>, 5000): Name or service not known",
+        ),
+        (
+            (
+                "Cannot connect to host console.home:443 ssl:default "
+                "[Connect call failed ('192.0.2.1', 443)]"
+            ),
+            (
+                "Cannot connect to host <address> ssl:default "
+                "[Connect call failed ('<address>', 443)]"
+            ),
+        ),
+        ("no route to 192.0.2.1:443.", "no route to <address>."),
+        ("[2001:db8::1]:443 and ::1", "[<address>]:443 and <address>"),
+        ("aa:bb:cc:dd:ee:ff or AA-BB-CC-DD-EE-FF", "<address> or <address>"),
+        # No addresses: these stay.
+        ("at 23:15:12, v1.2.3.45, 1280x720@30", "at 23:15:12, v1.2.3.45, 1280x720@30"),
+        ("Ring while no Home hub listens", "Ring while no Home hub listens"),
+    ],
+)
+def test_redact_hides_addresses(text: str, clean: str) -> None:
+    assert redact(text) == clean
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")

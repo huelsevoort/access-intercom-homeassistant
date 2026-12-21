@@ -21,6 +21,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
 from .const import DOMAIN
+from .hap.redact import redact
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,7 +37,11 @@ class Journal:
         self._events: collections.deque[str] = collections.deque(maxlen=size)
 
     def add(self, area: str, text: str) -> None:
-        """Note an event; ``text`` must not hold personal data or secrets."""
+        """Note an event; ``text`` must not hold personal data or secrets.
+
+        Addresses are taken out in case an error quotes one.
+        """
+        text = redact(text)
         _LOGGER.debug("[%s] %s", area, text)
         stamp = dt_util.now().isoformat(timespec="seconds")
         self._events.append(f"{stamp} [{area}] {text}")

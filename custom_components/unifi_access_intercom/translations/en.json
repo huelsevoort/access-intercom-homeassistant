@@ -277,7 +277,7 @@
     },
     "homekit_port": {
       "title": "HomeKit doorbell {name} is not running: port in use",
-      "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or give the doorbell another port in its settings."
+      "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or let it use another port. If you do not want to wait for the next try, reload the integration."
     }
   },
   "selector": {
