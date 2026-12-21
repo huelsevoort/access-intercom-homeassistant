@@ -101,6 +101,26 @@
           }
         }
       }
+    },
+    "select": {
+      "lock_rule": {
+        "name": "Lock rule",
+        "state": {
+          "schedule": "Schedule",
+          "keep_unlock": "Keep unlocked",
+          "keep_lock": "Keep locked",
+          "lock_now": "Lock now",
+          "custom": "Unlocked for a while"
+        }
+      }
+    },
+    "switch": {
+      "evacuation": {
+        "name": "Evacuation"
+      },
+      "lockdown": {
+        "name": "Lockdown"
+      }
     }
   },
   "exceptions": {
@@ -118,6 +138,15 @@
     },
     "lock_not_supported": {
       "message": "The controller locks the Door again by itself. To keep it locked, set its lock rule instead."
+    },
+    "interval_required": {
+      "message": "A custom lock rule needs an interval in minutes; the other rules take none."
+    },
+    "lock_rule_failed": {
+      "message": "Could not set the lock rule: {error}"
+    },
+    "emergency_failed": {
+      "message": "Could not change the emergency mode: {error}"
     }
   },
   "issues": {
@@ -132,6 +161,33 @@
     "webhook_signature": {
       "title": "Rings arrive late: webhook signature rejected",
       "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nReload the integration to register the webhook again. If this notice comes back, please open an issue: the controller may sign deliveries differently than expected."
+    }
+  },
+  "selector": {
+    "lock_rule_type": {
+      "options": {
+        "keep_unlock": "Keep unlocked",
+        "keep_lock": "Keep locked",
+        "custom": "Unlock for an interval",
+        "reset": "Back to schedule",
+        "lock_early": "Lock now"
+      }
+    }
+  },
+  "services": {
+    "set_lock_rule": {
+      "name": "Set lock rule",
+      "description": "Holds the Door unlocked or locked, unlocks it for a number of minutes, locks it early, or returns it to its schedule.",
+      "fields": {
+        "rule": {
+          "name": "Rule",
+          "description": "What the Door should do."
+        },
+        "interval": {
+          "name": "Interval",
+          "description": "Minutes to stay unlocked; only for \"Unlock for an interval\"."
+        }
+      }
     }
   }
 }

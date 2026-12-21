@@ -101,6 +101,26 @@
           }
         }
       }
+    },
+    "select": {
+      "lock_rule": {
+        "name": "Sperrregel",
+        "state": {
+          "schedule": "Zeitplan",
+          "keep_unlock": "Entriegelt halten",
+          "keep_lock": "Verriegelt halten",
+          "lock_now": "Jetzt verriegeln",
+          "custom": "Zeitweise entriegelt"
+        }
+      }
+    },
+    "switch": {
+      "evacuation": {
+        "name": "Evakuierung"
+      },
+      "lockdown": {
+        "name": "Abriegelung"
+      }
     }
   },
   "exceptions": {
@@ -118,6 +138,15 @@
     },
     "lock_not_supported": {
       "message": "Der Controller verriegelt die Tür von selbst wieder. Um sie verriegelt zu halten, setze stattdessen ihre Sperrregel."
+    },
+    "interval_required": {
+      "message": "Eine benutzerdefinierte Sperrregel braucht eine Dauer in Minuten, die anderen Regeln keine."
+    },
+    "lock_rule_failed": {
+      "message": "Die Sperrregel konnte nicht gesetzt werden: {error}"
+    },
+    "emergency_failed": {
+      "message": "Der Notfallmodus konnte nicht geändert werden: {error}"
     }
   },
   "issues": {
@@ -132,6 +161,33 @@
     "webhook_signature": {
       "title": "Klingeln kommt verspätet: Webhook-Signatur abgelehnt",
       "description": "Der Controller {host} stellt Webhooks zu, aber ihre Signatur stimmte nicht. Sie wurden abgelehnt, und Klingeln kam stattdessen einige Sekunden später aus dem Systemprotokoll.\n\nLade die Integration neu, um den Webhook neu zu registrieren. Kommt der Hinweis wieder, eröffne bitte ein Issue: Der Controller signiert dann vermutlich anders als erwartet."
+    }
+  },
+  "selector": {
+    "lock_rule_type": {
+      "options": {
+        "keep_unlock": "Entriegelt halten",
+        "keep_lock": "Verriegelt halten",
+        "custom": "Für eine Dauer entriegeln",
+        "reset": "Zurück zum Zeitplan",
+        "lock_early": "Jetzt verriegeln"
+      }
+    }
+  },
+  "services": {
+    "set_lock_rule": {
+      "name": "Sperrregel setzen",
+      "description": "Hält die Tür entriegelt oder verriegelt, entriegelt sie für einige Minuten, verriegelt sie vorzeitig oder setzt sie auf ihren Zeitplan zurück.",
+      "fields": {
+        "rule": {
+          "name": "Regel",
+          "description": "Was die Tür tun soll."
+        },
+        "interval": {
+          "name": "Dauer",
+          "description": "Minuten, die sie entriegelt bleibt; nur für „Für eine Dauer entriegeln“."
+        }
+      }
     }
   }
 }

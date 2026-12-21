@@ -37,6 +37,10 @@ Each Door gets a lock and a door position sensor, both updated live from the con
 
 Each Door also gets an access `event` entity that fires for every access attempt, live from the controller. Its event type is the method: `viewer` (opened from an Intercom Viewer), `app`, `remote` (e.g. the API), `pin`, `nfc`, `touch_pass`, `qr`, `face` or `other`. The event data holds `result` (`granted`, `blocked`, `unknown`), `actor_type` (such as `user`, `visitor`, `intercom`), the raw `credential_provider`, `capture_id` and `log_id`. It never holds names of residents or visitors. Missed Rings, which the controller logs as blocked unlocks, do not fire it.
 
+### Lock rules and emergency modes
+
+Each Door gets a *Lock rule* select: *Schedule* (back to the Door's schedule), *Keep unlocked*, *Keep locked* and *Lock now* (ends a temporary unlock early). For holding the Door unlocked for a number of minutes, use the action `unifi_access_intercom.set_lock_rule` with `rule: custom` and `interval` in minutes; the select then shows *Unlocked for a while*. The Intercom device also gets two configuration switches, *Evacuation* (unlocks every Door of the site) and *Lockdown* (locks them all), which follow changes made elsewhere at once. The lock rule is read again after every change and on reconnect.
+
 ## Connection
 
 The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token on the WebSocket, live updates stop, the entities stay unavailable and an error is logged; reload the integration after fixing the token.

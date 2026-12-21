@@ -17,6 +17,8 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from unifi_access_intercom import (
     RING_WEBHOOK_EVENTS,
     AccessEvent,
+    EmergencyStatus,
+    LockRule,
     Topology,
     WebhookEndpoint,
     parse_event,
@@ -184,6 +186,12 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     client.update_webhook = AsyncMock(side_effect=_updated_endpoint)
     client.delete_webhook = AsyncMock()
     client.get_system_logs = AsyncMock(return_value=[])
+    client.get_lock_rule = AsyncMock(return_value=LockRule(None, None, None))
+    client.set_lock_rule = AsyncMock()
+    client.get_emergency = AsyncMock(
+        return_value=EmergencyStatus(evacuation=False, lockdown=False)
+    )
+    client.set_emergency = AsyncMock()
     with (
         patch(
             "custom_components.unifi_access_intercom.UnifiAccessClient",

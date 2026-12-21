@@ -1,0 +1,32 @@
+{
+  "entity": {
+    "event": {
+      "access": {
+        "default": "mdi:door-open"
+      }
+    },
+    "select": {
+      "lock_rule": {
+        "default": "mdi:lock-clock",
+        "state": {
+          "keep_unlock": "mdi:lock-open-variant",
+          "keep_lock": "mdi:lock",
+          "custom": "mdi:lock-open-variant-outline"
+        }
+      }
+    },
+    "switch": {
+      "evacuation": {
+        "default": "mdi:exit-run"
+      },
+      "lockdown": {
+        "default": "mdi:shield-lock"
+      }
+    }
+  },
+  "services": {
+    "set_lock_rule": {
+      "service": "mdi:lock-clock"
+    }
+  }
+}
