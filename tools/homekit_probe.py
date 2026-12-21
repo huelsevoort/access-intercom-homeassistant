@@ -438,8 +438,13 @@ def build_doorbell(args: argparse.Namespace):
     from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
     from pyhap.hds_recording import fmp4_recording_packets
 
-    rtsp = _read_secret(args.rtsp_file)
-    rtsp_in = ["-rtsp_transport", "tcp", "-tls_verify", "0", "-i", rtsp]
+    if args.fake_source:
+        # Reproducible test feed instead of the Intercom (see make-fake).
+        rtsp_in = ["-re", "-stream_loop", "-1", "-i", args.fake_source]
+        _LOG.info("using fake source %s", args.fake_source)
+    else:
+        rtsp = _read_secret(args.rtsp_file)
+        rtsp_in = ["-rtsp_transport", "tcp", "-tls_verify", "0", "-i", rtsp]
 
     prebuffer = (
         TsPrebuffer(rtsp_in, keep_s=args.prebuffer_ms / 1000 + 7)
@@ -866,6 +871,63 @@ def cmd_doorbell(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_make_fake(args) -> int:
+    """Write an Intercom-like test feed: H.264 High 1200x1600@30 + AAC mono.
+
+    ``moving`` overlays a person-sized block crossing the frame, ``static``
+    is a still grey frame; both carry a quiet tone so audio is never empty.
+    """
+    fps = 30
+    if args.content == "moving":
+        video = (
+            f"testsrc2=s=1200x1600:r={fps}[bg];"
+            "color=c=0x8a5a3c:s=260x700[p];"
+            "[bg][p]overlay=x='mod(t*220,1460)-260':y=650:shortest=1[v]"
+        )
+    else:
+        video = f"color=c=gray:s=1200x1600:r={fps}[v]"
+    gop = int(fps * args.gop_s)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-y",
+        "-filter_complex",
+        f"{video};sine=frequency=440:sample_rate=48000,volume=0.1[a]",
+        "-map",
+        "[v]",
+        "-map",
+        "[a]",
+        "-t",
+        str(args.seconds),
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "veryfast",
+        "-bf",
+        "0",
+        "-g",
+        str(gop),
+        "-keyint_min",
+        str(gop),
+        "-sc_threshold",
+        "0",
+        "-b:v",
+        "4M",
+        "-c:a",
+        "aac",
+        "-ac",
+        "1",
+        "-b:a",
+        "64k",
+        args.out,
+    ]
+    return subprocess.run(cmd, check=False).returncode
+
+
 def main() -> int:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -886,7 +948,10 @@ def main() -> int:
     )
     t.add_argument("--listen-out", default="./talkback-selfcheck.wav")
     d = sub.add_parser("doorbell")
-    d.add_argument("--rtsp-file", required=True, help="file holding the RTSPS URL")
+    d.add_argument("--rtsp-file", help="file holding the RTSPS URL")
+    d.add_argument(
+        "--fake-source", help="loop this file (from make-fake) instead of RTSPS"
+    )
     d.add_argument(
         "--dump-dir", help="save each HKSV recording as sent, locally, for ffprobe"
     )
@@ -915,8 +980,17 @@ def main() -> int:
     d.add_argument(
         "--firmware-revision", help="HomeKit firmware, x.y.z (no API reports it)"
     )
+    f = sub.add_parser("make-fake", help="write a reproducible test feed")
+    f.add_argument("--out", required=True)
+    f.add_argument("--content", choices=("moving", "static"), default="moving")
+    f.add_argument("--gop-s", type=float, default=4.0, help="keyframe interval")
+    f.add_argument("--seconds", type=int, default=60)
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    if args.cmd == "doorbell" and not (args.rtsp_file or args.fake_source):
+        p.error("doorbell needs --rtsp-file or --fake-source")
+    if args.cmd == "make-fake":
+        return cmd_make_fake(args)
     return cmd_tone(args) if args.cmd == "tone" else cmd_doorbell(args)
 
 
