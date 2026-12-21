@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Final
 
+from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -20,6 +22,13 @@ from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoor
 
 CALL_TARGET_MODEL = "Call target"
 STALE_AFTER: Final = timedelta(minutes=10)
+# Access device ids are the device's MAC without colons, UniFi's serial.
+_MAC_ID = re.compile(r"[0-9a-fA-F]{12}")
+
+
+def serial_number(device: Device) -> str | None:
+    """Return the serial (MAC) of a device whose id is its MAC."""
+    return device.id.upper() if _MAC_ID.fullmatch(device.id) else None
 
 
 def access_chain_doors(topology: Topology) -> tuple[Door, ...]:
@@ -37,6 +46,8 @@ def async_register_devices(
     with UniFi Protect's and core ``unifi_access``'s.
     """
     registry = dr.async_get(hass)
+    firmware = entry.runtime_data.firmware
+    access_url = f"https://{entry.data[CONF_HOST]}/access/"
     intercom_device_ids: dict[str, str] = {}
     for device in (*topology.intercoms, *topology.viewers):
         entry_device = registry.async_get_or_create(
@@ -45,6 +56,9 @@ def async_register_devices(
             manufacturer=MANUFACTURER,
             model=device.model,
             name=device.display_name,
+            serial_number=serial_number(device),
+            sw_version=firmware.get(device.id),
+            configuration_url=access_url,
         )
         intercom_device_ids[device.id] = entry_device.id
     for door in access_chain_doors(topology):

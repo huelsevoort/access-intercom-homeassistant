@@ -162,6 +162,7 @@ class RingWebhook:
     @callback
     def _async_dispatch(self, delivery: WebhookDelivery) -> None:
         coordinator = self._coordinator
+        coordinator.async_set_firmware_from(delivery.data.get("device"))
         if isinstance(delivery, DoorbellIncoming):
             coordinator.async_handle_ring_start(delivery)
         elif isinstance(delivery, DoorbellCompleted) and delivery.request_id:

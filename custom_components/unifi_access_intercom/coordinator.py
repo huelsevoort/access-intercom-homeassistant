@@ -37,6 +37,11 @@ from unifi_access_intercom import (
 )
 
 from .const import DOMAIN
+from .firmware import (
+    UPDATES_TOPIC,
+    firmware_from_device,
+    firmware_from_upgrade_logs,
+)
 from .rings import RingEvent, RingEventType, RingTracker
 
 if TYPE_CHECKING:
@@ -51,6 +56,8 @@ RESYNC_RETRY_INTERVAL: Final = timedelta(seconds=30)
 STREAM_RESTART_DELAY: Final = 60
 # How far back the system log is read for Call target names.
 NAME_BACKFILL: Final = timedelta(days=30)
+# How far back the system log is read for firmware upgrades.
+FIRMWARE_BACKFILL: Final = timedelta(days=365)
 
 type UnifiAccessIntercomConfigEntry = ConfigEntry[UnifiAccessIntercomCoordinator]
 
@@ -122,6 +129,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.webhook: RingWebhook | None = None
         self.fallback: RingFallback | None = None
         self.site_intercom_id: str | None = None
+        # Firmware by device id, from the log at setup and then from events.
+        self.firmware: dict[str, str] = {}
 
     async def _async_update_data(self) -> Topology:
         self._pushed_during_read = {}
@@ -207,6 +216,32 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             _LOGGER.warning("Could not read Call target names from the log: %s", err)
             return
         self.async_set_call_target_names(names)
+
+    async def async_backfill_firmware(self) -> None:
+        """Read the firmware the devices last upgraded to, from the system log.
+
+        Events correct it later; a failure only leaves the version empty.
+        """
+        try:
+            hits = await self.client.get_system_logs(
+                topic=UPDATES_TOPIC, since=dt_util.utcnow() - FIRMWARE_BACKFILL
+            )
+        except UnifiAccessError as err:
+            _LOGGER.debug("Could not read firmware upgrades from the log: %s", err)
+            return
+        for device_id, firmware in firmware_from_upgrade_logs(hits).items():
+            self.firmware.setdefault(device_id, firmware)
+
+    @callback
+    def async_set_firmware_from(self, device: object) -> None:
+        """Take the firmware of a device object from an event or delivery."""
+        if (found := firmware_from_device(device)) is None:
+            return
+        device_id, firmware = found
+        if self.firmware.get(device_id) != firmware:
+            self.firmware[device_id] = firmware
+            # Listeners include the device sync, which writes sw_version.
+            self.async_update_listeners()
 
     @callback
     def async_set_call_target_names(self, names: dict[str, str]) -> None:
@@ -363,6 +398,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     def _handle_device_update(self, event: DeviceUpdate) -> None:
         if event.device_id is None:
             return
+        self.async_set_firmware_from(event.data)
         topology = self.data
         device = next(
             (

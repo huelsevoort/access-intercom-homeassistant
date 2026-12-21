@@ -64,6 +64,8 @@ The integration keeps one WebSocket open to the controller and does not poll. If
 
 New Intercoms, Intercom Viewers and Doors show up with their entities as soon as the controller lists them. Devices the controller no longer lists for 10 minutes are removed with their entities; you can also delete such a device yourself from its device page. An answer without any Intercom is taken for a controller hiccup and removes nothing.
 
+The device page of an Intercom or Intercom Viewer shows its firmware, its serial number (the MAC, which is also its Access device id) and a link to UniFi Access. No Access endpoint reports firmware, so at setup it comes from the last year of `updates` in the system log (the most recent `access.device.upgrade`), and afterwards from every device update on the WebSocket and every webhook delivery. A device that has not been upgraded in the last year and sent no event yet shows no firmware until its first event.
+
 ## Use cases
 
 - Get a notification on your phone with the Door snapshot when someone rings, and open the Door from it.

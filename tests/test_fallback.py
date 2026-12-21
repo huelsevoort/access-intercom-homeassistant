@@ -264,12 +264,13 @@ async def test_overlapping_polls_are_skipped(
         return []
 
     mock_client.get_system_logs.side_effect = slow
+    calls = mock_client.get_system_logs.await_count
     first = hass.async_create_task(fallback._async_poll())
     await asyncio.sleep(0)
     await fallback._async_poll()
     release.set()
     await first
-    assert mock_client.get_system_logs.await_count == 1
+    assert mock_client.get_system_logs.await_count == calls + 1
 
 
 async def test_unload_stops_polling_and_drops_issue(
