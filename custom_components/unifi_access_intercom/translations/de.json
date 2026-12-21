@@ -16,16 +16,48 @@
           "api_token": "Das Access-API-Token, kein UniFi-OS-API-Schlüssel.",
           "verify_ssl": "Für das selbstsignierte Zertifikat der Konsole ausgeschaltet lassen."
         }
+      },
+      "camera": {
+        "title": "Intercom-Kamera (optional)",
+        "description": "Für eine Kamera füge die RTSPS-URL des Intercoms ein. Öffne in UniFi Protect die Einstellungen des Intercoms, schalte RTSPS für den Kanal „Hoch“ ein und kopiere die URL. Lass das Feld leer, um den Schritt zu überspringen; du kannst die URL später über „Neu konfigurieren“ ergänzen.",
+        "data": {
+          "rtsps_url": "RTSPS-URL"
+        },
+        "data_description": {
+          "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung."
+        }
+      },
+      "reconfigure": {
+        "title": "Intercom-Kamera",
+        "description": "Ändere oder entferne die RTSPS-URL des Intercoms aus UniFi Protect. Leere das Feld, um die Kamera zu entfernen.",
+        "data": {
+          "rtsps_url": "RTSPS-URL"
+        },
+        "data_description": {
+          "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung."
+        }
       }
     },
     "error": {
       "cannot_connect": "Verbindung fehlgeschlagen",
       "invalid_auth": "Ungültige Authentifizierung",
       "missing_permission": "Dem API-Token fehlen Berechtigungen: {missing}. Bearbeite das Token in der Access-App und versuche es erneut.",
-      "unknown": "Unerwarteter Fehler"
+      "unknown": "Unerwarteter Fehler",
+      "invalid_stream_url": "Gib eine RTSPS-URL aus UniFi Protect ein, die mit rtsps:// beginnt.",
+      "stream_unauthorized": "Der Stream hat den Zugriff verweigert. Kopiere die URL erneut aus UniFi Protect; der Stream-Schlüssel hat sich vielleicht geändert.",
+      "stream_not_found": "Unter dieser URL gibt es keinen Stream. Prüfe, ob RTSPS für diesen Kanal in UniFi Protect eingeschaltet ist.",
+      "stream_failed": "Der Stream ließ sich nicht öffnen. Prüfe die URL und ob Home Assistant die Konsole erreicht."
     },
     "abort": {
-      "already_configured": "Gerät ist bereits konfiguriert"
+      "already_configured": "Gerät ist bereits konfiguriert",
+      "reconfigure_successful": "Die Neukonfiguration war erfolgreich"
+    }
+  },
+  "entity": {
+    "image": {
+      "door_thumbnail": {
+        "name": "{door} Vorschaubild"
+      }
     }
   },
   "exceptions": {
@@ -34,6 +66,9 @@
     },
     "invalid_auth": {
       "message": "Der UniFi-Access-Controller hat das API-Token abgelehnt."
+    },
+    "thumbnail_failed": {
+      "message": "Das Vorschaubild der Tür konnte nicht geladen werden: {error}"
     }
   }
 }

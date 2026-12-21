@@ -16,16 +16,48 @@
           "api_token": "The Access API token, not a UniFi OS API key.",
           "verify_ssl": "Leave off for the console's self-signed certificate."
         }
+      },
+      "camera": {
+        "title": "Intercom camera (optional)",
+        "description": "To get a camera, paste the Intercom's RTSPS URL. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy its URL. Leave the field empty to skip; you can add it later by reconfiguring.",
+        "data": {
+          "rtsps_url": "RTSPS URL"
+        },
+        "data_description": {
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it."
+        }
+      },
+      "reconfigure": {
+        "title": "Intercom camera",
+        "description": "Change or remove the Intercom's RTSPS URL from UniFi Protect. Clear the field to remove the camera.",
+        "data": {
+          "rtsps_url": "RTSPS URL"
+        },
+        "data_description": {
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it."
+        }
       }
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
       "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
       "missing_permission": "The API token lacks permissions: {missing}. Edit the token in the Access app and try again.",
-      "unknown": "[%key:common::config_flow::error::unknown%]"
+      "unknown": "[%key:common::config_flow::error::unknown%]",
+      "invalid_stream_url": "Enter an RTSPS URL from UniFi Protect, starting with rtsps://.",
+      "stream_unauthorized": "The stream refused access. Copy the URL again from UniFi Protect; the stream key may have changed.",
+      "stream_not_found": "No stream at this URL. Check that RTSPS is turned on for this channel in UniFi Protect.",
+      "stream_failed": "Could not open the stream. Check the URL and that Home Assistant can reach the console."
     },
     "abort": {
-      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
+      "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
+    }
+  },
+  "entity": {
+    "image": {
+      "door_thumbnail": {
+        "name": "{door} thumbnail"
+      }
     }
   },
   "exceptions": {
@@ -34,6 +66,9 @@
     },
     "invalid_auth": {
       "message": "The UniFi Access controller rejected the API token."
+    },
+    "thumbnail_failed": {
+      "message": "Could not load the Door thumbnail: {error}"
     }
   }
 }
