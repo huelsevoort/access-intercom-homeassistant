@@ -257,6 +257,23 @@ class TalkbackForwarder:
 TS_PACKET = 188
 
 
+async def _stop_process(proc: asyncio.subprocess.Process) -> None:
+    """Stop an ffmpeg whose output nobody reads any more.
+
+    A graceful SIGTERM can block on the full stdout pipe, so it is killed
+    after a short grace period; stdin is closed first so a pipe input ends.
+    """
+    if proc.stdin and not proc.stdin.is_closing():
+        proc.stdin.close()
+    if proc.returncode is None:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 3)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+
 class TsPrebuffer:
     """Keep the last seconds of the Intercom stream as MPEG-TS, keyframe-indexed.
 
@@ -544,9 +561,7 @@ def build_doorbell(args: argparse.Namespace):
                     prebuffer.unsubscribe(feed[1])
                 if feeder:
                     feeder.cancel()
-                if proc.returncode is None:
-                    proc.terminate()
-                    await proc.wait()
+                await _stop_process(proc)
 
         async def close(self) -> None:
             pass
