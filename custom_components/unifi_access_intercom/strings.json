@@ -1,5 +1,6 @@
 {
   "config": {
+    "flow_title": "{name} ({host})",
     "step": {
       "user": {
         "title": "Connect to UniFi Access",
@@ -11,10 +12,62 @@
           "verify_ssl": "[%key:common::config_flow::data::verify_ssl%]"
         },
         "data_description": {
-          "host": "IP address or host name of the console running UniFi Access.",
+          "host": "IP address or host name of the console running UniFi Access. Consoles found on your network can be picked; any other address can be typed.",
           "port": "Port of the Access developer API, usually 12445.",
           "api_token": "The Access API token, not a UniFi OS API key.",
           "verify_ssl": "Leave off for the console's self-signed certificate."
+        }
+      },
+      "discovery_confirm": {
+        "title": "Connect to {name}",
+        "description": "UniFi Access was found on {name} ({host}). Create an API token in the UniFi Access app under Settings > Security > Advanced > API Token. Give it these permissions: Users and groups (view), Visitors (edit), Locations (edit), Device (edit), System log (view), Webhooks (edit), Credentials (view).",
+        "data": {
+          "api_token": "[%key:common::config_flow::data::api_token%]",
+          "verify_ssl": "[%key:common::config_flow::data::verify_ssl%]"
+        },
+        "data_description": {
+          "api_token": "The Access API token, not a UniFi OS API key.",
+          "verify_ssl": "Leave off for the console's self-signed certificate."
+        }
+      },
+      "camera": {
+        "title": "Intercom camera (optional)",
+        "description": "To get a camera, paste the Intercom's RTSPS URL. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy its URL. Leave the field empty to skip; you can add it later by reconfiguring.",
+        "data": {
+          "rtsps_url": "RTSPS URL",
+          "protect_api_key": "UniFi OS API key (optional)"
+        },
+        "data_description": {
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
+          "protect_api_key": "For Talkback on the HomeKit doorbell and its smaller video channels. Create it in UniFi OS under Settings > Control Plane > Integrations. Leave empty to skip."
+        }
+      },
+      "reconfigure": {
+        "title": "Change the connection",
+        "description": "Change how Home Assistant reaches UniFi Access, or the Intercom's RTSPS URL from UniFi Protect. Devices and entities stay as they are. Clear the RTSPS URL to remove the camera.",
+        "data": {
+          "rtsps_url": "RTSPS URL",
+          "host": "Host",
+          "port": "Port",
+          "verify_ssl": "Verify SSL certificate",
+          "protect_api_key": "UniFi OS API key (optional)"
+        },
+        "data_description": {
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
+          "host": "IP address or host name of the console running UniFi Access.",
+          "port": "Port of the Access developer API, usually 12445.",
+          "verify_ssl": "Leave off for the console's self-signed certificate.",
+          "protect_api_key": "For Talkback on the HomeKit doorbell and its smaller video channels. Create it in UniFi OS under Settings > Control Plane > Integrations. Leave empty to skip."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Renew the Access API token",
+        "description": "UniFi Access at {host} no longer accepts the API token. Create a new one in the UniFi Access app under Settings > Security > Advanced > API Token, with the same permissions as before.",
+        "data": {
+          "api_token": "API token"
+        },
+        "data_description": {
+          "api_token": "The Access API token, not a UniFi OS API key."
         }
       }
     },
@@ -22,10 +75,129 @@
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
       "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
       "missing_permission": "The API token lacks permissions: {missing}. Edit the token in the Access app and try again.",
-      "unknown": "[%key:common::config_flow::error::unknown%]"
+      "unknown": "[%key:common::config_flow::error::unknown%]",
+      "invalid_stream_url": "Enter an RTSPS URL from UniFi Protect, starting with rtsps://.",
+      "stream_unauthorized": "The stream refused access. Copy the URL again from UniFi Protect; the stream key may have changed.",
+      "stream_not_found": "No stream at this URL. Check that RTSPS is turned on for this channel in UniFi Protect.",
+      "stream_failed": "Could not open the stream. Check the URL and that Home Assistant can reach the console.",
+      "protect_invalid_auth": "UniFi Protect rejected the API key.",
+      "protect_cannot_connect": "Could not reach UniFi Protect on the console with this key."
     },
     "abort": {
-      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
+      "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]",
+      "reauth_successful": "Re-authentication was successful",
+      "no_access": "No UniFi Access found at this address.",
+      "already_in_progress": "[%key:common::config_flow::abort::already_in_progress%]"
+    },
+    "progress": {
+      "search": "Searching your network for UniFi consoles. This takes about 10 seconds."
+    }
+  },
+  "entity": {
+    "button": {
+      "relearn_view": {
+        "name": "Relearn view"
+      }
+    },
+    "image": {
+      "door_thumbnail": {
+        "name": "{door} thumbnail"
+      }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Doorbell",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Ring",
+              "answered": "Answered",
+              "missed": "Missed"
+            }
+          }
+        }
+      },
+      "access": {
+        "name": "Access",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "viewer": "Intercom Viewer",
+              "app": "App",
+              "remote": "Remote",
+              "pin": "PIN",
+              "nfc": "NFC card",
+              "touch_pass": "Touch Pass",
+              "qr": "QR code",
+              "face": "Face",
+              "other": "Other"
+            }
+          },
+          "result": {
+            "name": "Result",
+            "state": {
+              "granted": "Granted",
+              "blocked": "Blocked",
+              "unknown": "Unknown"
+            }
+          },
+          "actor_type": {
+            "name": "Actor type"
+          }
+        }
+      }
+    },
+    "select": {
+      "lock_rule": {
+        "name": "Lock rule",
+        "state": {
+          "schedule": "Schedule",
+          "keep_unlock": "Keep unlocked",
+          "keep_lock": "Keep locked",
+          "lock_now": "Lock now",
+          "custom": "Unlocked for a while"
+        }
+      }
+    },
+    "switch": {
+      "evacuation": {
+        "name": "Evacuation"
+      },
+      "lockdown": {
+        "name": "Lockdown"
+      }
+    },
+    "binary_sensor": {
+      "pin_code_enabled": {
+        "name": "PIN entry"
+      },
+      "qr_code_enabled": {
+        "name": "QR code"
+      }
+    },
+    "sensor": {
+      "homekit_last_connected": {
+        "name": "Last Home hub connection"
+      },
+      "night_preview": {
+        "name": "Night preview",
+        "state": {
+          "learning": "Learning",
+          "improving": "Active, still improving",
+          "complete": "Fully learned",
+          "no_picture": "No picture from the camera",
+          "view_changed": "The view has changed"
+        },
+        "state_attributes": {
+          "day_pictures": {
+            "name": "Day pictures"
+          },
+          "night_pictures": {
+            "name": "Night pictures"
+          }
+        }
+      }
     }
   },
   "exceptions": {
@@ -34,6 +206,246 @@
     },
     "invalid_auth": {
       "message": "The UniFi Access controller rejected the API token."
+    },
+    "thumbnail_failed": {
+      "message": "Could not load the Door thumbnail: {error}"
+    },
+    "unlock_failed": {
+      "message": "Could not unlock the Door: {error}"
+    },
+    "lock_not_supported": {
+      "message": "The controller locks the Door again by itself. To keep it locked, set its lock rule instead."
+    },
+    "interval_required": {
+      "message": "A custom lock rule needs an interval in minutes; the other rules take none."
+    },
+    "lock_rule_failed": {
+      "message": "Could not set the lock rule: {error}"
+    },
+    "emergency_failed": {
+      "message": "Could not change the emergency mode: {error}"
+    },
+    "entry_not_found": {
+      "message": "No UniFi Access Intercom entry with this ID."
+    },
+    "entry_not_loaded": {
+      "message": "The UniFi Access Intercom entry is not loaded."
+    },
+    "door_not_found": {
+      "message": "Pick a Door device of UniFi Access Intercom that an Intercom releases."
+    },
+    "visitor_window": {
+      "message": "The visit must end after it starts."
+    },
+    "visitor_no_credential": {
+      "message": "Choose a PIN, a QR code or both."
+    },
+    "pin_disabled": {
+      "message": "PIN entry is turned off on the Intercom, so a visitor PIN would not open the Door. Turn it on in the UniFi Access app (Intercom settings, access methods) or use a QR code. Nothing was created."
+    },
+    "qr_disabled": {
+      "message": "QR codes are turned off on the Intercom, so a visitor QR code would not open the Door. Turn them on in the UniFi Access app (Intercom settings, access methods) or use a PIN. Nothing was created."
+    },
+    "visitor_failed": {
+      "message": "The visitor action failed: {error}"
+    }
+  },
+  "issues": {
+    "webhook_failed": {
+      "title": "Rings arrive late: webhook not registered",
+      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit). The integration keeps trying, and this notice goes away by itself once it worked."
+    },
+    "webhook_unreachable": {
+      "title": "Rings arrive late: controller cannot reach Home Assistant",
+      "description": "A Ring at {host} reached Home Assistant only through the controller's system log, a few seconds late, because the controller's webhook delivery did not arrive.\n\nCheck that the controller can reach Home Assistant's internal URL (Settings > System > Network), for example that no firewall blocks it. This notice goes away by itself once a delivery arrives."
+    },
+    "webhook_signature": {
+      "title": "Rings arrive late: webhook signature rejected",
+      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nThe integration has registered the webhook again to get a fresh key, and this notice goes away by itself once a delivery is accepted. If it comes back with the next Ring, please open an issue: the controller may sign deliveries differently than expected."
+    },
+    "homekit_no_camera": {
+      "title": "HomeKit doorbells need the Intercom's camera",
+      "description": "HomeKit doorbells are set up, but the integration has no RTSPS URL for the Intercom, so they are not started. Reconfigure the integration and paste the URL from UniFi Protect."
+    },
+    "stream_lost": {
+      "title": "The Intercom's video stream does not answer",
+      "description": "For more than 10 minutes the integration could not read the Intercom's video stream ({reason}). HomeKit recording and motion detection pause until it is back; the integration keeps trying.\n\nCheck that the Intercom is online in UniFi Protect and that RTSPS is still on for it. If Protect shows another RTSPS URL than before, reconfigure the integration and paste the new one. This notice goes away by itself once the stream is back."
+    },
+    "protect_key": {
+      "title": "UniFi Protect rejects the UniFi OS API key",
+      "description": "UniFi Protect refused the API key several times. Talkback and the small video channels are off until it works again; Rings, unlocking and the camera are not affected.\n\nCreate a new UniFi OS API key and enter it by reconfiguring the integration. This notice goes away by itself once Protect accepts the key."
+    },
+    "homekit_port": {
+      "title": "HomeKit doorbell {name} is not running: port in use",
+      "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or let it use another port. If you do not want to wait for the next try, reload the integration."
+    }
+  },
+  "selector": {
+    "lock_rule_type": {
+      "options": {
+        "keep_unlock": "Keep unlocked",
+        "keep_lock": "Keep locked",
+        "custom": "Unlock for an interval",
+        "reset": "Back to schedule",
+        "lock_early": "End the schedule early",
+        "lock_now": "Lock now"
+      }
+    }
+  },
+  "services": {
+    "set_lock_rule": {
+      "name": "Set lock rule",
+      "description": "Holds the Door unlocked or locked, unlocks it for a number of minutes, locks it early, or returns it to its schedule.",
+      "fields": {
+        "rule": {
+          "name": "Rule",
+          "description": "What the Door should do."
+        },
+        "interval": {
+          "name": "Interval",
+          "description": "Minutes to stay unlocked; only for \"Unlock for an interval\"."
+        }
+      }
+    },
+    "create_visitor": {
+      "name": "Create visitor",
+      "description": "Lets a guest through a Door for a time window with a PIN and/or QR code. Returns the visitor ID, the PIN and the QR code image (PNG, base64).",
+      "fields": {
+        "door": {
+          "name": "Door",
+          "description": "The Door the guest may open."
+        },
+        "first_name": {
+          "name": "First name",
+          "description": "The guest's first name."
+        },
+        "last_name": {
+          "name": "Last name",
+          "description": "The guest's last name."
+        },
+        "start": {
+          "name": "Start",
+          "description": "When access starts; now if empty."
+        },
+        "end": {
+          "name": "End",
+          "description": "When access ends."
+        },
+        "pin": {
+          "name": "PIN",
+          "description": "Give the guest a PIN of the site's PIN length."
+        },
+        "qr_code": {
+          "name": "QR code",
+          "description": "Give the guest a QR code."
+        }
+      }
+    },
+    "cancel_visitor": {
+      "name": "Cancel visitor",
+      "description": "Revokes a visitor's access; the visitor stays in the Access app's history.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Controller",
+          "description": "The UniFi Access Intercom entry."
+        },
+        "visitor_id": {
+          "name": "Visitor ID",
+          "description": "The ID returned by Create visitor."
+        }
+      }
+    },
+    "delete_visitor": {
+      "name": "Delete visitor",
+      "description": "Deletes a visitor and their access for good.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Controller",
+          "description": "The UniFi Access Intercom entry."
+        },
+        "visitor_id": {
+          "name": "Visitor ID",
+          "description": "The ID returned by Create visitor."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "What do you want to change?",
+        "menu_options": {
+          "settings": "Microphone, motion and night picture",
+          "crop": "Preview crop",
+          "overlay": "Info cards in the picture"
+        }
+      },
+      "settings": {
+        "title": "Microphone, motion and night picture",
+        "data": {
+          "audio_gain_db": "Microphone gain",
+          "motion_detection": "Motion detection",
+          "motion_sensitivity": "Motion sensitivity",
+          "night_picture": "Night picture"
+        },
+        "data_description": {
+          "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
+          "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
+          "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
+          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
+        }
+      },
+      "crop": {
+        "title": "Choose the preview",
+        "description": "The Intercom's picture is portrait, most previews are landscape. On the next page you drag a frame around the part of the current camera picture that previews should show.\n\nThis changes the still pictures in Apple Home (tile and doorbell notification). Live view and recordings always show the whole picture.",
+        "data": {
+          "preview_crop_camera": "Also crop still pictures in Home Assistant"
+        },
+        "data_description": {
+          "preview_crop_camera": "Applies to the camera entity's still pictures, including `camera.snapshot`. Turn off to keep the whole picture there."
+        }
+      }
+    },
+    "abort": {
+      "not_loaded": "The integration is not running. Please try again once it is loaded."
+    },
+    "progress": {
+      "crop_page": "{link}Choose the part of the picture{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself.",
+      "overlay_page": "{link}Choose and place the info cards{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself."
+    }
+  },
+  "config_subentries": {
+    "homekit_doorbell": {
+      "initiate_flow": {
+        "user": "Add HomeKit doorbell"
+      },
+      "entry_type": "HomeKit doorbell",
+      "step": {
+        "user": {
+          "title": "Sync a Call target to Apple Home",
+          "description": "The Call target becomes its own HomeKit video doorbell: Rings, live video, HKSV and Talkback. After adding it, a notification shows the setup code. If you also use the HomeKit Bridge, exclude this integration's entities there so the door does not show up twice.",
+          "data": {
+            "call_target_id": "Call target",
+            "lock": "Door lock on the doorbell"
+          },
+          "data_description": {
+            "lock": "Shows the Door as a lock tile next to the doorbell, so you can open it from the notification."
+          }
+        },
+        "reconfigure": {
+          "title": "Change the HomeKit doorbell",
+          "description": "Changing this changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
+          "data": {
+            "lock": "Door lock on the doorbell"
+          }
+        }
+      },
+      "abort": {
+        "not_loaded": "The integration is not running. Fix its connection first.",
+        "no_camera": "Add the Intercom's RTSPS URL first (reconfigure the integration).",
+        "no_call_targets": "Every known Call target is already synced. New ones appear after their first Ring.",
+        "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
+      }
     }
   }
 }

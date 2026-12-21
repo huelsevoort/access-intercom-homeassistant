@@ -1,0 +1,63 @@
+{
+  "entity": {
+    "button": {
+      "relearn_view": {
+        "default": "mdi:image-refresh"
+      }
+    },
+    "event": {
+      "access": {
+        "default": "mdi:door-open"
+      }
+    },
+    "select": {
+      "lock_rule": {
+        "default": "mdi:lock-clock",
+        "state": {
+          "keep_unlock": "mdi:lock-open-variant",
+          "keep_lock": "mdi:lock",
+          "custom": "mdi:lock-open-variant-outline"
+        }
+      }
+    },
+    "switch": {
+      "evacuation": {
+        "default": "mdi:exit-run"
+      },
+      "lockdown": {
+        "default": "mdi:shield-lock"
+      }
+    },
+    "binary_sensor": {
+      "pin_code_enabled": {
+        "default": "mdi:dialpad"
+      },
+      "qr_code_enabled": {
+        "default": "mdi:qrcode"
+      }
+    },
+    "sensor": {
+      "night_preview": {
+        "default": "mdi:weather-night",
+        "state": {
+          "no_picture": "mdi:alert",
+          "view_changed": "mdi:alert"
+        }
+      }
+    }
+  },
+  "services": {
+    "set_lock_rule": {
+      "service": "mdi:lock-clock"
+    },
+    "create_visitor": {
+      "service": "mdi:account-key"
+    },
+    "cancel_visitor": {
+      "service": "mdi:account-cancel"
+    },
+    "delete_visitor": {
+      "service": "mdi:account-remove"
+    }
+  }
+}

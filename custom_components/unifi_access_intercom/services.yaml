@@ -1,0 +1,70 @@
+set_lock_rule:
+  target:
+    entity:
+      integration: unifi_access_intercom
+      domain: select
+  fields:
+    rule:
+      required: true
+      selector:
+        select:
+          translation_key: lock_rule_type
+          options:
+            - keep_unlock
+            - keep_lock
+            - custom
+            - reset
+            - lock_early
+            - lock_now
+    interval:
+      selector:
+        number:
+          min: 1
+          max: 1440
+          unit_of_measurement: min
+create_visitor:
+  fields:
+    door:
+      required: true
+      selector:
+        device:
+          integration: unifi_access_intercom
+          model: Door
+    first_name:
+      required: true
+      selector:
+        text:
+    last_name:
+      required: true
+      selector:
+        text:
+    start:
+      selector:
+        datetime:
+    end:
+      required: true
+      selector:
+        datetime:
+    pin:
+      default: true
+      selector:
+        boolean:
+    qr_code:
+      default: false
+      selector:
+        boolean:
+cancel_visitor:
+  fields:
+    config_entry_id: &config_entry
+      required: true
+      selector:
+        config_entry:
+          integration: unifi_access_intercom
+    visitor_id: &visitor_id
+      required: true
+      selector:
+        text:
+delete_visitor:
+  fields:
+    config_entry_id: *config_entry
+    visitor_id: *visitor_id

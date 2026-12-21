@@ -11,4 +11,4 @@ Each **Call target** becomes its own HA device with an `event` entity (device_cl
 
 ### Consequences
 
-The integration owns a webhook endpoint on the controller: it creates it on setup, verifies the `Signature` HMAC, re-creates it when the HA URL changes, and deletes it on unload. The receiver must accept chunked bodies without `Content-Length`.
+The integration owns a webhook endpoint on the controller: it creates it on setup, verifies the `Signature` HMAC, re-creates it when the HA URL changes, and deletes it on unload. It checks the endpoint every hour and after each reconnect. A URL that delivered once is remembered, so the system log is polled every few seconds only while the webhook is unproven; afterwards it is read every 5 minutes and after each missed Ring, to notice a webhook that stopped delivering. The receiver must accept chunked bodies without `Content-Length`.
