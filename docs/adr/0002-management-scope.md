@@ -1,0 +1,3 @@
+## Management actions: Door lock rules and visitors only
+
+Of the management features the developer API offers, the integration covers only those that act on the **Access chain**: each **Door**'s lock rule and the site-wide emergency mode, as entities, and an HA action that creates a visitor with a PIN or QR code for the **Intercom**. Users, user groups, access policies, schedules and credentials (PIN, NFC, face, wallet) stay out on purpose: they configure the controller as a whole and belong in the UniFi Access app. `hass-unifi-access` offers user enable/disable and PIN actions; we deliberately do not, so a later request for them is a scope change, not a gap.
