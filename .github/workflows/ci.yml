@@ -17,6 +17,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: uv sync --locked
+      # Some tests check what a real ffmpeg writes; without it they are skipped.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy

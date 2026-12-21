@@ -18,6 +18,8 @@ RTSP_INPUT: Final = ("-rtsp_transport", "tcp", "-tls_verify", "0")
 # Notification previews / Watch ask for 60 ms Opus frames: room for them.
 AUDIO_PKT_SIZE: Final = 512
 DEFAULT_MTU: Final = 1378
+# FFmpeg stamps Opus RTP with a 48 kHz clock (RFC 7587).
+OPUS_RTP_CLOCK: Final = 48000
 # HKSV audio: AAC-LC mono at 64 kbps (the hub picks the sample rate).
 RECORDING_AUDIO_KBPS: Final = 64
 RECORDING_SAMPLE_RATES: Final = {
@@ -47,6 +49,12 @@ def audio_filter(gain_db: float) -> str:
     No lookahead normaliser: it would add latency to live view.
     """
     return f"volume={gain_db:g}dB,alimiter=limit=0.9:level=false"
+
+
+def opus_clock_filter(sample_rate: int) -> str:
+    """Rescale ffmpeg's Opus RTP timestamps to HomeKit's sample rate clock."""
+    scale = f"{sample_rate}/{OPUS_RTP_CLOCK}"
+    return f"setts=pts=PTS*{scale}:dts=DTS*{scale}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +90,16 @@ def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list
     """Copy H.264 to SRTP and encode the microphone as Opus.
 
     ``config`` is HAP-python's negotiated stream configuration.
+
+    HomeKit wants the Opus RTP timestamps in the negotiated sample rate, not
+    in the 48 kHz of RFC 7587 that ffmpeg writes: uncorrected they run two or
+    three times too fast and the sound breaks up. HA core, Scrypted and
+    homebridge all convert them; here a bitstream filter does. ffmpeg's RTCP
+    reports would still use 48 kHz, so they are left out for audio, as HA
+    core does.
     """
     address = config["address"]
+    sample_rate = tlv_int(config.get("a_sample_rate"), 24) * 1000
     v_port = config["v_port"]
     a_port = config["a_port"]
     mtu = tlv_int(config.get("v_max_mtu"), DEFAULT_MTU)
@@ -123,11 +139,15 @@ def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list
         "-ac",
         "1",
         "-ar",
-        str(tlv_int(config.get("a_sample_rate"), 24) * 1000),
+        str(sample_rate),
         "-b:a",
         f"{tlv_int(config.get('a_max_bitrate'), 24)}k",
         "-frame_duration",
         str(tlv_int(config.get("a_packet_time"), 20)),
+        "-bsf:a",
+        opus_clock_filter(sample_rate),
+        "-rtpflags",
+        "skip_rtcp",
         "-payload_type",
         str(tlv_int(config.get("a_payload_type"), 110)),
         "-ssrc",
