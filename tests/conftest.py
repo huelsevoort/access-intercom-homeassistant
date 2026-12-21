@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from unifi_access_intercom import AccessEvent, Topology
+from unifi_access_intercom import AccessEvent, Topology, parse_event
 
 from custom_components.unifi_access_intercom.const import (
     CONF_VERIFY_SSL,
@@ -26,6 +26,11 @@ TOKEN = "test-token"  # noqa: S105
 INTERCOM_ID = "intercom0000000000000ccf2"
 DOOR_ID = "door000000000000000947d"
 VIEWER_IDS = ("viewer000000000000005a13", "viewer0000000000000059dc")
+CALL_TARGET_IDS = (
+    "directory00000000000000a1",
+    "directory00000000000000b2",
+    "directory00000000000000c3",
+)
 RTSPS_URL = "rtsps://192.0.2.1:7441/streamkey0000000"
 THUMBNAIL = b"\xff\xd8\xff\xe0door-thumbnail"
 USER_INPUT: dict[str, Any] = {
@@ -38,6 +43,35 @@ USER_INPUT: dict[str, Any] = {
 
 def load(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text())["data"]
+
+
+def intercom_frame(*extensions: dict[str, Any] | None) -> AccessEvent:
+    """A v1 Intercom device update; ``None`` drops ``extensions[]`` entirely."""
+    data: dict[str, Any] = {"unique_id": INTERCOM_ID, "is_online": True}
+    if extensions != (None,):
+        data["extensions"] = list(extensions)
+    event = parse_event(
+        json.dumps({"event": "access.data.device.update", "data": data})
+    )
+    assert event is not None
+    return event
+
+
+def viewer_pair(target_id: str, viewer_id: str) -> dict[str, Any]:
+    return {
+        "extension_name": "intercom_pair",
+        "target_type": "viewer_device",
+        "source_id": viewer_id,
+        "target_value": target_id,
+    }
+
+
+def admin_pair(target_id: str) -> dict[str, Any]:
+    return {
+        "extension_name": "intercom_pair",
+        "target_type": "admin",
+        "target_value": target_id,
+    }
 
 
 def recorded_topology() -> Topology:
@@ -117,6 +151,7 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     client.get_topology = AsyncMock(return_value=recorded_topology())
     client.missing_permissions = AsyncMock(return_value=set())
     client.get_static = AsyncMock(return_value=THUMBNAIL)
+    client.get_call_target_names = AsyncMock(return_value={})
     with (
         patch(
             "custom_components.unifi_access_intercom.UnifiAccessClient",

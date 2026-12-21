@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final
 
@@ -11,9 +12,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 from unifi_access_intercom import (
     AccessEvent,
+    CallTarget,
+    DeviceKind,
     DeviceUpdate,
     EventStream,
     LocationUpdate,
@@ -32,8 +37,29 @@ _LOGGER = logging.getLogger(__package__)
 RESYNC_RETRY_INTERVAL: Final = timedelta(seconds=30)
 # Pause before restarting the event stream after an unexpected error.
 STREAM_RESTART_DELAY: Final = 60
+# How far back the system log is read for Call target names.
+NAME_BACKFILL: Final = timedelta(days=30)
 
 type UnifiAccessIntercomConfigEntry = ConfigEntry[UnifiAccessIntercomCoordinator]
+
+
+def call_targets_signal(entry: ConfigEntry) -> str:
+    """Dispatcher signal sent when the Call target directory changes."""
+    return f"{DOMAIN}_{entry.entry_id}_call_targets"
+
+
+@dataclass(frozen=True, slots=True)
+class KnownCallTarget:
+    """A Call target with the Intercom it belongs to and its display name."""
+
+    target: CallTarget
+    intercom_id: str
+    name: str
+
+    @property
+    def id(self) -> str:
+        """The directory entry id."""
+        return self.target.id
 
 
 class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
@@ -65,6 +91,13 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._stream = EventStream(
             client, self._handle_event, on_connection=self._handle_connection
         )
+        # Call targets by id. Authoritative once an Intercom sent its
+        # ``extensions[]``; until then (or if it never does) the system log
+        # decides which exist.
+        self.call_targets: dict[str, KnownCallTarget] = {}
+        self.call_targets_authoritative = False
+        self._call_target_names: dict[str, str] = {}
+        self._extensions: dict[str, tuple[CallTarget, ...]] = {}
 
     async def _async_update_data(self) -> Topology:
         self._pushed_during_read = {}
@@ -88,6 +121,59 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         for device_id, is_online in pushed.items():
             topology = topology.with_online(device_id, is_online=is_online)
         return topology
+
+    async def async_backfill_call_target_names(self) -> None:
+        """Name the Call targets rung in the last 30 days, from the system log.
+
+        A failure only costs names; setup goes on.
+        """
+        try:
+            names = await self.client.get_call_target_names(
+                since=dt_util.utcnow() - NAME_BACKFILL
+            )
+        except UnifiAccessError as err:
+            _LOGGER.warning("Could not read Call target names from the log: %s", err)
+            return
+        self.async_set_call_target_names(names)
+
+    @callback
+    def async_set_call_target_names(self, names: dict[str, str]) -> None:
+        """Learn Call target names (from the log or a Ring)."""
+        self._call_target_names.update(names)
+        self._rebuild_call_targets()
+
+    @callback
+    def _rebuild_call_targets(self) -> None:
+        topology = self.data
+        if not topology.intercoms:
+            return
+        viewers = {v.id: v.display_name for v in topology.viewers}
+        targets: dict[str, tuple[CallTarget, str]] = {}
+        if self._extensions:
+            for intercom_id, listed in self._extensions.items():
+                for target in listed:
+                    targets.setdefault(target.id, (target, intercom_id))
+        else:
+            # Log-only discovery: no receivers known, first Intercom.
+            intercom_id = topology.intercoms[0].id
+            for target_id in self._call_target_names:
+                targets[target_id] = (CallTarget(id=target_id), intercom_id)
+        known = {}
+        for target_id, (target, intercom_id) in targets.items():
+            name = self._call_target_names.get(target_id) or next(
+                (viewers[v] for v in target.viewer_ids if v in viewers),
+                f"Call target {target_id[-4:]}",
+            )
+            known[target_id] = KnownCallTarget(target, intercom_id, name)
+        authoritative = bool(self._extensions)
+        if (
+            known == self.call_targets
+            and authoritative is self.call_targets_authoritative
+        ):
+            return
+        self.call_targets = known
+        self.call_targets_authoritative = authoritative
+        async_dispatcher_send(self.hass, call_targets_signal(self.config_entry))
 
     async def async_run_event_stream(self) -> None:
         """Run the WebSocket until unload.
@@ -154,6 +240,14 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             ),
             None,
         )
+        if (
+            device is not None
+            and device.kind is DeviceKind.INTERCOM
+            and event.call_targets is not None
+            and self._extensions.get(device.id) != event.call_targets
+        ):
+            self._extensions[device.id] = event.call_targets
+            self._rebuild_call_targets()
         if device is None or any(
             pushed is not None and pushed != known
             for pushed, known in (

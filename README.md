@@ -19,6 +19,10 @@ The flow tells you whether the console is unreachable, the token is invalid, or 
 
 Without a URL you still get an image entity with the latest Door thumbnail. It refreshes as soon as the controller pushes a new picture for the Door over the WebSocket.
 
+## Call targets
+
+Every entry of the Intercom's directory that a visitor can ring (a **Call target**) becomes its own device, linked to the Intercom, even if nobody has rung it yet. The list comes from the Intercom itself over the WebSocket; names come from the last 30 days of the Access system log, without the directory's order number. A Call target that was never rung is named after the Intercom Viewer it rings until its first Ring. When an entry is deleted on the controller, its device goes away. If the Intercom ever stops sending its directory, the integration falls back to the Call targets it finds in the log.
+
 ## Door
 
 Each Door gets a lock and a door position sensor, both updated live from the controller. *Unlock* opens the Door once and the controller locks it again by itself; the Access system log shows "Home Assistant" as who unlocked it. *Lock* is refused with an explanation, because holding the Door locked is a lock rule.
