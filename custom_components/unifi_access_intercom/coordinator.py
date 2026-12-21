@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
@@ -20,6 +20,7 @@ from unifi_access_intercom import (
     CallTarget,
     DeviceKind,
     DeviceUpdate,
+    DoorbellIncoming,
     EventStream,
     LocationUpdate,
     Topology,
@@ -30,6 +31,10 @@ from unifi_access_intercom import (
 )
 
 from .const import DOMAIN
+from .rings import RingEvent, RingEventType, RingTracker
+
+if TYPE_CHECKING:
+    from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -98,6 +103,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.call_targets_authoritative = False
         self._call_target_names: dict[str, str] = {}
         self._extensions: dict[str, tuple[CallTarget, ...]] = {}
+        self.rings = RingTracker(hass, entry)
+        self.webhook: RingWebhook | None = None
 
     async def _async_update_data(self) -> Topology:
         self._pushed_during_read = {}
@@ -174,6 +181,27 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.call_targets = known
         self.call_targets_authoritative = authoritative
         async_dispatcher_send(self.hass, call_targets_signal(self.config_entry))
+
+    @callback
+    def async_handle_ring_start(self, ring: DoorbellIncoming) -> None:
+        """Fire a Ring and learn the Call target's name from it."""
+        if ring.request_id is None:
+            return
+        if ring.call_target_id and ring.call_target_name:
+            self.async_set_call_target_names(
+                {ring.call_target_id: ring.call_target_name}
+            )
+        known = self.call_targets.get(ring.call_target_id or "")
+        self.rings.async_ring(
+            RingEvent(
+                type=RingEventType.RING,
+                intercom_id=ring.device_id or (known.intercom_id if known else None),
+                request_id=ring.request_id,
+                call_target_id=ring.call_target_id,
+                call_target_name=known.name if known else ring.call_target_name,
+                capture_path=ring.capture_path,
+            )
+        )
 
     async def async_run_event_stream(self) -> None:
         """Run the WebSocket until unload.

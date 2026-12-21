@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -15,10 +17,14 @@ from .coordinator import (
     call_targets_signal,
 )
 from .entity import async_register_devices, async_sync_call_target_devices
+from .webhook import RingWebhook
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.CAMERA,
+    Platform.EVENT,
     Platform.IMAGE,
     Platform.LOCK,
 ]
@@ -48,6 +54,14 @@ async def async_setup_entry(
         )
     )
     await coordinator.async_backfill_call_target_names()
+    ring_webhook = RingWebhook(hass, entry, coordinator)
+    coordinator.webhook = ring_webhook
+    entry.async_on_unload(ring_webhook.async_stop)
+    if not await ring_webhook.async_start():
+        _LOGGER.warning(
+            "Could not register the Ring webhook on the controller: %s",
+            ring_webhook.error,
+        )
     entry.async_create_background_task(
         hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
     )

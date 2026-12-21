@@ -3,14 +3,14 @@
   "name": "UniFi Access Intercom",
   "codeowners": ["@huelsevoort"],
   "config_flow": true,
-  "dependencies": ["http", "stream"],
+  "dependencies": ["http", "stream", "webhook"],
   "documentation": "https://github.com/huelsevoort/access-intercom-homeassistant",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/huelsevoort/access-intercom-homeassistant/issues",
   "loggers": ["unifi_access_intercom"],
   "requirements": [
-    "git+https://github.com/huelsevoort/unifi-access-intercom@b31adb617b9053d90266fe7ff7174a9ab053f74f#unifi-access-intercom==0.3.0"
+    "git+https://github.com/huelsevoort/unifi-access-intercom@973c9b13fc02147ca2f15e2541cffec082ffb8af#unifi-access-intercom==0.3.0"
   ],
   "version": "0.1.0"
 }

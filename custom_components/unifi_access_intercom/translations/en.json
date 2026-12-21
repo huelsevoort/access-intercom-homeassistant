@@ -58,6 +58,20 @@
       "door_thumbnail": {
         "name": "{door} thumbnail"
       }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Doorbell",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Ring",
+              "answered": "Answered",
+              "missed": "Missed"
+            }
+          }
+        }
+      }
     }
   },
   "exceptions": {
