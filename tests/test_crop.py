@@ -190,7 +190,7 @@ async def test_choose_on_the_page(
     }
     assert entry.options == chosen
     # The dialog hears of it, fetches the next step and is done.
-    await hass.async_block_till_done(wait_background_tasks=True)
+    await hass.async_block_till_done()
     result = await hass.config_entries.options.async_configure(flow_id)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options == chosen
