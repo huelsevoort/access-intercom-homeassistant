@@ -1,0 +1,67 @@
+/* Tokens: UniFi-style, light by default, dark through data-theme="dark" on <html>. */
+:root {
+  --bg: #ffffff; --panel: #f9fafa; --panel-2: #f4f5f6; --line: #e4e5e7; --line-strong: #cbced2;
+  --text: #212327; --text-2: #50565e; --text-3: #808893;
+  --blue: #006fff; --blue-soft: #e5f1ff; --green: #38cc65; --green-soft: #e7faed;
+  --amber: #f5a524; --amber-soft: #fef4e2; --red: #f03a3e; --red-soft: #feebec;
+  --shadow: 0 1px 2px rgba(33, 35, 39, .06), 0 8px 24px rgba(33, 35, 39, .08);
+  --r-s: 6px; --r-m: 10px; --r-l: 16px;
+  --surface: var(--bg);
+  /* White on this blue is readable in both themes. */
+  --fill: #006fff; --on-fill: #ffffff;
+}
+[data-theme="dark"] {
+  --bg: #0d1117; --panel: #1c1e21; --panel-2: #131416; --line: #2e3237; --line-strong: #42474d;
+  --text: #f9fafa; --text-2: #b6b9bf; --text-3: #808893;
+  --blue: #4797ff; --blue-soft: #11263f; --green: #38cc65; --green-soft: #12301c;
+  --amber: #f5a524; --amber-soft: #36270c; --red: #f36267; --red-soft: #3a1719;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 12px 32px rgba(0, 0, 0, .45);
+  --surface: var(--panel);
+}
+
+* { box-sizing: border-box; margin: 0; }
+html, body { background: transparent; }
+body {
+  font-family: "Inter", system-ui, sans-serif; font-feature-settings: "cv05", "ss03";
+  color: var(--text); -webkit-font-smoothing: antialiased;
+}
+.canvas { position: relative; overflow: hidden; }
+.canvas > * { position: absolute; }
+.icon { display: block; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.icon * { vector-effect: non-scaling-stroke; }
+
+/* Shared parts */
+.canvas { background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-l); }
+.canvas.social-preview { border: 0; border-radius: 0; }
+.title { font-family: "Inter Display"; font-weight: 600; letter-spacing: -.02em; }
+.title span { color: var(--text-2); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); box-shadow: var(--shadow); }
+.tile { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-s); background: var(--panel-2); color: var(--text-2); flex: none; }
+.tile.blue { background: var(--fill); color: var(--on-fill); }
+[data-theme="dark"] .tile:not(.blue) { background: var(--line); }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); flex: none; }
+/* The Intercom hangs on a wall: a soft shadow to the lower right, away from the light in the render. */
+.device { filter: drop-shadow(14px 18px 22px rgba(33, 35, 39, .16)); }
+[data-theme="dark"] .device { filter: drop-shadow(14px 18px 22px rgba(0, 0, 0, .45)); }
+.lines { overflow: visible; fill: none; stroke: var(--line-strong); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.button { display: grid; place-items: center; height: 40px; border-radius: var(--r-s); background: var(--fill); color: var(--on-fill); font-size: 16px; font-weight: 600; }
+.cards { display: grid; gap: 16px; width: 168px; }
+.ring-card, .door-card { padding: 13px; white-space: nowrap; font-size: 15px; line-height: 20px; color: var(--text-2); }
+.ring-card, .door-card div { display: flex; align-items: center; gap: 12px; }
+.ring-card b, .door-card b { display: block; font-size: 17px; line-height: 23px; font-weight: 600; color: var(--text); }
+.ring-card .tile, .door-card .tile { width: 40px; height: 40px; }
+.door-card .button { margin-top: 14px; }
+
+/* Feature tiles. The transparent rim makes the gaps between inline images even: 12 px across and down. */
+.canvas[class*="feature-"] { background: none; border: 0; border-radius: 0; }
+.feature { left: 4px; top: 3px; width: 262px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.art { position: relative; width: 420px; height: 278px; zoom: .61905; overflow: hidden; background: var(--panel-2); }
+.art > * { position: absolute; }
+.art .card { border-width: 1.62px; }
+.caption { padding: 13px 16px 0; border-top: 1px solid var(--line); font-size: 14px; line-height: 19px; color: var(--text-2); }
+.caption b { display: block; margin-bottom: 3px; font-size: 17px; line-height: 23px; font-weight: 600; letter-spacing: -.01em; color: var(--text); }
+.art .console { display: flex; align-items: center; width: 72px; height: 36px; padding: 0 9px; border-color: var(--line-strong); }
+.console i { width: 18px; height: 18px; border-radius: 3px; background: var(--fill); }
+.console u { flex: 1; height: 2px; margin-left: 9px; background: var(--line-strong); }
+.check { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--green); color: var(--surface); }
+.check .icon { stroke-width: 3; }

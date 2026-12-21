@@ -1,0 +1,149 @@
+# HomeKit doorbell
+
+Every Call target can become a video doorbell in Apple Home. The integration connects to Apple Home directly, so you need no HomeKit Bridge, Scrypted or Homebridge. [Back to the README](../README.md)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/diagram-homekit-dark.svg">
+    <img src="assets/diagram-homekit-light.svg" width="840" alt="Video and sound come from UniFi Protect, Rings from UniFi Access. Home Assistant has one HomeKit doorbell for each Call target. A Home hub passes them on to iPhone, Apple Watch, HomePod and Apple TV. Your voice goes from the iPhone through Home Assistant to the Intercom.">
+  </picture>
+</p>
+
+This part is new. Automated tests cover it, but ringing, recording and Talkback still have to be tested at a real door.
+
+## Set it up
+
+You need:
+
+- the [camera of the integration](setup.md#camera)
+- an iPhone or iPad with the Home app
+- a Home hub (HomePod or Apple TV) for notifications, recording and access when you are away
+- an iCloud+ plan if you want to record; each doorbell with recording counts as one camera of that plan
+- a [UniFi OS API key](#talkback) if you want to speak to visitors
+
+To add a doorbell:
+
+1. In Home Assistant, open **Settings > Devices & services > UniFi Access Intercom** and select **Add HomeKit doorbell**.
+2. Pick the **Call target**, for example "Flat 2". Leave **Door lock on the doorbell** on if you want to unlock the Door from Apple Home. Select **Submit**.
+3. Home Assistant shows a notification with a QR code and a setup code.
+4. On the iPhone, open the Home app, select **+**, then **Add Accessory**, and scan the QR code. If the app says that the accessory is not certified, select **Add Anyway**.
+5. To record, open the settings of the doorbell in the Home app, then **Recording Options**, and choose **Stream & Allow Recording**.
+
+The notification disappears once the doorbell is paired and returns if you remove it from Apple Home. For the next flat, repeat the steps. A Call target can have one HomeKit doorbell.
+
+## What you get in Apple Home
+
+### Rings
+
+The doorbell rings on iPhone, Apple Watch, HomePod and Apple TV, and only for its own Call target.
+
+Home hubs connect only when they need to. If none is connected when somebody rings, the integration keeps the Ring for up to 20 seconds and sends it as soon as a hub connects.
+
+### Live video
+
+You see the Intercom's own video in full size (1200x1600). Home Assistant passes it on without encoding it again, unless you turn on the [night picture](#night-picture) or [info cards](#info-cards). The Intercom's microphone is quiet, so the integration makes it louder. You can change the **Microphone gain** in the [options](setup.md#options).
+
+Small views, for example in a notification or on the Apple Watch, use the Intercom's smaller Medium or Low channel. This needs the [UniFi OS API key](#talkback), and RTSPS turned on for these channels in UniFi Protect. Otherwise every view uses the High channel.
+
+### Recording
+
+The doorbell supports HomeKit Secure Video. A recording begins up to 4 seconds before the event and ends after 3 minutes at the latest. The Home hub examines the video and keeps only clips in which it sees motion, so a Ring with nobody in the picture leaves no clip.
+
+Recordings start on motion. A Ring of this Call target, an attempt to open the Door and the Door opening each count as motion for 30 seconds.
+
+UniFi Protect has no motion detection for the Intercom. To record people who walk past without ringing, turn on **Motion detection** in the [options](setup.md#options). You also get a motion sensor in Home Assistant.
+
+### Talkback
+
+Talkback plays your voice from the iPhone, iPad or Mac on the speaker of the Intercom. It needs a UniFi OS API key, because UniFi Protect opens the connection. After that, your voice goes from Home Assistant directly to the Intercom.
+
+1. In UniFi OS, open **Settings > Control Plane > Integrations** and create an API key. The token of the UniFi Access app does not work here.
+2. In Home Assistant, open **Settings > Devices & services > UniFi Access Intercom** and select **Reconfigure** in the menu of the entry.
+3. Paste the key into **UniFi OS API key** and select **Submit**. Home Assistant checks it by asking UniFi Protect for its cameras.
+
+The Intercom turns its microphone off while it plays your voice, so you and the visitor have to take turns.
+
+### Unlock
+
+The lock of the Door appears next to the doorbell and in its notification. It unlocks the Door once, and the console locks it again. The system log of UniFi Access names "HomeKit" as who unlocked it.
+
+### Preview crop
+
+The Intercom's picture is portrait, while most previews are landscape. You can choose which part the previews show:
+
+1. On the page of the integration, select the gear (**Configure**), then **Preview crop**.
+2. Choose whether still pictures in Home Assistant are cut too. This includes the action `camera.snapshot`.
+3. Follow the link. On the current camera picture, drag the 16:9 frame, the shape Apple Home asks for. **Whole picture** turns the crop off.
+4. Select **Save**. The dialog in Home Assistant then continues.
+
+The crop applies to the tile and the notification in Apple Home. Live video and recordings show the whole picture. Saving restarts the integration and interrupts a running live view or recording.
+
+### Night picture
+
+At night, the Intercom's picture is almost black. The option **Night picture** makes the live view and the previews brighter and removes noise. Recordings stay as they are. You turn it on in the [options](setup.md#options). It then works while the sun is more than 6 degrees below the horizon.
+
+The video has to be encoded again for this. While a live view is open, that takes about two processor cores of a Raspberry Pi 4, or less if the Pi's video chip can be used. Only one live view at a time gets the night picture, and any others show the normal one. The live view has 960x1280 pixels with a UniFi OS API key and 768x1024 without one, at 15 pictures per second.
+
+Night previews also get fine edges from the day, such as roofs, fences and paving. The camera never moves, so the integration can learn them from daylight pictures. It adds them only where the yard looks as empty as it has learned, and is meant to leave them out where a person, a car or an animal is.
+
+> [!IMPORTANT]
+> The added edges come from earlier pictures and prove nothing about the night. A person or thing as dark as the ground behind it can be missed.
+
+- Learning takes about an hour of daylight and 20 minutes of night. The yard looks different in the light of the Intercom's floodlight, so the integration learns that view separately, from pictures it takes while the light is still on after someone has left. This works best with **Motion detection** on.
+- The pictures stay private in the folder `.storage` of Home Assistant and are deleted when you turn the option off or remove the integration.
+- Previews look best while recording is on in Apple Home, because they can then use the last seconds of video. With recording off, they need the UniFi OS API key. If you have neither, previews stay as they are.
+- The diagnostic sensor **Night preview** on the Intercom shows the progress. *Active, still improving* means that the edges are in use. After 15 day pictures and two nights it changes to *Fully learned*, and new pictures then replace the oldest.
+- After moving the Intercom, press **Relearn view** on its device page. The integration also recognises the new view without the button, but that takes most of a day.
+
+### Info cards
+
+Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. They are off until you choose them:
+
+1. On the page of the integration, select the gear (**Configure**), then **Info cards in the picture**.
+2. Follow the link. On the current camera picture, choose the cards, drag them to their place and pull the dot to change their size. Previews and the live view each have their own arrangement.
+3. Select **Save**.
+
+In previews, the cards cost next to nothing. In the live view they need encoded video:
+
+- While the night picture is active, the cards come with it. The picture is then a fifth smaller (864x1152, or 672x896 without a UniFi OS API key), so that a Raspberry Pi 4 keeps up.
+- By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded with 960x1280 pixels at 15 pictures per second, which takes about 1.3 cores of a Raspberry Pi 4.
+
+Recordings and the camera in Home Assistant never show cards.
+
+## Ports
+
+If your devices are in different networks or VLANs, allow these connections:
+
+| From | To | Used for |
+| --- | --- | --- |
+| Home hubs, iPhones | Home Assistant, TCP port `21100` and up | One port per HomeKit doorbell |
+| Home Assistant | Home hubs, iPhones, UDP ports that change | Live video and sound |
+| Home hubs, iPhones | Home Assistant, UDP ports that change | Your voice, and signs that somebody is still watching |
+| Home Assistant | Intercom, UDP port `8181` | Talkback |
+| Home Assistant | Console, TCP port `443` | UniFi Protect with the UniFi OS API key |
+
+Apple Home finds the doorbell through mDNS (Bonjour). Between networks, your router has to pass mDNS on.
+
+## If you also use the HomeKit Bridge
+
+Exclude the entities of this integration in the HomeKit Bridge of Home Assistant. Otherwise the Door shows up twice.
+
+You can use the Bridge instead of a HomeKit doorbell, but then you have no Talkback and no video from before the event, and it records only when the camera entity sees motion.
+
+## Change or remove a doorbell
+
+To add or remove the lock, open the menu of the doorbell on the page of the integration and select **Reconfigure**. This changes the accessory in Apple Home, so turn recording off and on again in the Home app afterwards.
+
+To remove a doorbell, delete it on the page of the integration, which also deletes its pairing, and then remove it in the Home app.
+
+## Check the connection
+
+Each HomeKit doorbell has its own device in Home Assistant. Its sensor **Last Home hub connection** shows when a Home hub or an iPhone was last connected. If something does not work, see [Troubleshooting](troubleshooting.md#homekit-doorbell).
+
+## Limits
+
+- Talkback is not available from a Home Assistant dashboard.
+- With several Intercoms on one console, every HomeKit doorbell shows the camera and the Door of the Intercom with the lowest id.
+- The Intercom sends H.264 video. The new recording technology of iOS 27 works only with HEVC, so the doorbell uses the earlier one.
+
+[ADR 0004](adr/0004-native-homekit-doorbell.md) and [ADR 0005](adr/0005-hap-python-in-process.md) explain why the integration has its own HomeKit server.

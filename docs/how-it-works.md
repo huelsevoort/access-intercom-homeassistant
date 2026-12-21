@@ -1,0 +1,126 @@
+# How it works
+
+Connections, the way of a Ring, recovery from errors, and the load on your computer. [Back to the README](../README.md)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/diagram-overview-dark.svg">
+    <img src="assets/diagram-overview-light.svg" width="840" alt="Intercom, Intercom Viewer and Door belong to the UniFi console. The console and Home Assistant exchange live state, actions, Rings and, if you want, the camera stream. Home Assistant passes them on to your phone, a chime, a dashboard and Apple Home.">
+  </picture>
+</p>
+
+The integration covers the Intercom, its Intercom Viewers and the Doors it releases, together called the **Access chain**. It talks to the console through the official UniFi Access developer API. Some messages in Home Assistant say *controller* and mean the console.
+
+The domain of the integration is `unifi_access_intercom`. It has its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), so that it can run next to the `unifi_access` integration of Home Assistant without version conflicts ([ADR 0001](adr/0001-own-api-client-library.md)).
+
+## Data updates
+
+The integration keeps one WebSocket open to the console. Over it, the console pushes what changes: online or offline, locked or unlocked, open or closed, access events, lock rules, evacuation and lockdown.
+
+At the start, after a reconnect and once an hour, the integration reads the device list, the lock rules, the emergency modes and the access methods of the Intercom. It does the same when the console announces a new device, name, place or picture of the Door. If the hourly read fails, the next one follows an hour later.
+
+### When the connection drops
+
+Most interruptions are short, so nothing changes for the first 10 seconds. After that the entities become unavailable and the log gets one line. The integration keeps trying, with growing delays of up to one minute. Once connected, it writes another line to the log and reads the device list to catch up. If that read fails, it repeats it every 30 seconds.
+
+### When the token is refused
+
+The console also refuses valid tokens while it starts or updates. That is why Home Assistant asks for a new token only after 5 refusals in a row. The entities are unavailable while the token does not work. Even after asking, the integration tries the old token every 10 minutes, and the question disappears if it works again.
+
+## Devices that come and go
+
+New Intercoms, Intercom Viewers and Doors appear with their entities as soon as the console lists them.
+
+When a device has been missing from the console's list for 10 minutes, the next update removes it with its entities. You can also delete it yourself on its device page. If the console suddenly lists no Intercom at all, the integration takes that for an error and removes nothing.
+
+Call targets follow the directory of the Intercom, see [Doorbell](doorbell.md#call-targets).
+
+## Rings
+
+### The webhook
+
+At the start, the integration registers a webhook in Home Assistant and tells the console to send three events to it: `access.doorbell.incoming`, `access.doorbell.completed` and `access.door.unlock`. UniFi Access lists it as `Home Assistant (<entry id>)`.
+
+- The console must be able to reach the internal URL of Home Assistant (**Settings > System > Network**).
+- Home Assistant accepts these deliveries only from the local network.
+- Every delivery needs a valid `Signature`. After a refused one, the integration registers the webhook again to get a fresh key, at most once an hour. The log mentions only the first refusal.
+- When you disable, reload or remove the integration, it deletes the webhook from the console. After a restart of Home Assistant, it finds the old webhook there and uses or replaces it.
+
+### The backup
+
+The system log of UniFi Access also lists Rings, a few seconds later. How often the integration reads it depends on the webhook:
+
+| The webhook | The system log is read |
+| --- | --- |
+| has never delivered to this address, or could not be registered | every 5 seconds, and its Rings fire the same events |
+| has delivered | every 5 minutes, and 3 seconds after a missed Ring, to detect a webhook that stopped |
+| stopped delivering | every 5 seconds until the next delivery |
+
+The integration remembers across restarts that the webhook has delivered. If the address of Home Assistant changes, the new one starts at the first row. If the system log cannot be read, the integration asks less often, down to once a minute.
+
+### When the webhook stops
+
+The integration checks the webhook every hour and after each reconnect. If somebody deleted it on the console, or if the address of Home Assistant has changed, the integration registers it again. After a failure it retries in 30 seconds, then with growing delays of up to 30 minutes.
+
+A new firewall rule can also block the deliveries while the webhook still exists. The integration then finds out at the next Ring in the system log, so this first Ring is late, a missed one by about a minute. If more than 2 minutes have passed by then, the doorbell stays silent, because the visitor has left. From then on the system log takes over and the integration registers a new webhook. A notice under **Settings > System > Repairs** lists what to check, and disappears with the next delivery.
+
+[ADR 0003](adr/0003-rings-per-call-target.md) explains why Rings work this way.
+
+## What the integration repairs
+
+| Problem | What happens |
+| --- | --- |
+| The webhook was deleted, the address changed, or it could not be registered | It is registered again, see [above](#when-the-webhook-stops) |
+| The webhook stops delivering | The system log takes over until a new webhook works |
+| The token is refused | The old one is tried again, and Home Assistant asks for a new one after 5 refusals |
+| The connection is gone for less than 10 seconds | The entities stay available |
+| A change was not announced | The hourly read picks it up |
+| The console has a new IP address | The integration usually follows, see [Setup](setup.md#how-the-console-is-found) |
+| The video stream stops or sends nothing for 15 seconds | It is started again. If it is still down after 10 minutes, a notice appears until it is back. |
+| UniFi Protect does not answer | Talkback and the small video channels pause until it does |
+| The port of a HomeKit doorbell is in use | A notice appears, and the integration tries again in the background |
+| A picture for Apple Home fails or takes too long | The video buffer, UniFi Protect and the stream are tried in turn, then the last picture is shown |
+| An iPhone disappears during a live view | The live view ends after 30 seconds of silence |
+| HomeKit does not start | Everything else keeps working |
+
+## Performance
+
+Home Assistant often runs on a small computer, so the integration normally copies video without encoding it again, and all HomeKit doorbells share one video buffer. [Pull request 57](https://github.com/huelsevoort/access-intercom-homeassistant/pull/57) lowered the load further:
+
+| What | Before | Now |
+| --- | --- | --- |
+| Video buffer, share of one processor core in Home Assistant | 0.78 % | 0.23 to 0.28 % |
+| Video buffer, how often it wakes Home Assistant in 15 seconds | 1665 times | about 100 times |
+| Snapshot from the video buffer, video read | 8288 KiB | 155 KiB |
+| Motion detection, processor time of FFmpeg per minute of video | 768 ms | 515 ms |
+| Motion detection, processor time in Home Assistant per frame | 0.206 ms | 0.01 ms |
+| System log after a restart, once the webhook has delivered | every 5 seconds until somebody rings | every 5 minutes |
+
+We measured this in a cloud container with a test stream of 6.8 Mbps. On a Raspberry Pi with a real Intercom, the numbers will differ. The first two rows count the work inside Home Assistant and leave out FFmpeg, which copies the video in its own process.
+
+The video buffer runs while recording is on in Apple Home, and motion detection runs if you turn it on. Without them, video is read only when somebody needs a picture.
+
+Rings by webhook arrived in under a second on a real console with Access 4.3.
+
+### Night picture and info cards
+
+The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-cards) in the live view need the video to be encoded again while someone is watching. We measured this on a Raspberry Pi 4, where 100 % is one of its four cores:
+
+| Live view, 960x1280 at 15 pictures per second | Processor | Speed |
+| --- | --- | --- |
+| Night picture from the Medium channel (with a UniFi OS API key) | 176 % | 1.30 times real time |
+| Night picture from the High channel | 214 % | 1.12 times real time |
+| Night picture and info cards | 237 % | 0.88 times real time |
+| Info cards by day | 129 % | keeps up |
+
+The High channel barely keeps up, so the integration uses 768x1024 there. The night picture with info cards does not keep up at this size, so it is a fifth smaller. We have not measured the smaller size on the Raspberry Pi yet. A night preview takes about 1.6 seconds.
+
+## Device page
+
+The page of an Intercom or an Intercom Viewer shows its firmware, its serial number and a link to UniFi Access. The serial number is the MAC address, which UniFi Access also uses as the id of the device.
+
+UniFi Access cannot be asked for the firmware directly. The integration takes it from the newest `access.device.upgrade` entry of the last year in the system log, and later from messages about the device. A device without an update in the last year shows no firmware until its first message.
+
+## Specification
+
+The specifications are issue [#23](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23) for UniFi Access and issue [#35](https://github.com/huelsevoort/access-intercom-homeassistant/issues/35) for the HomeKit doorbell.
