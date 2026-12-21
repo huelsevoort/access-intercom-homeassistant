@@ -35,6 +35,15 @@
       "qr_code_enabled": {
         "default": "mdi:qrcode"
       }
+    },
+    "sensor": {
+      "night_preview": {
+        "default": "mdi:weather-night",
+        "state": {
+          "no_picture": "mdi:alert",
+          "view_changed": "mdi:alert"
+        }
+      }
     }
   },
   "services": {

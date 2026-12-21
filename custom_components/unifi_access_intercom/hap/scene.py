@@ -44,6 +44,8 @@ DAY_NEEDED: Final = 5
 NIGHTS_KEEP: Final = 4
 NIGHT_KEEP: Final = 4  # pictures of one night in one kind of light
 NIGHT_NEEDED: Final = 2
+# With two nights known, a car parked for one of them does not count.
+NIGHTS_COMPLETE: Final = 2
 
 # Log detail is stored in a signed byte: +-1 is a factor of e.
 DETAIL_SCALE: Final = 127.0
@@ -203,6 +205,32 @@ class Scene:
     def ready(self) -> bool:
         """Whether enough is known to change a picture."""
         return self.days >= DAY_NEEDED and self.nights >= NIGHT_NEEDED
+
+    @property
+    def full_nights(self) -> int:
+        """Nights with enough pictures to be known by themselves."""
+        numbers = [night.number for night in self._nights]
+        return sum(numbers.count(n) >= NIGHT_NEEDED for n in set(numbers))
+
+    @property
+    def complete(self) -> bool:
+        """Whether new pictures only replace older ones from here on."""
+        return self.days >= DAY_KEEP and self.full_nights >= NIGHTS_COMPLETE
+
+    @property
+    def share(self) -> float:
+        """How far it is to ``complete``, 0 to 1."""
+        if self.complete:
+            return 1.0
+        numbers = [night.number for night in self._nights]
+        counts = sorted(min(numbers.count(n), NIGHT_NEEDED) for n in set(numbers))
+        needed = NIGHTS_COMPLETE * NIGHT_NEEDED
+        return (self.days + sum(counts[-NIGHTS_COMPLETE:])) / (DAY_KEEP + needed)
+
+    @property
+    def looks_changed(self) -> bool:
+        """Whether the last day picture did not show what was learned."""
+        return self._unlike > 0
 
     def forget(self) -> None:
         """Start over, for example after the camera was moved."""

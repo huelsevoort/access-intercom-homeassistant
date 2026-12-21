@@ -14,7 +14,7 @@ import asyncio
 import logging
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, override
 
@@ -29,15 +29,19 @@ from pyhap.delegates import CharacteristicDelegate
 
 from .crop import Crop, crop_jpeg
 from .ffmpeg import (
+    DAY_FPS,
     JPEG_INPUT,
+    NIGHT_FPS,
     NIGHT_HEIGHT,
     NIGHT_HIGH_HEIGHT,
+    NIGHT_HIGH_LAYER_HEIGHT,
+    NIGHT_LAYER_HEIGHT,
     TS_INPUT,
     Sources,
+    encoded_video_args,
     input_args,
     live_args,
     night_snapshot_args,
-    night_video_args,
     read_errors,
     snapshot_args,
     stop_process,
@@ -45,6 +49,7 @@ from .ffmpeg import (
 )
 from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
 from .night import EARLY_FAILURE_S, NightView
+from .overlay import LiveLayer, Placed, VideoFacts, View, draw_on_jpeg
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
 from .scene import Scene
@@ -125,7 +130,13 @@ class DoorbellHooks:
     fetch_image: Callable[[], Awaitable[bytes]] | None = None
     # The part of the picture that previews show; None for all of it.
     crop: Callable[[], Crop | None] = lambda: None
-    # The night picture; None while the option is off.
+    # Info cards for a picture seen at a time (Unix), with what is known of
+    # its video.
+    cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
+        lambda _view, _time, _facts: ()
+    )
+    # Live views that are encoded here (night picture, info cards by day);
+    # None while no option needs that.
     night: NightView | None = None
     # What the camera sees by day, to sharpen night previews with.
     scene: Callable[[], Scene | None] = lambda: None
@@ -393,14 +404,21 @@ class IntercomDoorbell(Camera):
     ) -> bool:
         """Send the channel that fits the requested size; Opus audio.
 
-        The video is copied, or filtered while it is dark (``NightView``).
+        The video is copied, or encoded here if an option needs it
+        (``NightView``).
         """
         session_id = session_info["id"]
         now = self.driver.loop.time()
         night = self.hooks.night
         filtered = night is not None and night.claim(session_id)
         source = self._source_for(stream_config, filtered=filtered)
-        live = LiveView(source, dict(stream_config), now, filtered=filtered)
+        live = LiveView(
+            source,
+            dict(stream_config),
+            now,
+            filtered=filtered,
+            night=night is not None and filtered and night.dark,
+        )
         session_info["live"] = live
         live.rtcp = self._listen_rtcp(live)
         receiver = session_info.get("audio_backchannel")
@@ -421,36 +439,62 @@ class IntercomDoorbell(Camera):
             height = min(height, NIGHT_HEIGHT)
         return self.sources.for_height(height)
 
-    def _night_video(self, live: LiveView) -> list[str] | None:
-        """Video arguments of the night picture, None to copy the stream."""
+    async def _encoded_video(
+        self, live: LiveView
+    ) -> tuple[list[str] | None, LiveLayer | None]:
+        """Video arguments and info cards; (None, None) to copy the stream."""
         if not live.filtered or self.hooks.night is None:
-            return None
+            return None, None
         # The video chip takes widths in steps of 32; the low channel has 360.
         small = live.source == self.sources.low
-        big = NIGHT_HIGH_HEIGHT if live.source == self.sources.high else NIGHT_HEIGHT
-        return night_video_args(
+        high = live.source == self.sources.high
+        if small:
+            height = LOW_HEIGHT
+        elif live.night and self.hooks.cards(View.LIVE, time.time(), None):
+            height = NIGHT_HIGH_LAYER_HEIGHT if high else NIGHT_LAYER_HEIGHT
+        else:
+            height = NIGHT_HIGH_HEIGHT if high else NIGHT_HEIGHT
+        layer = await self._live_layer(live, height)
+        video = encoded_video_args(
             live.config,
-            height=LOW_HEIGHT if small else big,
+            height=height,
             hardware=self.hooks.night.hardware and not small,
+            night=live.night,
+            layer_top=layer.top if layer else None,
         )
+        return video, layer
+
+    async def _live_layer(self, live: LiveView, height: int) -> LiveLayer | None:
+        """Draw the info cards of a live view, None if it has none."""
+        size = (height * 3 // 4, height)  # all channels are portrait 3:4
+        facts = VideoFacts(NIGHT_FPS if live.night else DAY_FPS, size)
+        layer = LiveLayer(lambda at: self.hooks.cards(View.LIVE, at, facts), size)
+        try:
+            return layer if await layer.async_prepare() else None
+        except Exception:
+            _LOGGER.exception("The live view goes without info cards")
+            return None
 
     async def _start_ffmpeg(self, session_id: UUID, live: LiveView) -> bool:
         """Start sending; the controller chose address, ports and keys."""
         config = live.config
         size = f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
         channel = self._channel_name(live.source)
+        video, layer = await self._encoded_video(live)
         try:
             args = live_args(
                 live.source,
                 config,
                 gain_db=self.hooks.gain_db(),
                 restarts=live.restarts,
-                video=self._night_video(live),
+                video=video,
             )
             live.process = await asyncio.create_subprocess_exec(
                 self._ffmpeg,
                 *args,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=(
+                    asyncio.subprocess.PIPE if layer else asyncio.subprocess.DEVNULL
+                ),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -458,7 +502,10 @@ class IntercomDoorbell(Camera):
             _LOGGER.warning("Live view could not start: %s", err)
             self.hooks.note("Live view could not start")
             return False
-        if live.filtered:
+        if layer is not None and live.process.stdin is not None:
+            self._spawn(layer.async_feed(live.process.stdin))
+            channel += " (info cards)"
+        if live.night:
             channel += " (night picture)"
         _LOGGER.debug("Live view %s from the %s channel", size, channel)
         self.hooks.note(f"Live view {size} from the {channel} channel")
@@ -505,7 +552,7 @@ class IntercomDoorbell(Camera):
     ) -> None:
         """Free the live view when ffmpeg ends by itself, and say why it did.
 
-        A night picture that fails right away is replaced by the copied one.
+        An encoded video that fails right away is replaced by the copied one.
         """
         started = self.driver.loop.time()
         assert proc.stderr is not None  # noqa: S101 - PIPE above
@@ -523,8 +570,8 @@ class IntercomDoorbell(Camera):
             and self.driver.loop.time() - started < EARLY_FAILURE_S
         ):
             self.hooks.night.failed(session_id)
-            self.hooks.note("Night picture failed, going on with the normal picture")
-            live.filtered = False
+            self.hooks.note("Encoding failed, going on with the normal picture")
+            live.filtered = live.night = False
             live.source = self._source_for(live.config, filtered=False)
             live.restarts += 1
             if await self._start_ffmpeg(session_id, live):
@@ -680,11 +727,25 @@ class IntercomDoorbell(Camera):
             del self._images[next(iter(self._images))]
 
     async def _make_image(self, height: int) -> bytes:
-        """Take the chosen part; at night add the day's detail once it is known."""
+        """Take the chosen part and draw the info cards into it.
+
+        At night the day's detail is added before that, once it is known.
+        """
         crop = self.hooks.crop()
         image, filtered = await self.async_take_picture(height, crop)
-        if not filtered:
-            return image
+        if filtered:
+            image = await self._finish_night_image(image, crop)
+        rate = self.recorder.prebuffer.rate()
+        facts = VideoFacts(rate[0], kbps=rate[1]) if rate else None
+        try:
+            if cards := self.hooks.cards(View.PREVIEW, time.time(), facts):
+                loop = asyncio.get_running_loop()
+                image = await loop.run_in_executor(None, draw_on_jpeg, image, cards)
+        except Exception:
+            _LOGGER.exception("The preview goes without info cards")
+        return image
+
+    async def _finish_night_image(self, image: bytes, crop: Crop | None) -> bytes:
         loop = asyncio.get_running_loop()
         scene = self.hooks.scene()
         if scene is not None and scene.ready:

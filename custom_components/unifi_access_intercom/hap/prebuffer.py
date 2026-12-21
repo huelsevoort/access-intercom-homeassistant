@@ -38,6 +38,8 @@ VIDEO_PID: Final = 0x100
 MAX_BACKLOG: Final = 32 * 1024 * 1024
 # A keyframe older than this is no picture of now (the stream hangs).
 MAX_KEYFRAME_AGE_S: Final = 12.0
+# Less of the stream says too little about its rate.
+MIN_RATE_S: Final = 2.0
 
 
 class LostSyncError(Exception):
@@ -257,6 +259,23 @@ class TsPrebuffer:
         if len(pictures) < 2:  # noqa: PLR2004 - the keyframe itself is unfinished
             return None
         return self._pat + self._pmt + data[: pictures[-1]]
+
+    def rate(self) -> tuple[int, float] | None:
+        """Pictures and kilobits per second of the stream, None if unknown."""
+        if len(self._ring) < 2 or (  # noqa: PLR2004
+            self._ring[-1].arrived < self._clock() - MAX_KEYFRAME_AGE_S
+        ):
+            return None
+        span = self._ring[-1].arrived - self._ring[0].arrived
+        if span < MIN_RATE_S:
+            return None
+        # What arrived with the first chunk belongs to the time before it.
+        chunks = list(itertools.islice(self._ring, 1, None))
+        pictures = sum(
+            pid == VIDEO_PID for chunk in chunks for _, pid in unit_starts(chunk.data)
+        )
+        size = sum(len(chunk.data) for chunk in chunks)
+        return round(pictures / span), size * 8 / 1000 / span
 
     def last_keyframe(self) -> bytes | None:
         """Return PAT, PMT and exactly the newest complete keyframe.

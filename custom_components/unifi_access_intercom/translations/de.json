@@ -179,6 +179,24 @@
     "sensor": {
       "homekit_last_connected": {
         "name": "Letzte Verbindung eines Home-Hubs"
+      },
+      "night_preview": {
+        "name": "Nachtvorschau",
+        "state": {
+          "learning": "Lernt",
+          "improving": "Aktiv, wird noch besser",
+          "complete": "Fertig gelernt",
+          "no_picture": "Kein Bild von der Kamera",
+          "view_changed": "Die Ansicht hat sich geändert"
+        },
+        "state_attributes": {
+          "day_pictures": {
+            "name": "Tagbilder"
+          },
+          "night_pictures": {
+            "name": "Nachtbilder"
+          }
+        }
       }
     }
   },
@@ -358,7 +376,8 @@
         "title": "Was möchtest du ändern?",
         "menu_options": {
           "settings": "Mikrofon, Bewegung und Nachtbild",
-          "crop": "Bildausschnitt der Vorschau"
+          "crop": "Bildausschnitt der Vorschau",
+          "overlay": "Infoboxen im Bild"
         }
       },
       "settings": {
@@ -391,7 +410,8 @@
       "not_loaded": "Die Integration läuft gerade nicht. Bitte versuch es noch einmal, sobald sie geladen ist."
     },
     "progress": {
-      "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter."
+      "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter.",
+      "overlay_page": "{link}Infoboxen auswählen und platzieren{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Sobald du dort gespeichert hast, geht es hier von selbst weiter."
     }
   },
   "config_subentries": {
