@@ -15,6 +15,7 @@ dev = [
     "ruff>=0.14",
     # Keep in step with manifest.json.
     "unifi-access-intercom==0.4.2",
+    "unifi-discovery==1.5.0",
 ]
 
 [tool.uv]

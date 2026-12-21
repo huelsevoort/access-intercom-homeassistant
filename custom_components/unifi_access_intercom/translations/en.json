@@ -1,5 +1,6 @@
 {
   "config": {
+    "flow_title": "{name} ({host})",
     "step": {
       "user": {
         "title": "Connect to UniFi Access",
@@ -11,8 +12,20 @@
           "verify_ssl": "Verify SSL certificate"
         },
         "data_description": {
-          "host": "IP address or host name of the console running UniFi Access.",
+          "host": "IP address or host name of the console running UniFi Access. Consoles found on your network can be picked; any other address can be typed.",
           "port": "Port of the Access developer API, usually 12445.",
+          "api_token": "The Access API token, not a UniFi OS API key.",
+          "verify_ssl": "Leave off for the console's self-signed certificate."
+        }
+      },
+      "discovery_confirm": {
+        "title": "Connect to {name}",
+        "description": "UniFi Access was found on {name} ({host}). Create an API token in the UniFi Access app under Settings > Security > Advanced > API Token. Give it these permissions: Users and groups (view), Visitors (edit), Locations (edit), Device (edit), System log (view), Webhooks (edit), Credentials (view).",
+        "data": {
+          "api_token": "API token",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
           "api_token": "The Access API token, not a UniFi OS API key.",
           "verify_ssl": "Leave off for the console's self-signed certificate."
         }
@@ -67,7 +80,12 @@
     "abort": {
       "already_configured": "Device is already configured",
       "reconfigure_successful": "Reconfiguration was successful",
-      "reauth_successful": "Re-authentication was successful"
+      "reauth_successful": "Re-authentication was successful",
+      "no_access": "No UniFi Access found at this address.",
+      "already_in_progress": "Configuration flow is already in progress"
+    },
+    "progress": {
+      "search": "Searching your network for UniFi consoles. This takes about 10 seconds."
     }
   },
   "entity": {

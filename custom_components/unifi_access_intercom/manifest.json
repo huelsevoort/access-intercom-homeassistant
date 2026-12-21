@@ -4,13 +4,168 @@
   "codeowners": ["@huelsevoort"],
   "config_flow": true,
   "dependencies": ["http", "stream", "webhook"],
+  "dhcp": [
+    {
+      "macaddress": "00156D*"
+    },
+    {
+      "macaddress": "002722*"
+    },
+    {
+      "macaddress": "0418D6*"
+    },
+    {
+      "macaddress": "0CEA14*"
+    },
+    {
+      "macaddress": "18E829*"
+    },
+    {
+      "macaddress": "1C0B8B*"
+    },
+    {
+      "macaddress": "1C6A1B*"
+    },
+    {
+      "macaddress": "245A4C*"
+    },
+    {
+      "macaddress": "24A43C*"
+    },
+    {
+      "macaddress": "265A4C*"
+    },
+    {
+      "macaddress": "28704E*"
+    },
+    {
+      "macaddress": "2CE5BD*"
+    },
+    {
+      "macaddress": "44D9E7*"
+    },
+    {
+      "macaddress": "58D61F*"
+    },
+    {
+      "macaddress": "602232*"
+    },
+    {
+      "macaddress": "682E3C*"
+    },
+    {
+      "macaddress": "687251*"
+    },
+    {
+      "macaddress": "68D79A*"
+    },
+    {
+      "macaddress": "6C63F8*"
+    },
+    {
+      "macaddress": "70A741*"
+    },
+    {
+      "macaddress": "7483C2*"
+    },
+    {
+      "macaddress": "74ACB9*"
+    },
+    {
+      "macaddress": "74F92C*"
+    },
+    {
+      "macaddress": "74FA29*"
+    },
+    {
+      "macaddress": "784558*"
+    },
+    {
+      "macaddress": "788A20*"
+    },
+    {
+      "macaddress": "802AA8*"
+    },
+    {
+      "macaddress": "847848*"
+    },
+    {
+      "macaddress": "8C3066*"
+    },
+    {
+      "macaddress": "8CEDE1*"
+    },
+    {
+      "macaddress": "9041B2*"
+    },
+    {
+      "macaddress": "942A6F*"
+    },
+    {
+      "macaddress": "9C05D6*"
+    },
+    {
+      "macaddress": "A4F8FF*"
+    },
+    {
+      "macaddress": "A89C6C*"
+    },
+    {
+      "macaddress": "AC8BA9*"
+    },
+    {
+      "macaddress": "B4FBE4*"
+    },
+    {
+      "macaddress": "CC35D9*"
+    },
+    {
+      "macaddress": "D021F9*"
+    },
+    {
+      "macaddress": "D489C1*"
+    },
+    {
+      "macaddress": "D8B370*"
+    },
+    {
+      "macaddress": "D8C262*"
+    },
+    {
+      "macaddress": "DC9FDB*"
+    },
+    {
+      "macaddress": "E063DA*"
+    },
+    {
+      "macaddress": "E43883*"
+    },
+    {
+      "macaddress": "F09FC2*"
+    },
+    {
+      "macaddress": "F492BF*"
+    },
+    {
+      "macaddress": "F4E2C6*"
+    },
+    {
+      "macaddress": "FCECDA*"
+    }
+  ],
   "documentation": "https://github.com/huelsevoort/access-intercom-homeassistant",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/huelsevoort/access-intercom-homeassistant/issues",
   "loggers": ["unifi_access_intercom"],
   "requirements": [
-    "unifi-access-intercom==0.4.2"
+    "unifi-access-intercom==0.4.2",
+    "unifi-discovery>=1.5.0"
+  ],
+  "ssdp": [
+    {
+      "manufacturer": "Ubiquiti Networks"
+    }
   ],
   "version": "0.1.0"
 }

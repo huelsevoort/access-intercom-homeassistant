@@ -26,6 +26,7 @@ dev = [
     { name = "pyturbojpeg" },
     { name = "ruff" },
     { name = "unifi-access-intercom" },
+    { name = "unifi-discovery" },
 ]
 
 [package.metadata]
@@ -39,6 +40,7 @@ dev = [
     { name = "pyturbojpeg", specifier = "==1.8.3" },
     { name = "ruff", specifier = ">=0.14" },
     { name = "unifi-access-intercom", specifier = "==0.4.2" },
+    { name = "unifi-discovery", specifier = "==1.5.0" },
 ]
 
 [[package]]
@@ -2596,6 +2598,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/08/64/a99f27d3b4347486c7bfc0aa516016c46dc4c0f380ffccbd742a61af1eda/PyRIC-0.1.6.3.tar.gz", hash = "sha256:b539b01cafebd2406c00097f94525ea0f8ecd1dd92f7731f43eac0ef16c2ccc9", size = 870401, upload-time = "2016-12-04T07:54:48.374Z" }
 
 [[package]]
+name = "pyroute2"
+version = "0.9.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "win-inet-pton", marker = "sys_platform == 'win32'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ea/c4/b0371b2f08a8ce1275e3118486658c6dabd59292ddb5f6a8594ed1e18881/pyroute2-0.9.8.tar.gz", hash = "sha256:ceaf4a5920a9fa8052195a714013c5920ba7644c43c99c5be665891837c8ce2c", size = 496196, upload-time = "2026-12-12T23:53:59.632Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/76/e4/c05867a3f67562cc473fa777bd5d747096d72d8f68cd9223edbc0299925d/pyroute2-0.9.8-py3-none-any.whl", hash = "sha256:4da73bd27ac317f482571fb5a88efd7ce8d7b5a823b0c7d405147d8d3d347458", size = 492393, upload-time = "2026-12-12T23:53:55.663Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "9.0.3"
 source = { registry = "https://pypi.org/simple" }
@@ -3303,6 +3317,19 @@ wheels = [
 ]
 
 [[package]]
+name = "unifi-discovery"
+version = "1.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "pyroute2" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/21/48/2eb059d6e1c7da43301e7b6158eed31f3597a48314b140e403bbeca1d149/unifi_discovery-1.5.0.tar.gz", hash = "sha256:dc3ce04767b146678c6c4630ad7ae4b4c83426f5001ffad610caca779adf9dbe", size = 21266, upload-time = "2026-06-14T21:14:06.857Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/13/59/0407eed2cf706d348ac6788f0f163ad65ec503063c6601baf6e27d07da94/unifi_discovery-1.5.0-py3-none-any.whl", hash = "sha256:78be0e3d6a291c5c3d8bbb2cf7fd2234172e172d641b38fdaef86414b6d3b345", size = 19621, upload-time = "2026-06-14T21:14:05.589Z" },
+]
+
+[[package]]
 name = "urllib3"
 version = "2.8.1"
 source = { registry = "https://pypi.org/simple" }
@@ -3366,6 +3393,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/80/e8/050ffe3b71ff44d3885eee2bed763ca937e2a30bc950d866f22ba657776b/webrtc_models-0.3.0.tar.gz", hash = "sha256:559c743e5cc3bcc8133be1b6fb5e8492a9ddb17151129c21cbb2e3f2a1166526", size = 9411, upload-time = "2024-11-18T17:43:45.682Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f2/e7/62f29980c9e8d75af93b642a0c37aa8e201fd5268ba3a7179c172549bac3/webrtc_models-0.3.0-py3-none-any.whl", hash = "sha256:8fddded3ffd7ca837de878033501927580799a2c1b7829f7ae8a0f43b49004ea", size = 7476, upload-time = "2024-11-18T17:43:44.165Z" },
+]
+
+[[package]]
+name = "win-inet-pton"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/da/0b1487b5835497dea00b00d87c2aca168bb9ca2e2096981690239e23760a/win_inet_pton-1.1.0.tar.gz", hash = "sha256:dd03d942c0d3e2b1cf8bab511844546dfa5f74cb61b241699fa379ad707dea4f", size = 2949, upload-time = "2019-02-19T17:46:23.925Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/be/31/ff772a44aa56319df8afbb0b34f1a856f66f05b9d5f1fed917849e47fdae/win_inet_pton-1.1.0-py2.py3-none-any.whl", hash = "sha256:eaf0193cbe7152ac313598a0da7313fb479f769343c0c16c5308f64887dc885b", size = 4848, upload-time = "2019-02-19T17:46:22.182Z" },
 ]
 
 [[package]]

@@ -45,11 +45,11 @@ rules:
   devices: done
   diagnostics: done
   discovery:
-    status: exempt
-    comment: The Access developer API announces itself nowhere (no mDNS, SSDP or DHCP signature that tells Access apart from other UniFi OS apps), so the host is entered by hand.
+    status: done
+    comment: The developer API announces itself nowhere, so SSDP and DHCP matches of any Ubiquiti device only start a probe of that address and of the default gateway.
   discovery-update-info:
-    status: exempt
-    comment: No discovery, see above; reconfigure changes the host.
+    status: done
+    comment: The entry follows the console's MAC to a new address once Access no longer answers at the old one.
   docs-data-update: done
   docs-examples: done
   docs-known-limitations: done
