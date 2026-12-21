@@ -21,6 +21,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
 from custom_components.unifi_access_intercom import crop as crop_module
+from custom_components.unifi_access_intercom import pages as pages_module
 from custom_components.unifi_access_intercom.const import (
     CONF_AUDIO_GAIN,
     CONF_PREVIEW_CROP,
@@ -201,7 +202,7 @@ async def test_choose_on_the_page(
     assert "const saved = null;" in await page.text()
     assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
     with patch.object(
-        crop_module, "async_get_stream_image", AsyncMock(return_value=picture())
+        pages_module, "async_get_stream_image", AsyncMock(return_value=picture())
     ):
         image = await web.get(f"{url}/image")
     assert image.status == 200
@@ -282,7 +283,7 @@ async def test_where_the_page_gets_its_picture(
     homekit = entry.runtime_data.homekit
     stream = AsyncMock(return_value=None)
     with (
-        patch.object(crop_module, "async_get_stream_image", stream),
+        patch.object(pages_module, "async_get_stream_image", stream),
         patch.object(homekit, "async_fetch_image", AsyncMock(return_value=b"jpeg")),
     ):
         assert await (await web.get(f"{url}/image")).read() == b"jpeg"
@@ -291,10 +292,10 @@ async def test_where_the_page_gets_its_picture(
         assert (await web.get(f"{url}/image")).status == 503
         stream.assert_awaited_once()
     with (
-        patch.object(crop_module, "site_intercom", return_value=None),
+        patch.object(pages_module, "site_intercom", return_value=None),
         pytest.raises(HomeAssistantError, match="no camera entity"),
     ):
-        await crop_module.async_full_image(hass, entry)
+        await pages_module.async_full_image(hass, entry)
 
 
 @pytest.mark.parametrize("for_camera", [True, False])

@@ -74,6 +74,7 @@ from .hap.prebuffer import TsPrebuffer
 from .hap.pull import Pull
 from .hap.recorder import KEEP_S
 from .hap.server import DoorbellServer
+from .overlay import InfoCards
 from .protect import ProtectAuthError, ProtectClient, ProtectError
 from .rings import RingEvent, RingEventType, ring_signal
 
@@ -110,6 +111,11 @@ def motion_signal(entry: UnifiAccessIntercomConfigEntry) -> str:
 def controller_signal(entry: UnifiAccessIntercomConfigEntry) -> str:
     """Dispatcher signal sent when a Home hub or iPhone connects to a doorbell."""
     return f"{DOMAIN}_{entry.entry_id}_homekit_controller"
+
+
+def learning_signal(entry: UnifiAccessIntercomConfigEntry) -> str:
+    """Dispatcher signal sent when the night picture may have learned something."""
+    return f"{DOMAIN}_{entry.entry_id}_learning"
 
 
 def persist_file(hass: HomeAssistant, entry_id: str, subentry_id: str) -> str:
@@ -212,6 +218,7 @@ class HomeKitDoorbells:
         self.motion: MotionDetector | None = None
         self.night: NightView | None = None
         self.day_detail: DayDetail | None = None
+        self.info_cards = InfoCards(hass, entry)
         self.camera_id: str | None = None
         self.protect_error: str | None = None
         self._protect: ProtectClient | None = None
@@ -278,18 +285,7 @@ class HomeKitDoorbells:
         if not subentries and not self._motion_wanted():
             return
         if subentries:
-            if self.entry.options.get(CONF_NIGHT_PICTURE, False):
-                self.night = NightView(self._is_dark)
-                self.entry.async_create_background_task(
-                    self.hass, self.night.probe(), "homekit night picture probe"
-                )
-                self.day_detail = DayDetail(
-                    self.hass,
-                    self.entry.entry_id,
-                    self._sun_elevation,
-                    self._take_picture,
-                )
-                await self.day_detail.async_start()
+            await self._async_start_encoding()
             self._prebuffer = TsPrebuffer(
                 url,
                 KEEP_S,
@@ -321,6 +317,25 @@ class HomeKitDoorbells:
                 on_outage=partial(self._handle_outage, "motion"),
             )
             self.motion.start()
+
+    async def _async_start_encoding(self) -> None:
+        """Get ready for the night picture and for info cards by day."""
+        night = bool(self.entry.options.get(CONF_NIGHT_PICTURE, False))
+        by_day = self.info_cards.layout.encodes_by_day
+        if night or by_day:
+            self.night = NightView(self._is_dark, night=night, always=by_day)
+            self.entry.async_create_background_task(
+                self.hass, self.night.probe(), "homekit video encoder probe"
+            )
+        if night:
+            self.day_detail = DayDetail(
+                self.hass,
+                self.entry.entry_id,
+                self._sun_elevation,
+                self._take_picture,
+                partial(async_dispatcher_send, self.hass, learning_signal(self.entry)),
+            )
+            await self.day_detail.async_start()
 
     def _sun_elevation(self) -> float:
         """Degrees of the sun above the horizon at Home Assistant's location."""
@@ -475,6 +490,7 @@ class HomeKitDoorbells:
             fetch_image=self.async_fetch_image if has_protect else None,
             gain_db=self._gain,
             crop=partial(entry_crop, self.entry),
+            cards=self.info_cards.cards,
             night=self.night,
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             on_controller=partial(self._handle_controller, subentry_id),
@@ -707,6 +723,7 @@ class HomeKitDoorbells:
             "nights": scene.nights,
             "lights": scene.lights,
             "ready": scene.ready,
+            "stage": self.day_detail.stage,
             "pictures": scene.pictures,
         }
 
@@ -767,6 +784,7 @@ class HomeKitDoorbells:
                 if self.night
                 else None
             ),
+            "info_cards": self.info_cards.layout.as_dict(),
             "motion_frames": self.motion.frames if self.motion else 0,
             "motion_stream": _pull_state(self.motion.pull if self.motion else None),
             "video_buffer": {

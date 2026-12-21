@@ -1,9 +1,11 @@
-"""The night picture: when live view is denoised and brightened, and how.
+"""Which live view is encoded here: for the night picture or for info cards.
 
 The Intercom offers no exposure or night mode, so in the dark the picture is
 filtered here. That costs more than a CPU core of a Pi 4, so only one live
 view at a time gets it; recordings and further views stay copied. Snapshots
 are filtered too: they are small and rare.
+
+Info cards by day (option) need an encoder as well and share that one place.
 """
 
 from __future__ import annotations
@@ -26,16 +28,23 @@ PAUSE_S: Final = 600.0
 
 
 class NightView:
-    """Decide which live view gets the night picture; shared by all doorbells."""
+    """Decide which live view is encoded; shared by all doorbells."""
 
     def __init__(
         self,
         is_dark: Callable[[], bool],
         *,
+        night: bool = True,
+        always: bool = False,
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """``is_dark`` is asked whenever a live view starts."""
+        """``is_dark`` is asked whenever a live view starts.
+
+        ``night`` is the night picture, ``always`` encodes in daylight too.
+        """
+        self._night = night
+        self._always = always
         self._is_dark = is_dark
         self._ffmpeg = ffmpeg
         self._clock = clock
@@ -53,8 +62,13 @@ class NightView:
 
     @property
     def dark(self) -> bool:
-        """Whether it is dark (snapshots ask this; they need no claim)."""
-        return self._is_dark()
+        """Whether pictures need the night look now (snapshots need no claim)."""
+        return self._night and self._is_dark()
+
+    @property
+    def paused(self) -> bool:
+        """Whether live views are copied because encoding failed lately."""
+        return self._paused_until is not None and self._clock() < self._paused_until
 
     async def probe(self) -> None:
         """Let the video chip encode a few frames of the real size."""
@@ -82,10 +96,10 @@ class NightView:
         )
 
     def claim(self, owner: object) -> bool:
-        """Give the night picture to a live view if it is dark and free."""
-        if self._owner is not None or not self._is_dark():
+        """Give the encoder to a live view if it is needed and free."""
+        if self._owner is not None or self.paused:
             return False
-        if self._paused_until is not None and self._clock() < self._paused_until:
+        if not (self._always or self.dark):
             return False
         self._owner = owner
         self.views += 1

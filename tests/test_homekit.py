@@ -959,6 +959,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
                 "nights": 0,
                 "lights": 0,
                 "ready": False,
+                "stage": "learning",
                 "pictures": 0,
             },
         }
@@ -1070,6 +1071,10 @@ async def test_night_previews_get_the_days_detail(
     scene = MagicMock(ready=True, days=5, nights=2, pictures=0)
     scene.enhance.return_value = b"sharper"
     homekit.day_detail.scene = scene
+    sensors = hass.states.async_all("sensor")
+    [sensor] = [s for s in sensors if s.entity_id.endswith("night_preview")]
+    assert sensor.state == "learning"
+    assert sensor.attributes["day_pictures"] == 0
     with night_time():
         assert await acc.async_get_snapshot({"image-height": 480}) == b"sharper"
         assert await homekit._take_picture(960) == (b"\xff\xd8fake-jpeg\xff\xd9", True)
