@@ -29,6 +29,7 @@ from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import sun
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -46,6 +47,7 @@ from .const import (
     CONF_HOMEKIT_PORT,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
+    CONF_NIGHT_PICTURE,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     CONF_VERIFY_SSL,
@@ -60,6 +62,7 @@ from .entity import access_chain_doors, serial_number, site_intercom
 from .hap.accessory import AccessoryInfo, DoorbellHooks
 from .hap.ffmpeg import Sources
 from .hap.motion import MotionDetector
+from .hap.night import NightView
 from .hap.server import DoorbellServer
 from .protect import ProtectClient, ProtectError
 from .rings import RingEvent, RingEventType, ring_signal
@@ -73,6 +76,9 @@ _LOGGER = logging.getLogger(__name__)
 ACTOR_ID: Final = "home_assistant_homekit"
 ACTOR_NAME: Final = "HomeKit"
 QR_URL: Final = "/api/unifi_access_intercom/homekit_qr/{subentry_id}"
+# Mean grey level below which the picture itself counts as dark. The door at
+# night measured about 10; daylight is far above.
+DARK_BRIGHTNESS: Final = 45.0
 _FIRMWARE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 
@@ -172,6 +178,7 @@ class HomeKitDoorbells:
         self.doorbells: dict[str, Doorbell] = {}
         self.sources: Sources | None = None
         self.motion: MotionDetector | None = None
+        self.night: NightView | None = None
         self.camera_id: str | None = None
         self.protect_error: str | None = None
         self._protect: ProtectClient | None = None
@@ -224,6 +231,11 @@ class HomeKitDoorbells:
             return
         assert self.sources is not None  # noqa: S101 - set above
         if subentries:
+            if self.entry.options.get(CONF_NIGHT_PICTURE, False):
+                self.night = NightView(self._is_dark)
+                self.entry.async_create_background_task(
+                    self.hass, self.night.probe(), "homekit night picture probe"
+                )
             address = await network.async_get_source_ip(self.hass)
             async_zc = await zeroconf.async_get_async_instance(self.hass)
             for subentry in subentries:
@@ -249,6 +261,13 @@ class HomeKitDoorbells:
                 ),
             )
             self.motion.start()
+
+    def _is_dark(self) -> bool:
+        """Whether the picture is dark; without own motion detection, the sun."""
+        brightness = self.motion.brightness if self.motion else None
+        if brightness is not None:
+            return brightness < DARK_BRIGHTNESS
+        return not sun.is_up(self.hass)
 
     def _motion_wanted(self) -> bool:
         return bool(self.entry.options.get(CONF_MOTION_DETECTION, False))
@@ -303,6 +322,7 @@ class HomeKitDoorbells:
             unlock=self._unlock if has_lock else None,
             open_talkback=self._talkback if self.camera_id else None,
             gain_db=self._gain,
+            night=self.night,
             on_controller=partial(self._handle_controller, subentry_id),
         )
         server = DoorbellServer(
@@ -497,6 +517,17 @@ class HomeKitDoorbells:
             "protect_camera_found": self.camera_id is not None,
             "protect_error": self.protect_error,
             "motion_detection": self.motion is not None,
+            "night_picture": (
+                {
+                    "dark": self._is_dark(),
+                    "active": self.night.active,
+                    "hardware_encoder": self.night.hardware,
+                    "views": self.night.views,
+                    "failures": self.night.failures,
+                }
+                if self.night
+                else None
+            ),
             "motion_frames": self.motion.frames if self.motion else 0,
             "doorbells": doorbells,
         }

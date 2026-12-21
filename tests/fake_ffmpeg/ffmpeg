@@ -46,6 +46,9 @@ def wait() -> None:
 kind = fmt()
 if "pipe:0" in args:
     sys.stdin.buffer.read(1)
+if "-vf" in args and kind == "rtp" and os.environ.get("FAKE_FFMPEG_NIGHT_FAIL"):
+    sys.stderr.write("fake night failure\n")
+    sys.exit(1)
 if os.environ.get("FAKE_FFMPEG_FAIL") and kind in os.environ["FAKE_FFMPEG_FAIL"]:
     sys.stderr.write("fake failure\n")
     sys.exit(1)
@@ -75,6 +78,9 @@ elif kind == "mpegts":
     wait()
 elif kind in ("image2", "mjpeg"):
     out.write(b"\xff\xd8fake-jpeg\xff\xd9")
+elif kind == "h264":
+    if os.environ.get("FAKE_FFMPEG_V4L2"):
+        out.write(b"\x00\x00\x00\x01\x67")
 elif kind == "rtp":
     sys.stderr.write("live view running\n")
     sys.stderr.flush()

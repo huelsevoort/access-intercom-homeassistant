@@ -19,6 +19,7 @@ from homeassistant.config_entries import ConfigSubentryDataWithId
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import sun
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyhap.client import HAPClient
 from pyhap.client.identity import ClientIdentity
@@ -34,6 +35,7 @@ from custom_components.unifi_access_intercom.const import (
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
     CONF_MOTION_DETECTION,
+    CONF_NIGHT_PICTURE,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
@@ -43,6 +45,8 @@ from custom_components.unifi_access_intercom.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 from custom_components.unifi_access_intercom.hap import accessory as module
+from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
+from custom_components.unifi_access_intercom.hap.motion import MotionDetector
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
     homekit_firmware,
@@ -611,3 +615,113 @@ def test_homekit_firmware() -> None:
     assert homekit_firmware("4.3") == "4.3.0"
     assert homekit_firmware(None) is None
     assert homekit_firmware("beta") is None
+
+
+LIVE_CONFIG: dict[str, Any] = {
+    "address": "127.0.0.1",
+    "v_port": 50000,
+    "a_port": 50002,
+    "v_srtp_key": "vkey",
+    "a_srtp_key": "akey",
+    "height": 1600,
+}
+
+
+def _live_calls(log: Path) -> list[list[str]]:
+    return [c for c in _calls(log) if "rtp" in c]
+
+
+async def test_night_picture_filters_one_live_view_in_the_dark(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    fake_ffmpeg_path: Path,
+) -> None:
+    homekit = await setup(
+        hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
+    )
+    assert homekit.night is not None
+    assert homekit.sources is not None
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    homekit.sources = acc.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
+    first: dict[str, Any] = {"id": "first"}
+    second: dict[str, Any] = {"id": "second"}
+    with patch.object(sun, "is_up", return_value=False):
+        assert await acc.start_stream(first, LIVE_CONFIG)
+        # Night filters the medium channel; a bigger request changes nothing.
+        assert first["source"] == "medium.mp4"
+        proc = first["process"]
+        assert await acc.reconfigure_stream(first, {**LIVE_CONFIG, "height": 1080})
+        assert first["process"] is proc
+        await asyncio.sleep(0.5)
+        # Only one view at a time; the next one is copied.
+        assert await acc.start_stream(second, LIVE_CONFIG)
+        assert second["source"] == RTSPS_URL
+        diagnostics = homekit.as_diagnostics()
+        assert diagnostics["night_picture"] == {
+            "dark": True,
+            "active": True,
+            "hardware_encoder": False,
+            "views": 1,
+            "failures": 0,
+        }
+        # A small view is filtered on the low channel.
+        assert await acc.reconfigure_stream(first, {**LIVE_CONFIG, "height": 360})
+        assert first["source"] == "low.mp4"
+        await asyncio.sleep(0.5)
+        await acc.stop_stream(first)
+        assert not homekit.night.active
+        await acc.stop_stream(second)
+    with patch.object(sun, "is_up", return_value=True):
+        assert await acc.start_stream(first, LIVE_CONFIG)
+        await asyncio.sleep(0.5)
+        await acc.stop_stream(first)
+    for _ in range(100):
+        if len(calls := _live_calls(fake_ffmpeg_path)) == 4:
+            break
+        await asyncio.sleep(0.05)
+    assert sorted("-vf" in c for c in calls) == [False, False, True, True]
+
+
+async def test_night_picture_failure_falls_back_to_the_copy(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("FAKE_FFMPEG_NIGHT_FAIL", "1")
+    homekit = await setup(
+        hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
+    )
+    assert homekit.night is not None
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    session: dict[str, Any] = {"id": "s"}
+    with patch.object(sun, "is_up", return_value=False):
+        assert await acc.start_stream(session, LIVE_CONFIG)
+        broken = session["process"]
+        for _ in range(100):
+            if session["process"] is not broken:
+                break
+            await asyncio.sleep(0.05)
+        assert session["process"] is not broken
+        assert session["filtered"] is False
+        assert session["process"].returncode is None
+        assert homekit.night.failures == 1
+        assert "Night picture failed" in caplog.text
+        await acc.stop_stream(session)
+
+
+async def test_darkness_comes_from_the_picture_when_motion_runs(
+    hass: HomeAssistant, named_targets: MagicMock, mock_stream: StreamList
+) -> None:
+    homekit = await setup(
+        hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
+    )
+    with patch.object(sun, "is_up", return_value=False):
+        homekit.motion = MotionDetector("x", lambda _: None)
+        assert homekit._is_dark()
+        homekit.motion.feed(bytes([120]) * 4800)
+        assert not homekit._is_dark()
+        homekit.motion.feed(bytes([24]) * 4800)
+        assert homekit._is_dark()

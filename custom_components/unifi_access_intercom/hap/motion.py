@@ -71,6 +71,8 @@ class MotionDetector:
         self._last_motion = 0.0
         self.motion = False
         self.frames = 0
+        # Mean grey level (0..255) of the newest frame; None without a stream.
+        self.brightness: float | None = None
 
     @property
     def running(self) -> bool:
@@ -116,6 +118,7 @@ class MotionDetector:
                     self.feed(frame)
             finally:
                 await stop_process(proc)
+                self.brightness = None
             self._previous = None
             if self._clock() - started > MAX_RESTART_DELAY:
                 delay = 1.0
@@ -126,6 +129,7 @@ class MotionDetector:
     def feed(self, frame: bytes) -> None:
         """Take one grey frame (public for tests)."""
         self.frames += 1
+        self.brightness = sum(frame) / len(frame)
         now = self._clock()
         previous, self._previous = self._previous, frame
         if (

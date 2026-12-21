@@ -26,7 +26,17 @@ from pyhap.camera import (
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
-from .ffmpeg import Sources, input_args, live_args, snapshot_args, stop_process, tlv_int
+from .ffmpeg import (
+    NIGHT_HEIGHT,
+    Sources,
+    input_args,
+    live_args,
+    night_video_args,
+    snapshot_args,
+    stop_process,
+    tlv_int,
+)
+from .night import EARLY_FAILURE_S, NightView
 from .recorder import IntercomRecorder
 from .talkback import SessionOpener, TalkbackForwarder
 
@@ -46,6 +56,8 @@ RING_REDELIVER_S: Final = 20.0
 RING_REDELIVER_STEP: Final = 0.25
 SNAPSHOT_TIMEOUT: Final = 15.0
 LIVE_CHECK_DELAY: Final = 5.0
+# Height of the Intercom's low channel, for small live views.
+LOW_HEIGHT: Final = 480
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -83,6 +95,8 @@ class DoorbellHooks:
     open_talkback: SessionOpener | None = None
     # Gain for the Intercom's microphone, live and recorded.
     gain_db: Callable[[], float] = lambda: 12.0
+    # The night picture of live views; None while the option is off.
+    night: NightView | None = None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
 
@@ -306,34 +320,87 @@ class IntercomDoorbell(Camera):
     async def start_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
-        """Copy the channel that fits the requested size; Opus audio."""
-        source = self.sources.for_height(int(stream_config.get("height") or 1600))
-        session_info["source"] = source
-        _LOGGER.debug(
-            "Live view %sx%s@%s from %s channel",
-            stream_config.get("width"),
-            stream_config.get("height"),
-            stream_config.get("fps"),
-            self._channel_name(source),
-        )
-        proc = await asyncio.create_subprocess_exec(
-            self._ffmpeg,
-            *live_args(source, stream_config, gain_db=self.hooks.gain_db()),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        session_info["process"] = proc
+        """Send the channel that fits the requested size; Opus audio.
+
+        The video is copied, or filtered while it is dark (``NightView``).
+        """
+        night = self.hooks.night
+        filtered = night is not None and night.claim(session_info["id"])
+        try:
+            await self._start_live(session_info, stream_config, filtered=filtered)
+        except BaseException:
+            self._release_night(session_info)
+            raise
         self.status.live_sessions += 1
-        self.driver.loop.create_task(self._watch_live(proc))
         packet_ms = tlv_int(stream_config.get("a_packet_time"), 20)
         self._talkback[session_info["id"]] = TalkbackForwarder(
             self._open_talkback, packet_ms
         )
         return True
 
-    async def _watch_live(self, proc: asyncio.subprocess.Process) -> None:
-        """Log ffmpeg's reason when a live view fails (stderr is read here)."""
+    def _live_source(self, stream_config: dict[str, Any], *, filtered: bool) -> str:
+        height = int(stream_config.get("height") or 1600)
+        return self.sources.for_height(
+            min(height, NIGHT_HEIGHT) if filtered else height
+        )
+
+    def _release_night(self, session_info: dict[str, Any]) -> None:
+        if self.hooks.night is not None:
+            self.hooks.night.release(session_info["id"])
+
+    async def _start_live(
+        self,
+        session_info: dict[str, Any],
+        stream_config: dict[str, Any],
+        *,
+        filtered: bool,
+    ) -> None:
+        """Run ffmpeg for a session."""
+        source = self._live_source(stream_config, filtered=filtered)
+        session_info["source"] = source
+        session_info["filtered"] = filtered
+        video = None
+        if filtered and self.hooks.night is not None:
+            # Only the 960x1280 picture has a width the video chip takes.
+            small = source == self.sources.low
+            video = night_video_args(
+                stream_config,
+                height=LOW_HEIGHT if small else NIGHT_HEIGHT,
+                hardware=self.hooks.night.hardware and not small,
+            )
+        _LOGGER.debug(
+            "Live view %sx%s@%s from %s channel%s",
+            stream_config.get("width"),
+            stream_config.get("height"),
+            stream_config.get("fps"),
+            self._channel_name(source),
+            ", night picture" if filtered else "",
+        )
+        proc = await asyncio.create_subprocess_exec(
+            self._ffmpeg,
+            *live_args(
+                source, stream_config, gain_db=self.hooks.gain_db(), video=video
+            ),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        session_info["process"] = proc
+        self.driver.loop.create_task(
+            self._watch_live(proc, session_info, stream_config)
+        )
+
+    async def _watch_live(
+        self,
+        proc: asyncio.subprocess.Process,
+        session_info: dict[str, Any],
+        stream_config: dict[str, Any],
+    ) -> None:
+        """Log ffmpeg's reason when a live view fails (stderr is read here).
+
+        A night picture that fails right away is replaced by the copied one.
+        """
+        started = self.driver.loop.time()
         assert proc.stderr is not None  # noqa: S101 - PIPE above
         err = await proc.stderr.read()
         code = await proc.wait()
@@ -343,6 +410,16 @@ class IntercomDoorbell(Camera):
                 code,
                 err.decode(errors="replace")[-500:],
             )
+        # A stopped or reconfigured session no longer has this process.
+        if session_info.get("process") is not proc or not session_info["filtered"]:
+            return
+        night = self.hooks.night
+        if night is None or self.driver.loop.time() - started > EARLY_FAILURE_S:
+            self._release_night(session_info)
+            return
+        night.failed(session_info["id"])
+        _LOGGER.warning("Night picture failed; showing the normal picture")
+        await self._start_live(session_info, stream_config, filtered=False)
 
     async def _open_talkback(self) -> tuple[str, int]:
         if self.hooks.open_talkback is None:
@@ -367,11 +444,14 @@ class IntercomDoorbell(Camera):
         starts a second ffmpeg on the same ports (``Address in use``); the
         old one is stopped first here, and only when the channel changes.
         """
-        source = self.sources.for_height(int(stream_config.get("height") or 1600))
+        source = self._live_source(
+            stream_config, filtered=bool(session_info.get("filtered"))
+        )
         if source == session_info.get("source"):
             return True
         if (proc := session_info.pop("process", None)) is not None:
             await stop_process(proc, grace=2)
+        self._release_night(session_info)
         forwarder = self._talkback.pop(session_info["id"], None)
         if forwarder is not None:
             forwarder.close()
@@ -386,6 +466,7 @@ class IntercomDoorbell(Camera):
             forwarder.close()
         if (proc := session_info.pop("process", None)) is not None:
             await stop_process(proc, grace=2)
+        self._release_night(session_info)
 
     @override
     def talkback_audio_received(self, session_id: UUID, payload: bytes) -> None:

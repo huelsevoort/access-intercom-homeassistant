@@ -18,11 +18,14 @@ from typing import Any
 import pytest
 
 from custom_components.unifi_access_intercom.hap import ffmpeg, motion, talkback
+from custom_components.unifi_access_intercom.hap import night as night_module
 from custom_components.unifi_access_intercom.hap.ffmpeg import (
+    NIGHT_LOOK,
     Sources,
     audio_filter,
     input_args,
     live_args,
+    night_video_args,
     recording_args,
     tlv_int,
 )
@@ -31,6 +34,7 @@ from custom_components.unifi_access_intercom.hap.motion import (
     area_for_sensitivity,
     changed_share,
 )
+from custom_components.unifi_access_intercom.hap.night import NightView
 from custom_components.unifi_access_intercom.hap.prebuffer import TsPrebuffer
 from custom_components.unifi_access_intercom.hap.recorder import IntercomRecorder
 from custom_components.unifi_access_intercom.hap.talkback import (
@@ -481,3 +485,95 @@ async def test_talkback_close_cancels_an_open_in_flight() -> None:
     forwarder.close()
     await asyncio.sleep(0)
     assert talkback.OPUS_PAYLOAD_TYPE == 111
+
+
+def test_night_video_args_bound_the_bitrate_and_pick_the_encoder() -> None:
+    software = night_video_args({"v_max_bitrate": 299}, height=1280, hardware=False)
+    assert software[software.index("-c:v") + 1] == "libx264"
+    assert software[software.index("-maxrate") + 1] == "1500k"
+    chip = night_video_args({"v_max_bitrate": 9000}, height=1280, hardware=True)
+    assert chip[chip.index("-c:v") + 1] == "h264_v4l2m2m"
+    assert chip[chip.index("-b:v") + 1] == "4000k"
+    args = live_args(
+        MEDIUM,
+        {
+            "address": "192.0.2.5",
+            "v_port": 1,
+            "a_port": 2,
+            "v_srtp_key": "v",
+            "a_srtp_key": "a",
+        },
+        gain_db=0,
+        video=software,
+    )
+    assert "copy" not in args
+    assert "libx264" in args
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+def test_night_look_brightens_shadows_and_keeps_black() -> None:
+    """The real filter: near-black gets visible, black and white stay."""
+
+    def luma(level: int) -> int:
+        out = subprocess.run(  # noqa: S603
+            [
+                *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"),
+                (
+                    f"color=black:s=96x128:r=15:d=1,format=yuv420p,"
+                    f"lutyuv=y={level}:u=128:v=128,{NIGHT_LOOK}"
+                ),
+                *("-frames:v", "1", "-f", "rawvideo", "-"),
+            ],
+            check=True,
+            capture_output=True,
+        ).stdout
+        return out[96 * 64 + 48]
+
+    assert luma(16) == 16
+    assert luma(24) > 60
+    assert luma(235) >= 233
+
+
+async def test_night_view_serves_one_view_and_pauses_after_a_failure() -> None:
+    clock = Clock()
+    dark = True
+    night = NightView(lambda: dark, clock=clock)
+    assert night.claim("a")
+    assert not night.claim("b")
+    night.release("b")
+    assert night.active
+    night.failed("a")
+    assert not night.active
+    assert not night.claim("b")
+    clock.now += 601
+    assert night.claim("b")
+    night.release("b")
+    dark = False
+    assert not night.claim("b")
+    assert (night.views, night.failures) == (2, 1)
+
+
+@pytest.mark.usefixtures("fake_ffmpeg")
+async def test_night_view_probes_the_video_chip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    night = NightView(lambda: True)
+    await night.probe()
+    assert not night.hardware
+    monkeypatch.setenv("FAKE_FFMPEG_V4L2", "1")
+    await night.probe()
+    assert night.hardware
+    missing = NightView(lambda: True, ffmpeg="/nonexistent/ffmpeg")
+    await missing.probe()
+    assert not missing.hardware
+
+
+@pytest.mark.usefixtures("fake_ffmpeg")
+async def test_night_view_probe_gives_up_on_a_stuck_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(night_module, "PROBE_TIMEOUT", 0.05)
+    monkeypatch.setattr(night_module, "encoder_probe_args", lambda: ["-f", "rtp"])
+    night = NightView(lambda: True)
+    await night.probe()
+    assert not night.hardware

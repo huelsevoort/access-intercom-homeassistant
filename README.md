@@ -40,6 +40,7 @@ What you get in Apple Home:
 
 - **Rings** of that Call target ring the doorbell on iPhone, Watch, HomePod and Apple TV. A Ring while no Home hub is connected is sent again as soon as one connects (hubs connect on demand).
 - **Live video** copied from the Intercom (1200x1600, no re-encode) with the microphone boosted (gain in the integration's options). Small views (notifications, Watch) come from the low or medium channel when a UniFi OS API key is set.
+- **Night picture** (option, off by default): in the dark, live view is denoised over time and brightened, at 960x1280 and 15 fps. It costs one to two CPU cores of a Raspberry Pi 4 while a view is open (less if its video encoder is usable), so only one view at a time gets it. Recordings and snapshots stay unchanged.
 - **HomeKit Secure Video** with a 4 s prebuffer that starts at a real keyframe of the Intercom's stream. Recordings are capped at 3 minutes. The hub only keeps clips in which it sees motion itself, so a Ring with nobody in the picture leaves no clip.
 - **Motion** for HKSV comes from Rings, Door events (unlock attempts, the Door opening) and, if turned on in the options, the integration's own motion detection on the Intercom's low channel. That also adds a motion sensor to Home Assistant.
 - **Talkback** (with a UniFi OS API key): your voice goes to Protect's talkback session as Opus, unchanged. The Intercom mutes its own microphone while it plays, so in practice it is half duplex.

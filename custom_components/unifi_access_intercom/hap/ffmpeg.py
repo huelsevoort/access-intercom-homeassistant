@@ -2,7 +2,8 @@
 
 Pure functions, so the exact arguments are tested without running ffmpeg.
 The Intercom streams H.264 High without B-frames, so video is copied by
-default; only audio is re-encoded (Opus live, AAC-LC for recordings).
+default (the night picture of a live view is not); only audio is re-encoded
+(Opus live, AAC-LC for recordings).
 """
 
 from __future__ import annotations
@@ -79,6 +80,53 @@ class Sources:
         return self.high
 
 
+# The night picture: 15 fps is all the Intercom delivers in the dark, and
+# 960x1280 (its medium channel) is what a Pi 4 filters in real time.
+NIGHT_FPS: Final = 15
+NIGHT_HEIGHT: Final = 1280
+NIGHT_WIDTH: Final = 960
+# Keyframe every 2 s, so a lost packet does not freeze the picture for long.
+NIGHT_GOP: Final = 2 * NIGHT_FPS
+# Limits for the bitrate HomeKit negotiates (kbps); the copied stream has 6000.
+NIGHT_MIN_KBPS: Final = 1500
+NIGHT_MAX_KBPS: Final = 4000
+# Denoise over time first (strong where the picture is still, little where it
+# moves), then lift the shadows and some colour. In 10 bit against banding.
+# Values tuned on a real night recording of the Intercom.
+NIGHT_LOOK: Final = (
+    "format=yuv420p10le,hqdn3d=2:4:15:20,"
+    "lutyuv=y='64+876*pow(max((val-64)/876-0.015,0)/0.985,0.4)'"
+    ":u='512+(val-512)*1.5':v='512+(val-512)*1.5',format=yuv420p"
+)
+
+
+def night_video_args(
+    config: dict[str, object], *, height: int, hardware: bool
+) -> list[str]:
+    """Filter and encode a live view at night, ``height`` lines high."""
+    kbps = tlv_int(config.get("v_max_bitrate"), NIGHT_MAX_KBPS)
+    kbps = max(NIGHT_MIN_KBPS, min(NIGHT_MAX_KBPS, kbps))
+    args = ["-vf", f"fps={NIGHT_FPS},scale=-2:{height},{NIGHT_LOOK}"]
+    if hardware:
+        args += ["-c:v", "h264_v4l2m2m", "-b:v", f"{kbps}k"]
+    else:
+        args += [
+            *("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"),
+            *("-crf", "23", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps}k"),
+        ]
+    return [*args, "-g", str(NIGHT_GOP)]
+
+
+def encoder_probe_args() -> list[str]:
+    """Encode a few frames on the Pi's video chip, raw H.264 on stdout."""
+    return [
+        *("-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"),
+        f"testsrc2=size={NIGHT_WIDTH}x{NIGHT_HEIGHT}:rate={NIGHT_FPS}",
+        *("-frames:v", "10", "-pix_fmt", "yuv420p"),
+        *("-c:v", "h264_v4l2m2m", "-b:v", "2000k", "-f", "h264", "-"),
+    ]
+
+
 def input_args(url: str) -> list[str]:
     """Input arguments for an RTSPS URL, or a looped file for tests."""
     if url.startswith(("rtsp://", "rtsps://")):
@@ -86,10 +134,17 @@ def input_args(url: str) -> list[str]:
     return ["-re", "-stream_loop", "-1", "-i", url]
 
 
-def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list[str]:
-    """Copy H.264 to SRTP and encode the microphone as Opus.
+def live_args(
+    source: str,
+    config: dict[str, object],
+    *,
+    gain_db: float,
+    video: list[str] | None = None,
+) -> list[str]:
+    """Send H.264 as SRTP and encode the microphone as Opus.
 
-    ``config`` is HAP-python's negotiated stream configuration.
+    ``config`` is HAP-python's negotiated stream configuration. Video is
+    copied unless ``video`` has other arguments (``night_video_args``).
 
     HomeKit wants the Opus RTP timestamps in the negotiated sample rate, not
     in the 48 kHz of RFC 7587 that ffmpeg writes: uncorrected they run two or
@@ -110,10 +165,7 @@ def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list
         *input_args(source),
         "-map",
         "0:v:0",
-        "-c:v",
-        "copy",
-        "-bsf:v",
-        "dump_extra",
+        *(video or ("-c:v", "copy", "-bsf:v", "dump_extra")),
         "-payload_type",
         str(tlv_int(config.get("v_payload_type"), 99)),
         "-ssrc",
