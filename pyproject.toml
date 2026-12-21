@@ -20,7 +20,7 @@ constraint-dependencies = ["habluetooth==7.1.2", "bleak==3.0.2"]
 
 [tool.uv.sources]
 # Until the first PyPI release; keep in step with manifest.json.
-unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "fe98a9f6cf8d2484dc1f37c9b34211c1117398ee" }
+unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "b8ab113d0341e3cfe1baf1140f6e6a73fff29561" }
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -31,7 +31,7 @@ known-first-party = ["custom_components"]
 known-third-party = ["homeassistant", "unifi_access_intercom"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["ARG001", "ANN401", "D", "PLR2004", "S101", "SLF001"]
+"tests/**" = ["ARG001", "ANN401", "PLR0913", "PLR0917", "D", "PLR2004", "S101", "SLF001"]
 
 [tool.mypy]
 strict = true

@@ -9,10 +9,10 @@ from homeassistant.components.binary_sensor import (
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from unifi_access_intercom import Device, Door, Topology
+from unifi_access_intercom import Device, DeviceKind, Door, Topology
 
 from .coordinator import UnifiAccessIntercomConfigEntry
-from .entity import UnifiAccessIntercomEntity
+from .entity import UnifiAccessIntercomEntity, access_chain_doors
 
 PARALLEL_UPDATES = 0
 
@@ -28,19 +28,25 @@ async def async_setup_entry(
     items: list[Device | Door] = [
         *topology.intercoms,
         *topology.viewers,
-        *topology.doors,
+        *access_chain_doors(topology),
     ]
     async_add_entities(ConnectivitySensor(coordinator, item) for item in items)
 
 
 def is_connected(topology: Topology, item_id: str) -> bool | None:
-    """Whether a device is online; a Door is online when its Hub is."""
+    """Whether a device is online.
+
+    A Door is online when every device at it other than the Intercom (its
+    hub, whatever the type) is; with none reported, the Intercom decides.
+    """
     for device in (*topology.intercoms, *topology.viewers):
         if device.id == item_id:
             return device.is_online
-    for hub in topology.hubs:
-        if hub.location_id == item_id:
-            return hub.is_online
+    for door in topology.doors:
+        if door.id == item_id:
+            at_door = topology.devices_at(door)
+            hubs = [d for d in at_door if d.kind is not DeviceKind.INTERCOM]
+            return all(d.is_online for d in hubs or at_door) if at_door else None
     return None
 
 

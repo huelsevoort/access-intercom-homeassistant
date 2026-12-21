@@ -129,20 +129,16 @@ async def test_unavailable_when_controller_drops(
     assert state.state == STATE_UNAVAILABLE
 
 
-async def test_door_without_intercom_or_hub(
+async def test_door_disappearing_makes_sensor_unknown(
     hass: HomeAssistant,
     mock_client: MagicMock,
     config_entry: MockConfigEntry,
-    device_registry: dr.DeviceRegistry,
     entity_registry: er.EntityRegistry,
 ) -> None:
-    mock_client.get_topology.return_value = Topology.from_api([], load("doors.json"))
     await _setup(hass, config_entry)
-    door = device_registry.async_get_device_by_identifier(
-        (DOMAIN, DOOR_ID), config_entry.entry_id
-    )
-    assert door is not None
-    assert door.via_device_id is None
+    mock_client.get_topology.return_value = Topology.from_api([], [])
+    await config_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
     entity_id = entity_registry.async_get_entity_id(
         "binary_sensor", DOMAIN, f"{DOOR_ID}_connectivity"
     )
@@ -150,3 +146,78 @@ async def test_door_without_intercom_or_hub(
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.state == STATE_UNKNOWN
+
+
+async def test_doors_outside_access_chain_are_skipped(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    device_registry: dr.DeviceRegistry,
+) -> None:
+    doors = [*load("doors.json"), {"id": "reader-door", "name": "Garage"}]
+    mock_client.get_topology.return_value = Topology.from_api(
+        load("devices.json"), doors
+    )
+    await _setup(hass, config_entry)
+    assert (
+        device_registry.async_get_device_by_identifier(
+            (DOMAIN, "reader-door"), config_entry.entry_id
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("devices", "expected"),
+    [
+        # A hub type the library does not know yet still counts.
+        (
+            [
+                {
+                    "id": "i",
+                    "type": "UA-G3-Intercom",
+                    "location_id": DOOR_ID,
+                    "is_online": True,
+                },
+                {
+                    "id": "h",
+                    "type": "UA-Hub",
+                    "location_id": DOOR_ID,
+                    "is_online": False,
+                },
+            ],
+            STATE_OFF,
+        ),
+        # No hub reported at all: fall back to the Intercom.
+        (
+            [
+                {
+                    "id": "i",
+                    "type": "UA-G3-Intercom",
+                    "location_id": DOOR_ID,
+                    "is_online": True,
+                }
+            ],
+            STATE_ON,
+        ),
+    ],
+)
+async def test_door_connectivity_follows_devices_at_door(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+    devices: list[dict[str, object]],
+    expected: str,
+) -> None:
+    mock_client.get_topology.return_value = Topology.from_api(
+        devices, load("doors.json")
+    )
+    await _setup(hass, config_entry)
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, f"{DOOR_ID}_connectivity"
+    )
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == expected

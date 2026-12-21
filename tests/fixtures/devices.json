@@ -14,7 +14,7 @@
         "is_connected": true,
         "is_managed": true,
         "is_online": true,
-        "capabilities": ["remote_view"]
+        "capabilities": []
       }
     ],
     [
@@ -29,7 +29,7 @@
         "is_connected": false,
         "is_managed": true,
         "is_online": false,
-        "capabilities": ["remote_view"]
+        "capabilities": []
       }
     ],
     [
@@ -44,7 +44,10 @@
         "is_connected": true,
         "is_managed": true,
         "is_online": true,
-        "capabilities": ["pin_code", "qr_code", "nfc", "doorbell"]
+        "capabilities": [
+          "pin_code",
+          "qr_code"
+        ]
       },
       {
         "id": "hub00000000000000004bd9",
@@ -57,7 +60,7 @@
         "is_connected": true,
         "is_managed": true,
         "is_online": true,
-        "capabilities": ["is_hub"]
+        "capabilities": []
       }
     ]
   ]

@@ -12,6 +12,11 @@ from .const import DOMAIN, MANUFACTURER
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
 
 
+def access_chain_doors(topology: Topology) -> tuple[Door, ...]:
+    """Return the Doors an Intercom releases; other Doors are out of scope."""
+    return tuple(d for d in topology.doors if topology.intercom_of(d) is not None)
+
+
 @callback
 def async_register_devices(
     hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry, topology: Topology
@@ -32,15 +37,16 @@ def async_register_devices(
             name=device.display_name,
         )
         intercom_device_ids[device.id] = entry_device.id
-    for door in topology.doors:
+    for door in access_chain_doors(topology):
         intercom = topology.intercom_of(door)
+        assert intercom is not None  # noqa: S101 - filtered above
         registry.async_get_or_create(
             config_entry_id=entry.entry_id,
             identifiers={(DOMAIN, door.id)},
             manufacturer=MANUFACTURER,
             model="Door",
             name=door.name,
-            via_device_id=intercom_device_ids[intercom.id] if intercom else None,
+            via_device_id=intercom_device_ids[intercom.id],
         )
 
 
