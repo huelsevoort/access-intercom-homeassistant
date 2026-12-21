@@ -69,6 +69,12 @@
     },
     "thumbnail_failed": {
       "message": "Das Vorschaubild der Tür konnte nicht geladen werden: {error}"
+    },
+    "unlock_failed": {
+      "message": "Die Tür konnte nicht entriegelt werden: {error}"
+    },
+    "lock_not_supported": {
+      "message": "Der Controller verriegelt die Tür von selbst wieder. Um sie verriegelt zu halten, setze stattdessen ihre Sperrregel."
     }
   }
 }

@@ -69,6 +69,12 @@
     },
     "thumbnail_failed": {
       "message": "Could not load the Door thumbnail: {error}"
+    },
+    "unlock_failed": {
+      "message": "Could not unlock the Door: {error}"
+    },
+    "lock_not_supported": {
+      "message": "The controller locks the Door again by itself. To keep it locked, set its lock rule instead."
     }
   }
 }

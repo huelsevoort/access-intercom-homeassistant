@@ -1,4 +1,4 @@
-"""Connectivity of the Intercom, each Intercom Viewer and each Door."""
+"""Connectivity of the Access chain devices and the Door's position."""
 
 from __future__ import annotations
 
@@ -30,7 +30,15 @@ async def async_setup_entry(
         *topology.viewers,
         *access_chain_doors(topology),
     ]
-    async_add_entities(ConnectivitySensor(coordinator, item) for item in items)
+    async_add_entities(
+        [
+            *(ConnectivitySensor(coordinator, item) for item in items),
+            *(
+                DoorPositionSensor(coordinator, door)
+                for door in access_chain_doors(topology)
+            ),
+        ]
+    )
 
 
 def is_connected(topology: Topology, item_id: str) -> bool | None:
@@ -61,3 +69,19 @@ class ConnectivitySensor(UnifiAccessIntercomEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         """Return the online state from the latest Topology."""
         return is_connected(self.coordinator.data, self._item_id)
+
+
+class DoorPositionSensor(UnifiAccessIntercomEntity, BinarySensorEntity):
+    """Whether the Door is open, from its door position sensor."""
+
+    _attr_device_class = BinarySensorDeviceClass.DOOR
+    _attr_name = None
+    key = "door"
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return the door position from the latest Topology."""
+        door = next(
+            (d for d in self.coordinator.data.doors if d.id == self._item_id), None
+        )
+        return door.is_open if door else None

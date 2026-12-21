@@ -11,7 +11,12 @@ from .const import CONF_VERIFY_SSL
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
 from .entity import async_register_devices
 
-PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.CAMERA, Platform.IMAGE]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.CAMERA,
+    Platform.IMAGE,
+    Platform.LOCK,
+]
 
 
 async def async_setup_entry(

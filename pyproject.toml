@@ -14,7 +14,7 @@ dev = [
     "pyturbojpeg==1.8.3",
     "ruff>=0.14",
     # Keep in step with manifest.json.
-    "unifi-access-intercom==0.3.0",
+    "unifi-access-intercom",
 ]
 
 [tool.uv]
@@ -22,6 +22,9 @@ package = false
 # Match homeassistant's package_constraints.txt where the test plugin needs it.
 constraint-dependencies = ["habluetooth==7.1.2", "bleak==3.0.2"]
 
+[tool.uv.sources]
+# Until the next PyPI release; keep in step with manifest.json.
+unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "57dcb985172d49caf156bd28853fe8834c5b0e7c" }
 
 [tool.ruff.lint]
 select = ["ALL"]
