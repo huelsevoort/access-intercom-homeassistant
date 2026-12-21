@@ -157,6 +157,8 @@ class RingWebhook:
     @callback
     def _failed(self, error: str) -> None:
         self.error = error
+        if self._stopped:
+            return
         coordinator = self._coordinator
         if self._failures == 0:
             _LOGGER.log(
