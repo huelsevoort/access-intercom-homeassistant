@@ -75,8 +75,12 @@ async def test_diagnostics_leave_out_secrets_and_names(
         "Front Door",
         "Viewer A",
         "UA Intercom Viewer",
-        # The thumbnail path carries the reader's MAC.
+        # The thumbnail path carries the reader's MAC; ids can be MACs.
         "reader_",
+        INTERCOM_ID,
+        DOOR_ID,
+        *VIEWER_IDS,
+        *CALL_TARGET_IDS,
     )
     for secret in secrets:
         assert secret not in dumped, secret
@@ -95,26 +99,30 @@ async def test_diagnostics_show_the_state(
     _, diagnostics = await _diagnostics(hass, hass_client, mock_client, mock_stream)
     topology = diagnostics["topology"]
     (intercom,) = topology["intercoms"]
-    assert intercom["id"] == INTERCOM_ID
+    intercom_id = intercom["id"]
+    assert intercom_id.startswith("id_")
     assert intercom["model"] == "UA-G3-Intercom"
     assert intercom["is_online"] is True
     assert intercom["capabilities"] == ["pin_code", "qr_code"]
     assert intercom["name"] == intercom["alias"] == REDACTED
-    assert [v["id"] for v in topology["viewers"]] == list(VIEWER_IDS)
+    assert len(topology["viewers"]) == len(VIEWER_IDS)
+    viewer_a = topology["viewers"][0]["id"]
     (door,) = topology["doors"]
-    assert door["id"] == DOOR_ID
+    door_id = door["id"]
+    # Within one download the pseudonyms line up.
+    assert intercom["location_id"] == door_id
     assert door["position_status"] == "open"
     assert door["thumbnail_path"] == REDACTED
 
-    assert diagnostics["call_targets"] == [
-        {
-            "id": CALL_TARGET_IDS[0],
-            "intercom_id": INTERCOM_ID,
-            "name": REDACTED,
-            "viewer_ids": [VIEWER_IDS[0]],
-            "has_app_users": False,
-        }
-    ]
+    (target,) = diagnostics["call_targets"]
+    assert target["id"].startswith("id_")
+    assert target == {
+        "id": target["id"],
+        "intercom_id": intercom_id,
+        "name": REDACTED,
+        "viewer_ids": [viewer_a],
+        "has_app_users": False,
+    }
     assert diagnostics["call_targets_authoritative"] is True
     assert diagnostics["connected"] is True
     assert diagnostics["rings"] == {
@@ -123,11 +131,11 @@ async def test_diagnostics_show_the_state(
         "log_fallback_polling": True,
     }
     assert diagnostics["lock_rules"] == {
-        DOOR_ID: {"type": None, "ended_at": None, "raw_type": None}
+        door_id: {"type": None, "ended_at": None, "raw_type": None}
     }
     assert diagnostics["emergency"] == {"evacuation": False, "lockdown": False}
     assert diagnostics["access_methods"] == {
-        INTERCOM_ID: {"pin_code": True, "qr_code": False}
+        intercom_id: {"pin_code": True, "qr_code": False}
     }
 
 

@@ -20,8 +20,8 @@ from .coordinator import (
     call_targets_signal,
 )
 from .entity import (
+    StaleDevices,
     async_register_devices,
-    async_remove_stale_devices,
     async_sync_call_target_devices,
     topology_item_ids,
 )
@@ -67,12 +67,14 @@ async def async_setup_entry(
     entry.runtime_data = coordinator
     async_register_devices(hass, entry, coordinator.data)
 
+    stale = StaleDevices(hass, entry)
+
     @callback
     def sync_devices() -> None:
         """Follow the controller: add new devices, drop vanished ones."""
         if coordinator.last_update_success:
             async_register_devices(hass, entry, coordinator.data)
-            async_remove_stale_devices(hass, entry, coordinator.data)
+            stale.async_check(coordinator.data)
 
     # Added before the platforms' listeners, so devices exist first.
     entry.async_on_unload(coordinator.async_add_listener(sync_devices))

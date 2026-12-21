@@ -121,6 +121,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.access_methods: dict[str, AccessMethods] = {}
         self.webhook: RingWebhook | None = None
         self.fallback: RingFallback | None = None
+        self.site_intercom_id: str | None = None
 
     async def _async_update_data(self) -> Topology:
         self._pushed_during_read = {}

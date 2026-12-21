@@ -2,20 +2,32 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 from unifi_access_intercom import Topology
 
-from custom_components.unifi_access_intercom.const import DOMAIN
+from custom_components.unifi_access_intercom.const import CONF_RTSPS_URL, DOMAIN
+from custom_components.unifi_access_intercom.entity import STALE_AFTER
 
-from .conftest import DOOR_ID, INTERCOM_ID, VIEWER_IDS, load
+from .conftest import (
+    DOOR_ID,
+    HOST,
+    INTERCOM_ID,
+    RTSPS_URL,
+    USER_INPUT,
+    VIEWER_IDS,
+    load,
+)
 
 NEW_INTERCOM = "intercom0000000000000dd01"
 NEW_DOOR = "door0000000000000000dd01"
@@ -112,9 +124,14 @@ async def test_vanished_viewer_is_removed_and_comes_back(
     config_entry: MockConfigEntry,
     device_registry: dr.DeviceRegistry,
     entity_registry: er.EntityRegistry,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     await _setup(hass, config_entry)
     mock_client.get_topology.return_value = _without_viewer_b()
+    await _refresh(hass, config_entry)
+    # One answer without it is not enough.
+    assert _device(device_registry, config_entry, VIEWER_IDS[1]) is not None
+    freezer.tick(STALE_AFTER)
     await _refresh(hass, config_entry)
     assert _device(device_registry, config_entry, VIEWER_IDS[1]) is None
     assert not entity_registry.async_get_entity_id(
@@ -131,15 +148,121 @@ async def test_vanished_viewer_is_removed_and_comes_back(
     assert _entities(entity_registry, device) == {f"{VIEWER_IDS[1]}_connectivity"}
 
 
+async def test_item_back_in_time_is_kept(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    device_registry: dr.DeviceRegistry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    await _setup(hass, config_entry)
+    mock_client.get_topology.return_value = _without_viewer_b()
+    await _refresh(hass, config_entry)
+    mock_client.get_topology.return_value = Topology.from_api(
+        load("devices.json"), load("doors.json")
+    )
+    await _refresh(hass, config_entry)
+    freezer.tick(STALE_AFTER)
+    mock_client.get_topology.return_value = _without_viewer_b()
+    await _refresh(hass, config_entry)
+    assert _device(device_registry, config_entry, VIEWER_IDS[1]) is not None
+
+
+async def test_disabled_entity_is_not_offered_again(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    await _setup(hass, config_entry)
+    platform = next(
+        p for p in async_get_platforms(hass, DOMAIN) if p.domain == "binary_sensor"
+    )
+    with patch.object(
+        platform, "async_add_entities", wraps=platform.async_add_entities
+    ) as add:
+        await _refresh(hass, config_entry)
+        await _refresh(hass, config_entry)
+    add.assert_not_called()
+
+
+async def test_site_entities_stay_on_one_intercom(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+    mock_stream_probe: AsyncMock,
+) -> None:
+    """A new Intercom with a lower id gets no second switch pair or camera."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=HOST,
+        data={**USER_INPUT, CONF_RTSPS_URL: RTSPS_URL},
+    )
+    await _setup(hass, config_entry)
+    topology = _with_second_door()
+    lower = replace(topology.intercoms[1], id="intercom0000000000000000a")
+    mock_client.get_topology.return_value = replace(
+        topology, intercoms=(topology.intercoms[0], lower)
+    )
+    await _refresh(hass, config_entry)
+    site = {
+        e.unique_id
+        for e in er.async_entries_for_config_entry(
+            entity_registry, config_entry.entry_id
+        )
+        if e.domain in {"switch", "camera"}
+    }
+    assert site == {
+        f"{INTERCOM_ID}_evacuation",
+        f"{INTERCOM_ID}_lockdown",
+        f"{INTERCOM_ID}_camera",
+    }
+
+
+async def test_camera_comes_back_with_its_intercom(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    config_entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=HOST,
+        data={**USER_INPUT, CONF_RTSPS_URL: RTSPS_URL},
+    )
+    await _setup(hass, config_entry)
+    topology = _with_second_door()
+    without_first = replace(
+        topology,
+        intercoms=topology.intercoms[1:],
+        doors=topology.doors[1:],
+    )
+    mock_client.get_topology.return_value = without_first
+    await _refresh(hass, config_entry)
+    freezer.tick(STALE_AFTER)
+    await _refresh(hass, config_entry)
+    assert not entity_registry.async_get_entity_id(
+        "camera", DOMAIN, f"{INTERCOM_ID}_camera"
+    )
+    # The camera moved to the remaining Intercom.
+    assert entity_registry.async_get_entity_id(
+        "camera", DOMAIN, f"{NEW_INTERCOM}_camera"
+    )
+
+
 async def test_empty_topology_removes_nothing(
     hass: HomeAssistant,
     mock_client: MagicMock,
     config_entry: MockConfigEntry,
     device_registry: dr.DeviceRegistry,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """An answer without any Intercom is a controller hiccup, not a removal."""
     await _setup(hass, config_entry)
     mock_client.get_topology.return_value = Topology.from_api([], [])
+    await _refresh(hass, config_entry)
+    freezer.tick(STALE_AFTER)
     await _refresh(hass, config_entry)
     for item_id in (INTERCOM_ID, DOOR_ID, *VIEWER_IDS):
         assert _device(device_registry, config_entry, item_id) is not None

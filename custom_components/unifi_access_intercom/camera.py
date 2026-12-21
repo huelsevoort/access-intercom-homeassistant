@@ -10,11 +10,15 @@ from homeassistant.components.stream import CONF_VERIFY_SSL as STREAM_VERIFY_SSL
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from unifi_access_intercom import Device
+from unifi_access_intercom import Device, Topology
 
 from .const import CONF_RTSPS_URL, DOMAIN
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .entity import UnifiAccessIntercomEntity
+from .entity import (
+    UnifiAccessIntercomEntity,
+    async_add_tracked_entities,
+    site_intercom,
+)
 
 PARALLEL_UPDATES = 0
 
@@ -26,17 +30,22 @@ async def async_setup_entry(
 ) -> None:
     """Add the camera when the owner gave a stream URL.
 
-    One URL per entry, so it belongs to the Intercom with the lowest id (stable
+    One URL per entry, so it belongs to the site's Intercom (the lowest id,
     whatever order the API lists them in). Once the URL is removed, the camera
     goes too instead of lingering as unavailable.
     """
+    coordinator = entry.runtime_data
     url: str | None = entry.data.get(CONF_RTSPS_URL)
-    intercoms = sorted(entry.runtime_data.data.intercoms, key=lambda d: d.id)
-    if url and intercoms:
-        async_add_entities([IntercomCamera(entry.runtime_data, intercoms[0], url)])
+    if url:
+
+        def build(_: Topology) -> list[IntercomCamera]:
+            intercom = site_intercom(coordinator)
+            return [IntercomCamera(coordinator, intercom, url)] if intercom else []
+
+        async_add_tracked_entities(entry, async_add_entities, build)
         return
     registry = er.async_get(hass)
-    for intercom in intercoms:
+    for intercom in coordinator.data.intercoms:
         unique_id = f"{intercom.id}_{IntercomCamera.key}"
         if entity_id := registry.async_get_entity_id(CAMERA_DOMAIN, DOMAIN, unique_id):
             registry.async_remove(entity_id)

@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
 from functools import partial
+from typing import Final
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 from unifi_access_intercom import Device, Door, Topology
 
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
 
 CALL_TARGET_MODEL = "Call target"
+STALE_AFTER: Final = timedelta(minutes=10)
 
 
 def access_chain_doors(topology: Topology) -> tuple[Door, ...]:
@@ -65,27 +69,64 @@ def topology_item_ids(topology: Topology) -> set[str]:
     }
 
 
-@callback
-def async_remove_stale_devices(
-    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry, topology: Topology
-) -> None:
+class StaleDevices:
     """Remove devices of Intercoms, Viewers and Doors the controller dropped.
 
-    A Topology without any Intercom is taken for a hiccup, not a removal:
-    the integration is pointless without one, and removing would throw
-    away the owner's entity settings. Call targets sync on their own.
+    An item has to stay missing for ``STALE_AFTER`` before its device (and
+    with it the entities and the owner's settings on them) goes: one odd
+    answer, such as an Intercom briefly without its location, removes
+    nothing. A Topology without any Intercom counts as a hiccup outright.
+    Call targets sync on their own.
     """
-    if not topology.intercoms:
-        return
-    current = topology_item_ids(topology)
-    registry = dr.async_get(hass)
-    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
-        if device.model == CALL_TARGET_MODEL:
-            continue
-        if not {i for d, i in device.identifiers if d == DOMAIN} & current:
-            registry.async_update_device(
-                device.id, remove_config_entry_id=entry.entry_id
-            )
+
+    def __init__(
+        self, hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
+    ) -> None:
+        """Track nothing missing yet."""
+        self._hass = hass
+        self._entry = entry
+        self._missing_since: dict[str, datetime] = {}
+
+    @callback
+    def async_check(self, topology: Topology) -> None:
+        """Note what is missing now and remove what has been for long enough."""
+        if not topology.intercoms:
+            return
+        now = dt_util.utcnow()
+        current = topology_item_ids(topology)
+        registry = dr.async_get(self._hass)
+        missing: dict[str, datetime] = {}
+        for device in dr.async_entries_for_config_entry(registry, self._entry.entry_id):
+            if device.model == CALL_TARGET_MODEL:
+                continue
+            if {i for d, i in device.identifiers if d == DOMAIN} & current:
+                continue
+            since = self._missing_since.get(device.id, now)
+            if now - since >= STALE_AFTER:
+                registry.async_update_device(
+                    device.id, remove_config_entry_id=self._entry.entry_id
+                )
+            else:
+                missing[device.id] = since
+        self._missing_since = missing
+
+
+@callback
+def site_intercom(coordinator: UnifiAccessIntercomCoordinator) -> Device | None:
+    """Return the Intercom that carries the site-wide entities.
+
+    The lowest id, so the API's listing order does not matter, and kept as
+    long as it is listed, so a new Intercom never adds a second set.
+    """
+    intercoms = coordinator.data.intercoms
+    for intercom in intercoms:
+        if intercom.id == coordinator.site_intercom_id:
+            return intercom
+    if not intercoms:
+        return None
+    chosen = min(intercoms, key=lambda d: d.id)
+    coordinator.site_intercom_id = chosen.id
+    return chosen
 
 
 @callback
@@ -96,9 +137,9 @@ def async_add_tracked_entities(
 ) -> None:
     """Add the entities ``build`` makes now and whenever the Topology grows.
 
-    ``build`` returns entities for every current item; those already added
-    are skipped. A removed entity (its device went stale) is forgotten, so
-    it is added again if its item comes back.
+    ``build`` returns entities for every current item; those already offered
+    are skipped, disabled ones included. An entity removed from the registry
+    (its device went stale) is forgotten, so it comes back with its item.
     """
     coordinator = entry.runtime_data
     added: set[str] = set()
@@ -109,7 +150,7 @@ def async_add_tracked_entities(
         for entity in new:
             unique_id = str(entity.unique_id)
             added.add(unique_id)
-            entity.async_on_remove(partial(added.discard, unique_id))
+            entity.on_registry_removed = partial(added.discard, unique_id)
         if new:
             async_add_entities(new)
 
@@ -157,6 +198,7 @@ class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator
 
     _attr_has_entity_name = True
     key: str
+    on_registry_removed: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -177,3 +219,9 @@ class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator
     def available(self) -> bool:
         """Unavailable while the controller connection is down."""
         return super().available and self.coordinator.connected
+
+    async def async_removed_from_registry(self) -> None:
+        """Tell the platform's tracker, so the entity can come back later."""
+        await super().async_removed_from_registry()
+        if self.on_registry_removed is not None:
+            self.on_registry_removed()

@@ -3,12 +3,15 @@
 Left out: the token, host, RTSPS URL (it carries the stream key) and webhook
 id; every name and alias (Viewer aliases and Call target names are
 residents' names, Door and device names can be an address); thumbnail paths
-(they carry the reader's MAC). Ids, models and states stay: they are what
-debugging needs.
+(they carry the reader's MAC). Ids, which can be MACs, are replaced by
+pseudonyms that hold only within one download. Models and states stay.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 from dataclasses import asdict
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -58,6 +61,31 @@ def _record(item: DataclassInstance) -> dict[str, Any]:
     return cast("dict[str, Any]", _plain(asdict(item)))
 
 
+class _Pseudonyms:
+    """Replace ids with keyed hashes, fresh for every download.
+
+    Access device ids can be MACs, a space small enough to reverse a plain
+    hash. A random key keeps the ids consistent within one download (what
+    debugging needs) and unlinkable to the device.
+    """
+
+    def __init__(self) -> None:
+        self._key = secrets.token_bytes(16)
+
+    def __call__(self, value: str | None) -> str | None:
+        if not value:
+            return value
+        digest = hmac.new(self._key, value.encode(), hashlib.sha256).hexdigest()
+        return f"id_{digest[:12]}"
+
+    def record(self, item: DataclassInstance) -> dict[str, Any]:
+        data = _record(item)
+        for key in ("id", "location_id"):
+            if key in data:
+                data[key] = self(data[key])
+        return data
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,  # noqa: ARG001
     entry: UnifiAccessIntercomConfigEntry,
@@ -66,20 +94,21 @@ async def async_get_config_entry_diagnostics(
     coordinator = entry.runtime_data
     topology = coordinator.data
     webhook, fallback = coordinator.webhook, coordinator.fallback
+    pseudo = _Pseudonyms()
     state = {
         "topology": {
-            "intercoms": [_record(d) for d in topology.intercoms],
-            "viewers": [_record(d) for d in topology.viewers],
-            "hubs": [_record(d) for d in topology.hubs],
-            "unknown_devices": [_record(d) for d in topology.unknown_devices],
-            "doors": [_record(d) for d in topology.doors],
+            "intercoms": [pseudo.record(d) for d in topology.intercoms],
+            "viewers": [pseudo.record(d) for d in topology.viewers],
+            "hubs": [pseudo.record(d) for d in topology.hubs],
+            "unknown_devices": [pseudo.record(d) for d in topology.unknown_devices],
+            "doors": [pseudo.record(d) for d in topology.doors],
         },
         "call_targets": [
             {
-                "id": known.id,
-                "intercom_id": known.intercom_id,
+                "id": pseudo(known.id),
+                "intercom_id": pseudo(known.intercom_id),
                 "name": known.name,
-                "viewer_ids": list(known.target.viewer_ids),
+                "viewer_ids": [pseudo(v) for v in known.target.viewer_ids],
                 "has_app_users": known.target.has_app_users,
             }
             for known in coordinator.call_targets.values()
@@ -97,13 +126,14 @@ async def async_get_config_entry_diagnostics(
             "log_fallback_polling": bool(fallback and fallback.active),
         },
         "lock_rules": {
-            door_id: _record(rule) for door_id, rule in coordinator.lock_rules.items()
+            pseudo(door_id): _record(rule)
+            for door_id, rule in coordinator.lock_rules.items()
         },
         "emergency": (
             _record(coordinator.emergency) if coordinator.emergency else None
         ),
         "access_methods": {
-            device_id: dict(methods.enabled)
+            pseudo(device_id): dict(methods.enabled)
             for device_id, methods in coordinator.access_methods.items()
         },
     }

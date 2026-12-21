@@ -62,7 +62,7 @@ A PIN or QR code only works if that access method is turned on at the Intercom. 
 
 The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token, at setup or on the WebSocket, live updates stop, the entities go unavailable, an error is logged and Home Assistant asks for a new token (*Reconfigure needed* on the integration); entering it reloads the integration.
 
-New Intercoms, Intercom Viewers and Doors show up with their entities as soon as the controller lists them. Devices the controller no longer lists are removed with their entities; you can also delete such a device yourself from its device page. An answer without any Intercom is taken for a controller hiccup and removes nothing.
+New Intercoms, Intercom Viewers and Doors show up with their entities as soon as the controller lists them. Devices the controller no longer lists for 10 minutes are removed with their entities; you can also delete such a device yourself from its device page. An answer without any Intercom is taken for a controller hiccup and removes nothing.
 
 ## Use cases
 
@@ -152,7 +152,7 @@ Entity ids depend on your device names; look them up under Settings > Devices & 
 - **Repair issue "Rings arrive late"**: the controller cannot reach Home Assistant's internal URL. Set it under Settings > System > Network to an address the console can reach (not `localhost`), then reload.
 - **Camera fails**: copy the RTSPS URL again in Protect (the key changes when RTSPS is toggled) and enter it via *Reconfigure*.
 - **Entities unavailable**: the WebSocket is down; the log shows when it drops and comes back. If the token was refused, Home Assistant asks for a new one.
-- Download the diagnostics from the integration's menu when you open an issue. They leave out the token, host, stream key, webhook id, MACs and every name.
+- Download the diagnostics from the integration's menu when you open an issue. They leave out the token, host, stream key, webhook id and every name, and replace device ids (which can be MACs) with pseudonyms that differ on every download.
 
 ## Removal
 
