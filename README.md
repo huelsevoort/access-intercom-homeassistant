@@ -120,8 +120,9 @@ The token lets Home Assistant read and control UniFi Access, so keep it as safe 
 The button opens the right page. To get there by hand:
 
 1. In Home Assistant, open **Settings > Marketplace** and select **Add from link**.
-2. Paste `https://github.com/huelsevoort/access-intercom-homeassistant` and select **Add**. If your GitHub account is not connected yet, Home Assistant asks for it now.
-3. Open **UniFi Access Intercom** in the list and select **Install**. Restart Home Assistant if it asks you to.
+2. Paste `https://github.com/huelsevoort/access-intercom-homeassistant`.
+3. Select **Add**. If your GitHub account is not connected yet, Home Assistant asks for it now.
+4. Open **UniFi Access Intercom** in the list and select **Install**. Restart Home Assistant if it asks you to.
 
 Older guides call the Marketplace HACS. It was a separate download until Home Assistant 2026.11.
 
@@ -140,8 +141,9 @@ Older guides call the Marketplace HACS. It was a separate download until Home As
 
 The button starts the setup. You can also open **Settings > Devices & services** and pick **UniFi Access Intercom** under **Discovered**, where the address of your console is already filled in.
 
-1. Paste the **API token** and select **Submit**. If the token is wrong or lacks a permission, the form tells you which.
-2. The next page asks for the camera. Leave it empty for now and select **Submit** again.
+1. Paste the **API token**.
+2. Select **Submit**. If the token is wrong or lacks a permission, the form says so.
+3. The next page asks for the camera. Leave it empty for now and select **Submit** again.
 
 Home Assistant now has a device for the Intercom, for every indoor screen, for the door and for every name in the Intercom's directory.
 
@@ -149,7 +151,7 @@ If your console was not found, enter its IP address as **Host**, for example `19
 
 ### Test the doorbell
 
-Open the Intercom under **Settings > Devices & services > UniFi Access Intercom** and ring at the door. The time next to **Doorbell** changes within about a second. If it takes longer, or Home Assistant reports "Rings arrive late", the console cannot reach Home Assistant yet. [Rings arrive late](docs/troubleshooting.md#rings-arrive-late) shows what to check.
+Open the Intercom under **Settings > Devices & services > UniFi Access Intercom** and ring at the door. The time next to **Doorbell** changes within about a second. If it takes longer, the console cannot reach Home Assistant yet. [Rings arrive late](docs/troubleshooting.md#rings-arrive-late) shows what to check.
 
 ### Add the camera (optional)
 
