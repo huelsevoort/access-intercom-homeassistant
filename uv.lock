@@ -38,7 +38,7 @@ dev = [
     { name = "pytest-homeassistant-custom-component", specifier = "==0.13.375" },
     { name = "pyturbojpeg", specifier = "==1.8.3" },
     { name = "ruff", specifier = ">=0.14" },
-    { name = "unifi-access-intercom", git = "https://github.com/huelsevoort/unifi-access-intercom?rev=d9f1278c84c166fd590acc589c0b9c77076748e7" },
+    { name = "unifi-access-intercom", specifier = "==0.3.0" },
 ]
 
 [[package]]
@@ -3293,9 +3293,13 @@ wheels = [
 [[package]]
 name = "unifi-access-intercom"
 version = "0.3.0"
-source = { git = "https://github.com/huelsevoort/unifi-access-intercom?rev=d9f1278c84c166fd590acc589c0b9c77076748e7#d9f1278c84c166fd590acc589c0b9c77076748e7" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/aa/0a/15a180b4fc88a0d4bf47a5582b30b652c340b3b1c1ea10bdd4e213e8199a/unifi_access_intercom-0.3.0.tar.gz", hash = "sha256:4bb187f6ef824a234985a74bfa542e10b5ad4dd9c8a44859ffec0d5bdf7787d2", size = 96265, upload-time = "2026-12-21T12:11:47.286Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/84/96/314526eb11b3714d47be448cabd24cb31ab428462df1d6eaff39318fe10f/unifi_access_intercom-0.3.0-py3-none-any.whl", hash = "sha256:38fbed88adb5c3805980c77f22abec42fddd2c0cd280028b7451a8fac3ee3535", size = 13013, upload-time = "2026-12-21T12:11:46.091Z" },
 ]
 
 [[package]]
