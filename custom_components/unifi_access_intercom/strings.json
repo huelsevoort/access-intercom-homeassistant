@@ -21,10 +21,12 @@
         "title": "Intercom camera (optional)",
         "description": "To get a camera, paste the Intercom's RTSPS URL. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy its URL. Leave the field empty to skip; you can add it later by reconfiguring.",
         "data": {
-          "rtsps_url": "RTSPS URL"
+          "rtsps_url": "RTSPS URL",
+          "protect_api_key": "UniFi OS API key (optional)"
         },
         "data_description": {
-          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it."
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
+          "protect_api_key": "For Talkback on the HomeKit doorbell and its smaller video channels. Create it in UniFi OS under Settings > Control Plane > Integrations. Leave empty to skip."
         }
       },
       "reconfigure": {
@@ -34,13 +36,15 @@
           "rtsps_url": "RTSPS URL",
           "host": "Host",
           "port": "Port",
-          "verify_ssl": "Verify SSL certificate"
+          "verify_ssl": "Verify SSL certificate",
+          "protect_api_key": "UniFi OS API key (optional)"
         },
         "data_description": {
           "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
           "host": "IP address or host name of the console running UniFi Access.",
           "port": "Port of the Access developer API, usually 12445.",
-          "verify_ssl": "Leave off for the console's self-signed certificate."
+          "verify_ssl": "Leave off for the console's self-signed certificate.",
+          "protect_api_key": "For Talkback on the HomeKit doorbell and its smaller video channels. Create it in UniFi OS under Settings > Control Plane > Integrations. Leave empty to skip."
         }
       },
       "reauth_confirm": {
@@ -62,7 +66,9 @@
       "invalid_stream_url": "Enter an RTSPS URL from UniFi Protect, starting with rtsps://.",
       "stream_unauthorized": "The stream refused access. Copy the URL again from UniFi Protect; the stream key may have changed.",
       "stream_not_found": "No stream at this URL. Check that RTSPS is turned on for this channel in UniFi Protect.",
-      "stream_failed": "Could not open the stream. Check the URL and that Home Assistant can reach the console."
+      "stream_failed": "Could not open the stream. Check the URL and that Home Assistant can reach the console.",
+      "protect_invalid_auth": "UniFi Protect rejected the API key.",
+      "protect_cannot_connect": "Could not reach UniFi Protect on the console with this key."
     },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
@@ -146,6 +152,11 @@
       "qr_code_enabled": {
         "name": "QR code"
       }
+    },
+    "sensor": {
+      "homekit_last_connected": {
+        "name": "Last Home hub connection"
+      }
     }
   },
   "exceptions": {
@@ -210,6 +221,10 @@
     "webhook_signature": {
       "title": "Rings arrive late: webhook signature rejected",
       "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nReload the integration to register the webhook again. If this notice comes back, please open an issue: the controller may sign deliveries differently than expected."
+    },
+    "homekit_no_camera": {
+      "title": "HomeKit doorbells need the Intercom's camera",
+      "description": "HomeKit doorbells are set up, but the integration has no RTSPS URL for the Intercom, so they are not started. Reconfigure the integration and paste the URL from UniFi Protect."
     }
   },
   "selector": {
@@ -299,6 +314,57 @@
           "name": "Visitor ID",
           "description": "The ID returned by Create visitor."
         }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Microphone and motion",
+        "data": {
+          "audio_gain_db": "Microphone gain",
+          "motion_detection": "Motion detection",
+          "motion_sensitivity": "Motion sensitivity"
+        },
+        "data_description": {
+          "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
+          "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
+          "motion_sensitivity": "Higher reacts to smaller changes in the picture."
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "homekit_doorbell": {
+      "initiate_flow": {
+        "user": "Add HomeKit doorbell"
+      },
+      "entry_type": "HomeKit doorbell",
+      "step": {
+        "user": {
+          "title": "Sync a Call target to Apple Home",
+          "description": "The Call target becomes its own HomeKit video doorbell: Rings, live video, HKSV and Talkback. After adding it, a notification shows the setup code. If you also use the HomeKit Bridge, exclude this integration's entities there so the door does not show up twice.",
+          "data": {
+            "call_target_id": "Call target",
+            "lock": "Door lock on the doorbell"
+          },
+          "data_description": {
+            "lock": "Shows the Door as a lock tile next to the doorbell, so you can open it from the notification."
+          }
+        },
+        "reconfigure": {
+          "title": "Change the HomeKit doorbell",
+          "description": "Changing this changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
+          "data": {
+            "lock": "Door lock on the doorbell"
+          }
+        }
+      },
+      "abort": {
+        "not_loaded": "The integration is not running. Fix its connection first.",
+        "no_camera": "Add the Intercom's RTSPS URL first (reconfigure the integration).",
+        "no_call_targets": "Every known Call target is already synced. New ones appear after their first Ring.",
+        "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
       }
     }
   }

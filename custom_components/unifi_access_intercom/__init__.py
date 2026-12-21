@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant, callback
@@ -10,6 +11,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.helpers.typing import ConfigType
 from unifi_access_intercom import UnifiAccessClient
 
@@ -26,6 +28,7 @@ from .entity import (
     topology_item_ids,
 )
 from .fallback import RingFallback
+from .homekit import HomeKitDoorbells, async_register_qr_view
 from .services import async_setup_services
 from .webhook import RingWebhook
 
@@ -38,6 +41,7 @@ PLATFORMS: list[Platform] = [
     Platform.IMAGE,
     Platform.LOCK,
     Platform.SELECT,
+    Platform.SENSOR,
     Platform.SWITCH,
 ]
 
@@ -47,6 +51,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa: ARG001
     """Register the actions."""
     async_setup_services(hass)
+    async_register_qr_view(hass)
     return True
 
 
@@ -104,15 +109,51 @@ async def async_setup_entry(
     entry.async_create_background_task(
         hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
     )
+    homekit = HomeKitDoorbells(hass, entry, coordinator)
+    coordinator.homekit = homekit
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await homekit.async_start()
+    started_with = _homekit_config(entry)
+
+    async def reload_on_change(
+        hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
+    ) -> None:
+        """Options or HomeKit doorbells changed: start over."""
+        if _homekit_config(entry) != started_with:
+            await hass.config_entries.async_reload(entry.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(reload_on_change))
     return True
+
+
+def _homekit_config(entry: UnifiAccessIntercomConfigEntry) -> object:
+    """Return what the HomeKit doorbells were started with: options and subentries."""
+    return (
+        dict(entry.options),
+        {sid: (s.title, dict(s.data)) for sid, s in entry.subentries.items()},
+    )
 
 
 async def async_unload_entry(
     hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
 ) -> bool:
-    """Unload the platforms."""
+    """Stop the HomeKit doorbells, then unload the platforms."""
+    if (homekit := entry.runtime_data.homekit) is not None:
+        await homekit.async_stop()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
+) -> None:
+    """Delete the HomeKit doorbells' state (pairings and keys)."""
+    await hass.async_add_executor_job(_remove_homekit_state, hass, entry.entry_id)
+
+
+def _remove_homekit_state(hass: HomeAssistant, entry_id: str) -> None:
+    storage = Path(hass.config.path(STORAGE_DIR))
+    for path in storage.glob(f"{DOMAIN}.{entry_id}.homekit.*.state"):
+        path.unlink(missing_ok=True)
 
 
 async def async_remove_config_entry_device(

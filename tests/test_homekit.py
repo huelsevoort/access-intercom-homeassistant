@@ -1,0 +1,613 @@
+"""HomeKit doorbells end to end: a HAP test client pairs with the doorbell
+the integration serves and checks Rings, the lock, motion and diagnostics."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+from collections.abc import AsyncGenerator, Generator
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
+
+import pytest
+from homeassistant.components import persistent_notification
+from homeassistant.config_entries import ConfigSubentryDataWithId
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from pyhap.client import HAPClient
+from pyhap.client.identity import ClientIdentity
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.test_util.aiohttp import (
+    AiohttpClientMocker,
+)
+from unifi_access_intercom import UnifiAccessError
+
+from custom_components.unifi_access_intercom.const import (
+    CONF_AUDIO_GAIN,
+    CONF_CALL_TARGET,
+    CONF_HOMEKIT_LOCK,
+    CONF_HOMEKIT_PORT,
+    CONF_MOTION_DETECTION,
+    CONF_PROTECT_API_KEY,
+    CONF_RTSPS_URL,
+    DOMAIN,
+    SUBENTRY_HOMEKIT,
+)
+from custom_components.unifi_access_intercom.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+from custom_components.unifi_access_intercom.hap import accessory as module
+from custom_components.unifi_access_intercom.homekit import (
+    HomeKitDoorbells,
+    homekit_firmware,
+    persist_file,
+)
+from custom_components.unifi_access_intercom.rings import (
+    RingEvent,
+    RingEventType,
+    ring_signal,
+)
+
+from .conftest import (
+    CALL_TARGET_IDS,
+    DOOR_ID,
+    HOST,
+    RTSPS_URL,
+    USER_INPUT,
+    StreamList,
+)
+from .test_access import log_frame
+from .test_hap import FAKE
+
+pytestmark = pytest.mark.usefixtures("socket_enabled")
+
+SUBENTRY_ID = "subentry0000000000000001"
+SESSION_IDS: dict[str, Any] = {"session-1": "session-1", "unknown": "unknown", "s": "s"}
+PROTECT_KEY = "protect-key-0000"
+CAMERA_ID = "camera0000000000000001"
+INTERCOM_MAC = "intercom0000000000000ccf2"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.fixture(autouse=True)
+def config_dir(hass: HomeAssistant, tmp_path: Path) -> None:
+    """Keep the doorbells' state files in the test's own folder."""
+    hass.config.config_dir = str(tmp_path / "config")
+
+
+@pytest.fixture(autouse=True)
+def fake_ffmpeg_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    log = tmp_path / "ffmpeg.log"
+    monkeypatch.setenv("PATH", f"{FAKE}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_FFMPEG_LOG", str(log))
+    return log
+
+
+@pytest.fixture(autouse=True)
+def local_network() -> Generator[MagicMock]:
+    """Serve on localhost; advertise through a stand-in zeroconf."""
+    zc = MagicMock()
+
+    async def register(*_: Any, **__: Any) -> asyncio.Future[None]:
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        return future
+
+    zc.async_register_service = register
+    zc.async_unregister_service = register
+    zc.async_update_service = register
+    zc.async_close = AsyncMock()
+    with (
+        patch(
+            "custom_components.unifi_access_intercom.homekit.network.async_get_source_ip",
+            new=AsyncMock(return_value="127.0.0.1"),
+        ),
+        patch(
+            "custom_components.unifi_access_intercom.homekit.zeroconf.async_get_async_instance",
+            new=AsyncMock(return_value=zc),
+        ),
+    ):
+        yield zc
+
+
+def homekit_entry(
+    *,
+    port: int,
+    lock: bool = True,
+    options: dict[str, Any] | None = None,
+    protect: bool = False,
+    camera: bool = True,
+) -> MockConfigEntry:
+    data: dict[str, Any] = dict(USER_INPUT)
+    if camera:
+        data[CONF_RTSPS_URL] = RTSPS_URL
+    if protect:
+        data[CONF_PROTECT_API_KEY] = PROTECT_KEY
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="Front Door",
+        unique_id=HOST,
+        data=data,
+        options=options or {},
+        subentries_data=[
+            ConfigSubentryDataWithId(
+                subentry_id=SUBENTRY_ID,
+                subentry_type=SUBENTRY_HOMEKIT,
+                title="Familie",
+                unique_id=CALL_TARGET_IDS[0],
+                data={
+                    CONF_CALL_TARGET: CALL_TARGET_IDS[0],
+                    CONF_HOMEKIT_LOCK: lock,
+                    CONF_HOMEKIT_PORT: port,
+                },
+            )
+        ],
+    )
+
+
+@pytest.fixture
+def named_targets(mock_client: MagicMock) -> MagicMock:
+    mock_client.get_call_target_names = AsyncMock(
+        return_value={CALL_TARGET_IDS[0]: "Familie", CALL_TARGET_IDS[1]: "Büro"}
+    )
+    mock_client.unlock_door = AsyncMock()
+    return mock_client
+
+
+async def setup(hass: HomeAssistant, entry: MockConfigEntry) -> HomeKitDoorbells:
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    homekit: HomeKitDoorbells | None = entry.runtime_data.homekit
+    assert homekit is not None
+    return homekit
+
+
+@pytest.fixture
+async def paired(
+    hass: HomeAssistant, named_targets: MagicMock, mock_stream: StreamList
+) -> AsyncGenerator[tuple[HomeKitDoorbells, HAPClient, dict[str, int]]]:
+    """A running doorbell, paired with a connected test controller."""
+    port = free_port()
+    homekit = await setup(hass, homekit_entry(port=port))
+    doorbell = homekit.doorbells[SUBENTRY_ID]
+    identity = ClientIdentity.generate()
+    doorbell.server.driver.pair(
+        identity.uuid.encode(), identity.public_key_bytes, b"\x01"
+    )
+    client = HAPClient(identity)
+    await client.connect("127.0.0.1", port)
+    body = json.loads((await client.get_accessories()).body)
+    iids: dict[str, int] = {}
+    for service in body["accessories"][0]["services"]:
+        for char in service["characteristics"]:
+            iids.setdefault(f"{service['type']}/{char['type']}", char["iid"])
+    yield homekit, client, iids
+    await client.close()
+
+
+BELL = "121/73"
+LOCK_CURRENT = "45/1D"
+LOCK_TARGET = "45/1E"
+MOTION = "85/22"
+
+
+async def test_setup_code_shown_until_paired(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    hass_client_no_auth: Any,
+) -> None:
+    homekit = await setup(hass, homekit_entry(port=free_port()))
+    server = homekit.doorbells[SUBENTRY_ID].server
+    assert not server.paired
+    shown = persistent_notification._async_get_or_create_notifications(hass)
+    notice = shown[f"{DOMAIN}_homekit_{SUBENTRY_ID}"]
+    assert server.pincode in notice["message"]
+    url = notice["message"].split("](")[1].rstrip(")")
+    client = await hass_client_no_auth()
+    resp = await client.get(url)
+    assert resp.status == 200
+    assert (await resp.read()).startswith(b"<?xml")
+    resp = await client.get(url.split("?")[0] + "?wrong")
+    assert resp.status == 403
+    identity = ClientIdentity.generate()
+    server.driver.pair(identity.uuid.encode(), identity.public_key_bytes, b"\x01")
+    await hass.async_block_till_done()
+    assert f"{DOMAIN}_homekit_{SUBENTRY_ID}" not in shown
+    resp = await client.get(url)
+    assert resp.status == 403
+    server.driver.unpair(UUID(identity.uuid))
+    await hass.async_block_till_done()
+    assert f"{DOMAIN}_homekit_{SUBENTRY_ID}" in shown
+
+
+async def test_ring_reaches_only_its_call_target(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+) -> None:
+    homekit, client, iids = paired
+    entry = homekit.entry
+    await client.subscribe(1, iids[BELL])
+    await client.subscribe(1, iids[MOTION])
+    for target, rang in ((CALL_TARGET_IDS[1], False), (CALL_TARGET_IDS[0], True)):
+        async_dispatcher_send(
+            hass,
+            ring_signal(entry),
+            RingEvent(RingEventType.RING, None, f"req-{target}", target, None, None),
+        )
+        await hass.async_block_till_done()
+        assert (
+            homekit.doorbells[SUBENTRY_ID].server.accessory.status.rings == 1
+        ) is rang
+    events = []
+    while True:
+        try:
+            events.append(await client.next_event(timeout=1))
+        except TimeoutError:
+            break
+    assert (1, iids[BELL], 0) in [e[:3] for e in events]
+    assert (1, iids[MOTION], True) in [e[:3] for e in events]
+    # Outcomes ring nothing.
+    async_dispatcher_send(
+        hass,
+        ring_signal(entry),
+        RingEvent(RingEventType.MISSED, None, "x", CALL_TARGET_IDS[0], None, None),
+    )
+    await hass.async_block_till_done()
+    assert homekit.doorbells[SUBENTRY_ID].server.accessory.status.rings == 1
+
+
+async def test_ring_without_listener_is_delivered_late(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+) -> None:
+    homekit, client, iids = paired
+    accessory = homekit.doorbells[SUBENTRY_ID].server.accessory
+    accessory.ring()
+    accessory.ring()  # a second Ring restarts the wait
+    await asyncio.sleep(0.3)
+    await client.subscribe(1, iids[BELL])
+    event = await client.next_event(timeout=3)
+    assert event[:3] == (1, iids[BELL], 0)
+    assert accessory.status.rings_redelivered == 1
+
+
+async def test_ring_nobody_hears_is_counted(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "RING_REDELIVER_S", 0.3)
+    homekit, _, _ = paired
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    acc.ring()
+    await asyncio.sleep(0.6)
+    assert acc.status.rings_undelivered == 1
+
+
+async def test_lock_tile_unlocks_the_door(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+    named_targets: MagicMock,
+) -> None:
+    homekit, client, iids = paired
+    frame = await client.read_characteristic(1, iids[LOCK_CURRENT])
+    assert json.loads(frame.body)["characteristics"][0]["value"] == 1
+    await client.write_characteristic(1, iids[LOCK_TARGET], 0)
+    await hass.async_block_till_done()
+    named_targets.unlock_door.assert_awaited_once_with(
+        DOOR_ID, actor_id="home_assistant_homekit", actor_name="HomeKit"
+    )
+    # Locking is the Door's job: the tile just shows the relay state again.
+    await client.write_characteristic(1, iids[LOCK_TARGET], 1)
+    await hass.async_block_till_done()
+    assert named_targets.unlock_door.await_count == 1
+    named_targets.unlock_door.side_effect = UnifiAccessError("offline")
+    frame = await client.write_characteristic(1, iids[LOCK_TARGET], 0)
+    await asyncio.sleep(0.05)
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc._lock_target is not None
+    assert acc._lock_current is not None
+    assert acc._lock_target.value == acc._lock_current.value
+
+
+async def test_door_follows_the_topology_and_counts_as_motion(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+    mock_stream: StreamList,
+) -> None:
+    homekit, _, _ = paired
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    coordinator = homekit.coordinator
+    coordinator.async_set_updated_data(
+        coordinator.data.with_door_state(DOOR_ID, is_locked=False, is_open=False)
+    )
+    await hass.async_block_till_done()
+    assert acc._lock_current is not None
+    assert acc._lock_current.value == 0
+    assert not acc.status.motion_sources
+    coordinator.async_set_updated_data(
+        coordinator.data.with_door_state(DOOR_ID, is_locked=True, is_open=True)
+    )
+    await hass.async_block_till_done()
+    assert acc._lock_current.value == 1
+    assert acc.status.motion_sources == {"door"}
+    acc.set_motion("door", False)
+    mock_stream[0].push(log_frame("log-1", "NFC", "user"))
+    await hass.async_block_till_done()
+    assert acc.status.motion_sources == {"door"}
+    acc.set_motion("door", False)
+    mock_stream[0].push(log_frame("log-2", "NFC", "user", door="door-elsewhere"))
+    await hass.async_block_till_done()
+    assert not acc.status.motion_sources
+
+
+async def test_live_view_snapshot_and_talkback(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    aioclient_mock: AiohttpClientMocker,
+    fake_ffmpeg_path: Path,
+) -> None:
+    base = f"https://{HOST}/proxy/protect/integration/v1"
+    aioclient_mock.get(
+        f"{base}/cameras",
+        json=[{"id": "other", "mac": "AA:BB"}, {"id": CAMERA_ID, "mac": INTERCOM_MAC}],
+    )
+    aioclient_mock.get(
+        f"{base}/cameras/{CAMERA_ID}/rtsps-stream",
+        json={
+            "high": RTSPS_URL,
+            "medium": "rtsps://192.0.2.1:7441/medium?enableSrtp",
+            "low": "rtsps://192.0.2.1:7441/low",
+            "package": None,
+        },
+    )
+    aioclient_mock.post(
+        f"{base}/cameras/{CAMERA_ID}/talkback-session",
+        json={"url": "rtp://127.0.0.1:8181", "codec": "opus", "samplingRate": 48000},
+    )
+    with patch(
+        "custom_components.unifi_access_intercom.homekit.serial_number",
+        return_value=INTERCOM_MAC,
+    ):
+        homekit = await setup(
+            hass,
+            homekit_entry(port=free_port(), protect=True, options={CONF_AUDIO_GAIN: 6}),
+        )
+    assert homekit.camera_id == CAMERA_ID
+    assert homekit.sources is not None
+    assert homekit.sources.medium == "rtsps://192.0.2.1:7441/medium"
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    config = {
+        "address": "127.0.0.1",
+        "v_port": 50000,
+        "a_port": 50002,
+        "v_srtp_key": "vkey",
+        "a_srtp_key": "akey",
+        "width": 640,
+        "height": 360,
+        "fps": 30,
+        "a_packet_time": 20,
+    }
+    session: dict[str, Any] = {"id": "session-1"}
+    assert await acc.start_stream(session, config)
+    assert session["source"] == "rtsps://192.0.2.1:7441/low"
+    # Same channel: keep the running ffmpeg.
+    proc = session["process"]
+    assert await acc.reconfigure_stream(session, {**config, "height": 480})
+    assert session["process"] is proc
+    # Bigger: restart on the medium channel.
+    assert await acc.reconfigure_stream(
+        session, {**config, "width": 1280, "height": 720}
+    )
+    assert session["source"] == "rtsps://192.0.2.1:7441/medium"
+    acc.talkback_audio_received(SESSION_IDS["session-1"], b"opus")
+    await asyncio.sleep(0.05)
+    acc.talkback_audio_received(SESSION_IDS["session-1"], b"opus")
+    acc.talkback_audio_received(SESSION_IDS["unknown"], b"opus")
+    await acc.stop_stream(session)
+    assert acc.status.talkback_packets == 1
+    await acc.stop_stream({"id": "gone"})
+    live = [c for c in _calls(fake_ffmpeg_path) if "rtp" in c]
+    assert "volume=6dB,alimiter=limit=0.9:level=false" in live[0]
+    image = await acc.async_get_snapshot({"image-width": 640, "image-height": 480})
+    assert image.startswith(b"\xff\xd8")
+    acc.recorder.prebuffer.start()
+    for _ in range(100):
+        if acc.recorder.prebuffer.last_keyframe():
+            break
+        await asyncio.sleep(0.05)
+    image = await acc.async_get_snapshot({"image-width": 640, "image-height": 480})
+    assert image.startswith(b"\xff\xd8")
+    diagnostics = await async_get_config_entry_diagnostics(hass, homekit.entry)
+    homekit_diag = diagnostics["homekit"]
+    assert homekit_diag["channels"] == {"high": True, "medium": True, "low": True}
+    assert homekit_diag["protect_camera_found"]
+    assert homekit_diag["doorbells"][0]["live_sessions"] == 2
+    assert PROTECT_KEY not in json.dumps(diagnostics)
+
+
+async def test_live_view_failure_is_logged(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rtp")
+    homekit = await setup(hass, homekit_entry(port=free_port()))
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    session: dict[str, Any] = {"id": "s"}
+    await acc.start_stream(
+        session,
+        {
+            "address": "127.0.0.1",
+            "v_port": 1,
+            "a_port": 2,
+            "v_srtp_key": "k",
+            "a_srtp_key": "k",
+        },
+    )
+    acc.talkback_audio_received(SESSION_IDS["s"], b"x")
+    await asyncio.sleep(0.5)
+    assert "Live view ffmpeg ended" in caplog.text
+
+
+def _calls(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+async def test_protect_problems_keep_the_doorbell(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    aioclient_mock.get(
+        f"https://{HOST}/proxy/protect/integration/v1/cameras", status=401
+    )
+    homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
+    assert homekit.protect_error == "ProtectAuthError"
+    assert SUBENTRY_ID in homekit.doorbells
+
+
+async def test_protect_without_the_intercom(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    aioclient_mock.get(f"https://{HOST}/proxy/protect/integration/v1/cameras", json=[])
+    homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
+    assert homekit.protect_error == "intercom_not_found"
+    assert homekit.doorbells[SUBENTRY_ID].server.accessory.hooks.open_talkback is None
+
+
+async def test_motion_detection_drives_sensor_and_doorbell(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    homekit = await setup(
+        hass,
+        homekit_entry(
+            port=free_port(), lock=False, options={CONF_MOTION_DETECTION: True}
+        ),
+    )
+    assert homekit.motion is not None
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, "intercom0000000000000ccf2_motion"
+    )
+    assert entity_id is not None
+    homekit._handle_motion(True)
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state == "on"
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert "detector" in acc.status.motion_sources
+    assert acc._lock_current is None
+    # Without a lock, Door changes touch no tile.
+    acc.set_door_locked(False)
+    await hass.config_entries.async_unload(homekit.entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_motion_detection_without_doorbells(
+    hass: HomeAssistant, named_targets: MagicMock, mock_stream: StreamList
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=HOST,
+        data={**USER_INPUT, CONF_RTSPS_URL: RTSPS_URL},
+        options={CONF_MOTION_DETECTION: True},
+    )
+    homekit = await setup(hass, entry)
+    assert homekit.motion is not None
+    assert not homekit.doorbells
+
+
+async def test_no_camera_raises_an_issue(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    entry = homekit_entry(port=free_port(), camera=False)
+    homekit = await setup(hass, entry)
+    assert not homekit.doorbells
+    assert issue_registry.async_get_issue(DOMAIN, f"homekit_no_camera_{entry.entry_id}")
+
+
+async def test_port_in_use_skips_the_doorbell(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        homekit = await setup(hass, homekit_entry(port=busy.getsockname()[1]))
+    assert not homekit.doorbells
+    assert "could not listen" in caplog.text
+
+
+async def test_state_files_removed_with_doorbell_and_entry(
+    hass: HomeAssistant, named_targets: MagicMock, mock_stream: StreamList
+) -> None:
+    entry = homekit_entry(port=free_port())
+    await setup(hass, entry)
+    state = Path(persist_file(hass, entry.entry_id, SUBENTRY_ID))
+    assert state.exists()
+    orphan = Path(persist_file(hass, entry.entry_id, "gone"))
+    orphan.write_text("{}")
+    assert hass.config_entries.async_remove_subentry(entry, SUBENTRY_ID)
+    await hass.async_block_till_done()
+    assert not orphan.exists()
+    assert not state.exists()
+    assert not entry.runtime_data.homekit.doorbells
+    Path(persist_file(hass, entry.entry_id, "again")).write_text("{}")
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not list(Path(hass.config.path(".storage")).glob("*.homekit.*"))
+
+
+async def test_last_connected_sensor(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+    entity_registry: er.EntityRegistry,
+) -> None:
+    entity_id = entity_registry.async_get_entity_id(
+        "sensor", DOMAIN, f"homekit_{SUBENTRY_ID}_last_connected"
+    )
+    assert entity_id is not None
+    await hass.async_block_till_done()
+    homekit, _, _ = paired
+    homekit._handle_controller("other", "127.0.0.1")
+    await asyncio.sleep(0.05)
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.state not in ("unknown", "unavailable")
+
+
+def test_homekit_firmware() -> None:
+    assert homekit_firmware("v1.2.3.45") == "1.2.3"
+    assert homekit_firmware("4.3") == "4.3.0"
+    assert homekit_firmware(None) is None
+    assert homekit_firmware("beta") is None
