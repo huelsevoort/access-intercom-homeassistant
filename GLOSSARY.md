@@ -1,0 +1,29 @@
+# UniFi Access Intercom
+
+A Home Assistant integration for the UniFi Access Intercom G3 door station, built on the official UniFi Access developer API.
+
+## Language
+
+**Intercom**:
+A UniFi Access Intercom G3 door station that visitors use to ring a **Call target**.
+_Avoid_: Door station, doorbell (as a device name), reader
+
+**Access chain**:
+The **Intercom** together with the devices directly wired to it: its **Intercom Viewer**(s) and the **Door**(s) it releases, including their lock and door position sensor. The integration's scope.
+_Avoid_: Setup, system, site
+
+**Intercom Viewer**:
+An indoor UniFi Access screen that answers **Rings** from an **Intercom**.
+_Avoid_: Indoor station, monitor, viewer panel
+
+**Door**:
+A door in UniFi Access that an **Intercom** can release, with its lock and door position sensor.
+_Avoid_: Lock (as a synonym for the whole door), gate
+
+**Call target**:
+An entry in the **Intercom**'s directory that a visitor selects to ring. It rings its own set of recipients (**Intercom Viewers** and/or Access app users), not necessarily one Access user.
+_Avoid_: Directory person, recipient, receiver, door guard
+
+**Ring**:
+One visitor-initiated call from an **Intercom** to a **Call target**.
+_Avoid_: Doorbell press, call event
