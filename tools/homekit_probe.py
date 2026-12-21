@@ -257,6 +257,13 @@ class TalkbackForwarder:
 TS_PACKET = 188
 
 
+def _open_dump(directory: str):
+    """Open a local file for the exact bytes sent to the hub (never uploaded)."""
+    folder = Path(directory).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    return (folder / time.strftime("hksv-%Y%m%d-%H%M%S.mp4")).open("wb")
+
+
 async def _stop_process(proc: asyncio.subprocess.Process) -> None:
     """Stop an ffmpeg whose output nobody reads any more.
 
@@ -450,7 +457,7 @@ def build_doorbell(args: argparse.Namespace):
             if prebuffer is not None:
                 await (prebuffer.start() if armed else prebuffer.stop())
 
-        async def record(self, selected, audio: bool):
+        async def record(self, selected, audio: bool):  # noqa: PLR0912, PLR0915
             rate = {0: 8000, 1: 16000, 2: 24000, 3: 32000, 4: 44100, 5: 48000}.get(
                 int(selected.audio.sample_rate), 24000
             )
@@ -550,6 +557,10 @@ def build_doorbell(args: argparse.Namespace):
                 feeder = asyncio.get_running_loop().create_task(_feed(*feed))
             started = time.monotonic()
             count = 0
+            dump = None
+            if args.dump_dir:
+                dump = _open_dump(args.dump_dir)
+                _LOG.info("HKSV dump to %s", dump.name)
             try:
                 skip = bool(feed) and args.skip_first_fragment
                 async for packet in fmp4_recording_packets(proc.stdout):
@@ -566,9 +577,13 @@ def build_doorbell(args: argparse.Namespace):
                             time.monotonic() - started,
                             len(packet.data),
                         )
+                    if dump:
+                        dump.write(packet.data)
                     yield packet
             finally:
                 _LOG.info("HKSV recording ended after %d packets", count)
+                if dump:
+                    dump.close()
                 if feed:
                     prebuffer.unsubscribe(feed[1])
                 if feeder:
@@ -872,6 +887,9 @@ def main() -> int:
     t.add_argument("--listen-out", default="./talkback-selfcheck.wav")
     d = sub.add_parser("doorbell")
     d.add_argument("--rtsp-file", required=True, help="file holding the RTSPS URL")
+    d.add_argument(
+        "--dump-dir", help="save each HKSV recording as sent, locally, for ffprobe"
+    )
     d.add_argument(
         "--skip-first-fragment",
         action="store_true",
