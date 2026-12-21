@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, override
@@ -26,6 +27,7 @@ from pyhap.camera import (
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
+from .crop import Crop
 from .ffmpeg import (
     JPEG_INPUT,
     TS_INPUT,
@@ -65,6 +67,8 @@ SNAPSHOT_FRESH_S: Final = 2.0
 SNAPSHOT_STALE_S: Final = 90.0
 # Picture heights remembered (the Home app asks for two or three).
 SNAPSHOT_HEIGHTS: Final = 4
+# Requested sizes counted for diagnostics.
+SNAPSHOT_SIZES: Final = 20
 # ffmpeg is restarted for a bigger channel at most this often per live view:
 # the RTP sequence numbers must not wrap (see ``live_args``).
 MAX_LIVE_RESTARTS: Final = 2
@@ -107,6 +111,8 @@ class DoorbellHooks:
     gain_db: Callable[[], float] = lambda: 12.0
     # A current JPEG of the Intercom from Protect; faster than the stream.
     fetch_image: Callable[[], Awaitable[bytes]] | None = None
+    # The part of the picture that previews show; None for all of it.
+    crop: Callable[[], Crop | None] = lambda: None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -128,6 +134,8 @@ class DoorbellStatus:
     snapshots_failed: int = 0
     # Answered with an older picture because the new one took too long.
     snapshots_stale: int = 0
+    # Sizes the Home app asked for, and how often.
+    snapshot_sizes: Counter[str] = field(default_factory=Counter)
     rings: int = 0
     # Rings sent again because no controller listened at that moment, and
     # those that still found nobody.
@@ -565,6 +573,11 @@ class IntercomDoorbell(Camera):
         Several controllers ask at once after a Ring: they share one picture.
         """
         height = max(120, min(1600, int(image_size.get("image-height") or 480)))
+        size = f"{image_size.get('image-width')}x{image_size.get('image-height')}"
+        if size in self.status.snapshot_sizes or (
+            len(self.status.snapshot_sizes) < SNAPSHOT_SIZES
+        ):
+            self.status.snapshot_sizes[size] += 1
         now = self.driver.loop.time()
         taken, image = self._images.get(height, (0.0, b""))
         if image and now - taken < SNAPSHOT_FRESH_S:
@@ -611,6 +624,7 @@ class IntercomDoorbell(Camera):
 
         The stream alone needs up to 5 s until its next keyframe.
         """
+        crop = self.hooks.crop()
         data = self.recorder.prebuffer.last_keyframe()
         input_ = TS_INPUT
         if data is None and self.hooks.fetch_image is not None:
@@ -620,9 +634,12 @@ class IntercomDoorbell(Camera):
             except Exception as err:  # noqa: BLE001 - the stream has one too
                 _LOGGER.debug("No picture from Protect: %s", err)
         if data is not None:
-            args = snapshot_args(list(input_), height)
+            args = snapshot_args(list(input_), height, crop)
         else:
-            args = snapshot_args(input_args(self.sources.for_height(height)), height)
+            # The part alone must fill the height.
+            needed = round(height / crop.height) if crop else height
+            source = self.sources.for_height(needed)
+            args = snapshot_args(input_args(source), height, crop)
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._ffmpeg,

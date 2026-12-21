@@ -137,7 +137,15 @@ async def test_doorbell_needs_a_loaded_entry(hass: HomeAssistant) -> None:
 async def test_options_reload_with_motion_detection(hass: HomeAssistant) -> None:
     entry = await _loaded(hass)
     assert entry.runtime_data.homekit.motion is None
+    hass.config_entries.async_update_entry(
+        entry, options={"preview_crop_camera": False}
+    )
+    await hass.async_block_till_done()
     result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.MENU
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
@@ -148,6 +156,8 @@ async def test_options_reload_with_motion_detection(hass: HomeAssistant) -> None
     homekit = entry.runtime_data.homekit
     assert homekit.motion is not None
     assert homekit.motion.sensitivity == 70
+    # What the other topic stored stays.
+    assert entry.options["preview_crop_camera"] is False
     await hass.config_entries.async_unload(entry.entry_id)
 
 

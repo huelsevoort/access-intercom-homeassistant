@@ -40,6 +40,7 @@ What you get in Apple Home:
 
 - **Rings** of that Call target ring the doorbell on iPhone, Watch, HomePod and Apple TV. A Ring while no Home hub is connected is sent again as soon as one connects (hubs connect on demand).
 - **Live video** copied from the Intercom (1200x1600, no re-encode) with the microphone boosted (gain in the integration's options). Small views (notifications, Watch) come from the low or medium channel when a UniFi OS API key is set.
+- **Previews** (tile and notification pictures) can show just a part of the portrait picture, see [Preview crop](#preview-crop).
 - **HomeKit Secure Video** with a 4 s prebuffer that starts at a real keyframe of the Intercom's stream. Recordings are capped at 3 minutes. The hub only keeps clips in which it sees motion itself, so a Ring with nobody in the picture leaves no clip.
 - **Motion** for HKSV comes from Rings, Door events (unlock attempts, the Door opening) and, if turned on in the options, the integration's own motion detection on the Intercom's low channel. That also adds a motion sensor to Home Assistant.
 - **Talkback** (with a UniFi OS API key): your voice goes to Protect's talkback session as Opus, unchanged. The Intercom mutes its own microphone while it plays, so in practice it is half duplex.
@@ -50,6 +51,10 @@ Each doorbell is its own accessory with its own port (from 21100) and pairing; w
 If you also use the **HomeKit Bridge**, exclude this integration's entities there, or the Door shows up twice. The Bridge path has no Talkback, records only on motion of the camera entity and has no prebuffer.
 
 Changing a doorbell (for example the lock tile) changes the accessory in Apple Home: turn recording off and on again in the Home app afterwards.
+
+## Preview crop
+
+The Intercom's picture is portrait, most previews are landscape. In the integration's options, choose **Preview crop** and follow the link: on the current camera picture you drag a frame (16:9, 4:3 or 1:1) around the part that previews should show, or go back to the whole picture. It applies to the still pictures in Apple Home and, unless you turn that off, to the camera entity's still pictures in Home Assistant, including `camera.snapshot`. Live view and HKSV recordings always show the whole picture. Saving restarts the integration, which interrupts a running live view or recording.
 
 ## Call targets
 

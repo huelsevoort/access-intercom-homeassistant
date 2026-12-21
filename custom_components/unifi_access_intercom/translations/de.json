@@ -332,6 +332,13 @@
   "options": {
     "step": {
       "init": {
+        "title": "Was möchtest du ändern?",
+        "menu_options": {
+          "settings": "Mikrofon und Bewegung",
+          "crop": "Bildausschnitt der Vorschau"
+        }
+      },
+      "settings": {
         "title": "Mikrofon und Bewegung",
         "data": {
           "audio_gain_db": "Mikrofon-Verstärkung",
@@ -343,7 +350,23 @@
           "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
           "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild."
         }
+      },
+      "crop": {
+        "title": "Vorschau wählen",
+        "description": "Das Bild der Intercom ist hochkant, die meisten Vorschauen sind quer. Auf der nächsten Seite ziehst du im aktuellen Kamerabild einen Rahmen um den Teil, den Vorschaubilder zeigen sollen.\n\nDas ändert die Standbilder in Apple Home (Kachel und Klingel-Mitteilung). Live-Ansicht und Aufnahmen zeigen immer das ganze Bild.",
+        "data": {
+          "preview_crop_camera": "Auch Standbilder in Home Assistant zuschneiden"
+        },
+        "data_description": {
+          "preview_crop_camera": "Gilt für die Standbilder der Kamera-Entität, auch bei `camera.snapshot`. Ausschalten, um dort das ganze Bild zu behalten."
+        }
       }
+    },
+    "abort": {
+      "not_loaded": "Die Integration läuft gerade nicht. Bitte versuch es noch einmal, sobald sie geladen ist."
+    },
+    "progress": {
+      "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter."
     }
   },
   "config_subentries": {

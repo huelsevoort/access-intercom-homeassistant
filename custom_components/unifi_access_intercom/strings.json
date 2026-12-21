@@ -332,6 +332,13 @@
   "options": {
     "step": {
       "init": {
+        "title": "What do you want to change?",
+        "menu_options": {
+          "settings": "Microphone and motion",
+          "crop": "Preview crop"
+        }
+      },
+      "settings": {
         "title": "Microphone and motion",
         "data": {
           "audio_gain_db": "Microphone gain",
@@ -343,7 +350,23 @@
           "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
           "motion_sensitivity": "Higher reacts to smaller changes in the picture."
         }
+      },
+      "crop": {
+        "title": "Choose the preview",
+        "description": "The Intercom's picture is portrait, most previews are landscape. On the next page you drag a frame around the part of the current camera picture that previews should show.\n\nThis changes the still pictures in Apple Home (tile and doorbell notification). Live view and recordings always show the whole picture.",
+        "data": {
+          "preview_crop_camera": "Also crop still pictures in Home Assistant"
+        },
+        "data_description": {
+          "preview_crop_camera": "Applies to the camera entity's still pictures, including `camera.snapshot`. Turn off to keep the whole picture there."
+        }
       }
+    },
+    "abort": {
+      "not_loaded": "The integration is not running. Please try again once it is loaded."
+    },
+    "progress": {
+      "crop_page": "{link}Choose the part of the picture{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself."
     }
   },
   "config_subentries": {

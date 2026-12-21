@@ -59,6 +59,7 @@ from .const import (
     SUBENTRY_HOMEKIT,
 )
 from .coordinator import UnifiAccessIntercomConfigEntry, access_signal
+from .crop import entry_crop
 from .entity import access_chain_doors, serial_number, site_intercom
 from .hap.accessory import AccessoryInfo, DoorbellHooks
 from .hap.ffmpeg import Sources
@@ -430,8 +431,9 @@ class HomeKitDoorbells:
         hooks = DoorbellHooks(
             unlock=self._unlock if has_lock else None,
             open_talkback=self._talkback if has_protect else None,
-            fetch_image=self._fetch_image if has_protect else None,
+            fetch_image=self.async_fetch_image if has_protect else None,
             gain_db=self._gain,
+            crop=partial(entry_crop, self.entry),
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -627,7 +629,8 @@ class HomeKitDoorbells:
         self._note("Talkback session opened")
         return target
 
-    async def _fetch_image(self) -> bytes:
+    async def async_fetch_image(self) -> bytes:
+        """Return the whole current picture from Protect."""
         if self._protect is None or self.camera_id is None:
             msg = "Protect has not answered yet"
             raise ProtectError(msg)
@@ -662,6 +665,7 @@ class HomeKitDoorbells:
                     "snapshots": status.snapshots,
                     "snapshots_failed": status.snapshots_failed,
                     "snapshots_stale": status.snapshots_stale,
+                    "snapshot_sizes": dict(status.snapshot_sizes),
                     "talkback_packets": status.talkback_packets,
                     "motion_sources": sorted(status.motion_sources),
                     "recording_armed": acc.recorder.armed,
