@@ -55,7 +55,7 @@ Changing a doorbell (for example the lock tile) changes the accessory in Apple H
 
 ## Preview crop
 
-The Intercom's picture is portrait, most previews are landscape. In the integration's options, choose **Preview crop** and follow the link: on the current camera picture you drag a frame (16:9, 4:3 or 1:1) around the part that previews should show, or go back to the whole picture. It applies to the still pictures in Apple Home and, unless you turn that off, to the camera entity's still pictures in Home Assistant, including `camera.snapshot`. Live view and HKSV recordings always show the whole picture. Saving restarts the integration, which interrupts a running live view or recording.
+The Intercom's picture is portrait, most previews are landscape. In the integration's options, choose **Preview crop** and follow the link: on the current camera picture you drag a 16:9 frame (the shape Apple Home asks for) around the part that previews should show, or go back to the whole picture. It applies to the still pictures in Apple Home and, unless you turn that off, to the camera entity's still pictures in Home Assistant, including `camera.snapshot`. Live view and HKSV recordings always show the whole picture. Saving restarts the integration, which interrupts a running live view or recording.
 
 ## Info cards
 
