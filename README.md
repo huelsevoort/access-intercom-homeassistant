@@ -2,7 +2,7 @@
 
 A Home Assistant custom integration (domain `unifi_access_intercom`) for the UniFi Access Intercom G3 and its **Access chain**: the Intercom, its Intercom Viewers and the Doors it releases. It talks to the official UniFi Access developer API through its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), and runs side by side with core `unifi_access`, `hass-unifi-access` and `unifiprotect`.
 
-Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor that updates live over the controller's WebSocket, plus the Intercom's camera, the latest Door thumbnail, and the Door's lock and door position. Rings and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
+Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor that updates live over the controller's WebSocket, plus the Intercom's camera, the latest Door thumbnail, and the Door's lock and door position. Rings (instant, via a controller webhook) and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
 
 ## Installation (HACS)
 
@@ -22,6 +22,12 @@ Without a URL you still get an image entity with the latest Door thumbnail. It r
 ## Call targets
 
 Every entry of the Intercom's directory that a visitor can ring (a **Call target**) becomes its own device, linked to the Intercom, even if nobody has rung it yet. The list comes from the Intercom itself over the WebSocket; names come from the last 30 days of the Access system log, without the directory's order number. A Call target that was never rung is named after the Intercom Viewer it rings until its first Ring. When an entry is deleted on the controller, its device goes away. If the Intercom ever stops sending its directory, the integration falls back to the Call targets it finds in the log.
+
+## Rings
+
+On setup the integration registers a webhook in Home Assistant and a webhook endpoint on the controller (named "Home Assistant (<entry id>)") for `access.doorbell.incoming`, `access.doorbell.completed` and `access.door.unlock`. This is the only source that reports every Ring, including those that only ring Intercom Viewers, in under a second. Home Assistant must be reachable from the controller on its internal URL (Settings > System > Network). Unloading or removing the integration deletes the endpoint again; a reload reuses it.
+
+Each Ring fires two doorbell `event` entities: the Intercom's (every Ring) and the rung Call target's. Event types are `ring`, then `answered` or `missed`; the event data holds `request_id`, `call_target_id`, `call_target_name` and `capture_path` (the Door snapshot on the controller). A Ring that ends otherwise fires nothing more. Deliveries must carry a valid `Signature`; others are refused and logged once.
 
 ## Door
 

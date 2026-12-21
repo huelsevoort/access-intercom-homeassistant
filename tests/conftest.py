@@ -12,7 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from unifi_access_intercom import AccessEvent, Topology, parse_event
+from unifi_access_intercom import (
+    RING_WEBHOOK_EVENTS,
+    AccessEvent,
+    Topology,
+    WebhookEndpoint,
+    parse_event,
+)
 
 from custom_components.unifi_access_intercom.const import (
     CONF_VERIFY_SSL,
@@ -144,6 +150,25 @@ def mock_stream() -> Generator[StreamList]:
         yield streams
 
 
+WEBHOOK_SECRET = "webhook-secret-0000"  # noqa: S105
+
+
+async def _created_endpoint(
+    name: str, endpoint: str, *, events: tuple[str, ...] = RING_WEBHOOK_EVENTS
+) -> WebhookEndpoint:
+    return WebhookEndpoint("endpoint-0001", name, endpoint, events, WEBHOOK_SECRET)
+
+
+async def _updated_endpoint(
+    webhook_id: str,
+    name: str,
+    endpoint: str,
+    *,
+    events: tuple[str, ...] = RING_WEBHOOK_EVENTS,
+) -> WebhookEndpoint:
+    return WebhookEndpoint(webhook_id, name, endpoint, events, None)
+
+
 @pytest.fixture
 def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     """Replace the library client everywhere the integration creates one."""
@@ -152,6 +177,10 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     client.missing_permissions = AsyncMock(return_value=set())
     client.get_static = AsyncMock(return_value=THUMBNAIL)
     client.get_call_target_names = AsyncMock(return_value={})
+    client.list_webhooks = AsyncMock(return_value=[])
+    client.create_webhook = AsyncMock(side_effect=_created_endpoint)
+    client.update_webhook = AsyncMock(side_effect=_updated_endpoint)
+    client.delete_webhook = AsyncMock()
     with (
         patch(
             "custom_components.unifi_access_intercom.UnifiAccessClient",

@@ -94,13 +94,19 @@ class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator
     key: str
 
     def __init__(
-        self, coordinator: UnifiAccessIntercomCoordinator, item: Device | Door
+        self,
+        coordinator: UnifiAccessIntercomCoordinator,
+        item: Device | Door | str,
     ) -> None:
-        """Attach the entity to the item's device, keyed on its id."""
+        """Attach the entity to the item's device, keyed on its id.
+
+        ``item`` is a device, a Door, or the id of one (Call targets).
+        """
         super().__init__(coordinator)
-        self._item_id = item.id
-        self._attr_unique_id = f"{item.id}_{self.key}"
-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, item.id)})
+        item_id = item if isinstance(item, str) else item.id
+        self._item_id = item_id
+        self._attr_unique_id = f"{item_id}_{self.key}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, item_id)})
 
     @property
     def available(self) -> bool:

@@ -58,6 +58,20 @@
       "door_thumbnail": {
         "name": "{door} Vorschaubild"
       }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Türklingel",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Klingeln",
+              "answered": "Angenommen",
+              "missed": "Verpasst"
+            }
+          }
+        }
+      }
     }
   },
   "exceptions": {
