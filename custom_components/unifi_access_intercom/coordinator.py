@@ -17,6 +17,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 from unifi_access_intercom import (
     AccessEvent,
+    AccessMethods,
     CallTarget,
     DeviceKind,
     DeviceUpdate,
@@ -117,6 +118,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.rings = RingTracker(hass, entry)
         self.lock_rules: dict[str, LockRule] = {}
         self.emergency: EmergencyStatus | None = None
+        self.access_methods: dict[str, AccessMethods] = {}
         self.webhook: RingWebhook | None = None
         self.fallback: RingFallback | None = None
 
@@ -151,12 +153,21 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         failure never fails the Topology read.
         """
         doors = [d.id for d in topology.doors if topology.intercom_of(d)]
+        intercoms = [i.id for i in topology.intercoms]
         results = await asyncio.gather(
             self.client.get_emergency(),
             *(self.client.get_lock_rule(door_id) for door_id in doors),
+            *(self.client.get_access_methods(i) for i in intercoms),
             return_exceptions=True,
         )
-        emergency, *rules = results
+        emergency = results[0]
+        rules = results[1 : 1 + len(doors)]
+        methods = results[1 + len(doors) :]
+        for intercom_id, method in zip(intercoms, methods, strict=True):
+            if isinstance(method, AccessMethods):
+                self.access_methods[intercom_id] = method
+            elif isinstance(method, Exception):
+                _LOGGER.debug("Could not read access methods: %s", method)
         if isinstance(emergency, EmergencyStatus):
             self.emergency = emergency
         elif isinstance(emergency, Exception):
@@ -382,6 +393,12 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         ):
             # A new device, a rename or a move: read the whole Topology.
             self._request_resync()
+        if device is not None and event.access_methods is not None:
+            known = self.access_methods.get(device.id, AccessMethods())
+            merged = AccessMethods({**known.enabled, **event.access_methods.enabled})
+            if merged != known:
+                self.access_methods[device.id] = merged
+                self.async_update_listeners()
         if event.is_online is None:
             return
         if self._pushed_during_read is not None:

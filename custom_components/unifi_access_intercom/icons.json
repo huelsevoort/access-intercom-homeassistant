@@ -22,11 +22,28 @@
       "lockdown": {
         "default": "mdi:shield-lock"
       }
+    },
+    "binary_sensor": {
+      "pin_code_enabled": {
+        "default": "mdi:dialpad"
+      },
+      "qr_code_enabled": {
+        "default": "mdi:qrcode"
+      }
     }
   },
   "services": {
     "set_lock_rule": {
       "service": "mdi:lock-clock"
+    },
+    "create_visitor": {
+      "service": "mdi:account-key"
+    },
+    "cancel_visitor": {
+      "service": "mdi:account-cancel"
+    },
+    "delete_visitor": {
+      "service": "mdi:account-remove"
     }
   }
 }

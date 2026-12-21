@@ -121,6 +121,14 @@
       "lockdown": {
         "name": "Lockdown"
       }
+    },
+    "binary_sensor": {
+      "pin_code_enabled": {
+        "name": "PIN entry"
+      },
+      "qr_code_enabled": {
+        "name": "QR code"
+      }
     }
   },
   "exceptions": {
@@ -147,6 +155,30 @@
     },
     "emergency_failed": {
       "message": "Could not change the emergency mode: {error}"
+    },
+    "entry_not_found": {
+      "message": "No UniFi Access Intercom entry with this ID."
+    },
+    "entry_not_loaded": {
+      "message": "The UniFi Access Intercom entry is not loaded."
+    },
+    "door_not_found": {
+      "message": "Pick a Door device of UniFi Access Intercom that an Intercom releases."
+    },
+    "visitor_window": {
+      "message": "The visit must end after it starts."
+    },
+    "visitor_no_credential": {
+      "message": "Choose a PIN, a QR code or both."
+    },
+    "pin_disabled": {
+      "message": "PIN entry is turned off on the Intercom, so a visitor PIN would not open the Door. Turn it on in the UniFi Access app (Intercom settings, access methods) or use a QR code. Nothing was created."
+    },
+    "qr_disabled": {
+      "message": "QR codes are turned off on the Intercom, so a visitor QR code would not open the Door. Turn them on in the UniFi Access app (Intercom settings, access methods) or use a PIN. Nothing was created."
+    },
+    "visitor_failed": {
+      "message": "The visitor action failed: {error}"
     }
   },
   "issues": {
@@ -186,6 +218,68 @@
         "interval": {
           "name": "Interval",
           "description": "Minutes to stay unlocked; only for \"Unlock for an interval\"."
+        }
+      }
+    },
+    "create_visitor": {
+      "name": "Create visitor",
+      "description": "Lets a guest through a Door for a time window with a PIN and/or QR code. Returns the visitor ID, the PIN and the QR code image (PNG, base64).",
+      "fields": {
+        "door": {
+          "name": "Door",
+          "description": "The Door the guest may open."
+        },
+        "first_name": {
+          "name": "First name",
+          "description": "The guest's first name."
+        },
+        "last_name": {
+          "name": "Last name",
+          "description": "The guest's last name."
+        },
+        "start": {
+          "name": "Start",
+          "description": "When access starts; now if empty."
+        },
+        "end": {
+          "name": "End",
+          "description": "When access ends."
+        },
+        "pin": {
+          "name": "PIN",
+          "description": "Give the guest a PIN of the site's PIN length."
+        },
+        "qr_code": {
+          "name": "QR code",
+          "description": "Give the guest a QR code."
+        }
+      }
+    },
+    "cancel_visitor": {
+      "name": "Cancel visitor",
+      "description": "Revokes a visitor's access; the visitor stays in the Access app's history.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Controller",
+          "description": "The UniFi Access Intercom entry."
+        },
+        "visitor_id": {
+          "name": "Visitor ID",
+          "description": "The ID returned by Create visitor."
+        }
+      }
+    },
+    "delete_visitor": {
+      "name": "Delete visitor",
+      "description": "Deletes a visitor and their access for good.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Controller",
+          "description": "The UniFi Access Intercom entry."
+        },
+        "visitor_id": {
+          "name": "Visitor ID",
+          "description": "The ID returned by Create visitor."
         }
       }
     }

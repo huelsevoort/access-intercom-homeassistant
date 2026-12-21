@@ -11,10 +11,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from unifi_access_intercom import Device, DeviceKind, Door, Topology
 
-from .coordinator import UnifiAccessIntercomConfigEntry
+from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
 from .entity import UnifiAccessIntercomEntity, access_chain_doors
 
 PARALLEL_UPDATES = 0
+
+PIN_CODE = "pin_code"
+QR_CODE = "qr_code"
 
 
 async def async_setup_entry(
@@ -36,6 +39,11 @@ async def async_setup_entry(
             *(
                 DoorPositionSensor(coordinator, door)
                 for door in access_chain_doors(topology)
+            ),
+            *(
+                AccessMethodSensor(coordinator, intercom.id, method)
+                for intercom in topology.intercoms
+                for method in (PIN_CODE, QR_CODE)
             ),
         ]
     )
@@ -85,3 +93,29 @@ class DoorPositionSensor(UnifiAccessIntercomEntity, BinarySensorEntity):
             (d for d in self.coordinator.data.doors if d.id == self._item_id), None
         )
         return door.is_open if door else None
+
+
+class AccessMethodSensor(UnifiAccessIntercomEntity, BinarySensorEntity):
+    """Whether visitors can use a PIN or QR code at this Intercom (#16)."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(
+        self, coordinator: UnifiAccessIntercomCoordinator, intercom_id: str, method: str
+    ) -> None:
+        """Key the sensor on the method's API name."""
+        self.key = f"{method}_enabled"
+        self._attr_translation_key = self.key
+        self._method = method
+        super().__init__(coordinator, intercom_id)
+
+    @property
+    def available(self) -> bool:
+        """Unavailable until the Intercom's settings could be read."""
+        return super().available and self.is_on is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return the method's setting from the Intercom."""
+        methods = self.coordinator.access_methods.get(self._item_id)
+        return None if methods is None else methods.enabled.get(self._method)
