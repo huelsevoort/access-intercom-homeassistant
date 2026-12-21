@@ -430,9 +430,9 @@ def build_doorbell(args: argparse.Namespace):
                 "-bsf:v",
                 "dump_extra",
                 "-payload_type",
-                str(c.get("v_payload_type", 99)),
+                str(_tlv_int(c.get("v_payload_type"), 99)),
                 "-ssrc",
-                str(c["v_ssrc"]),
+                str(_tlv_int(c["v_ssrc"], 0)),
                 "-f",
                 "rtp",
                 "-srtp_out_suite",
@@ -445,6 +445,10 @@ def build_doorbell(args: argparse.Namespace):
                 ),
                 "-map",
                 "0:a:0",
+                # The Intercom mic is quiet: fixed gain plus a limiter, no
+                # lookahead normaliser (latency). Live path only, not HKSV.
+                "-af",
+                "volume=12dB,alimiter=limit=0.9:level=false",
                 "-c:a",
                 "libopus",
                 "-application",
@@ -452,15 +456,15 @@ def build_doorbell(args: argparse.Namespace):
                 "-ac",
                 "1",
                 "-ar",
-                str(int(c.get("a_sample_rate", 24)) * 1000),
+                str(_tlv_int(c.get("a_sample_rate"), 24) * 1000),
                 "-b:a",
-                f"{c.get('a_max_bitrate', 24)}k",
+                f"{_tlv_int(c.get('a_max_bitrate'), 24)}k",
                 "-frame_duration",
-                str(c.get("a_packet_time", 20)),
+                str(_tlv_int(c.get("a_packet_time"), 20)),
                 "-payload_type",
-                str(c.get("a_payload_type", 110)),
+                str(_tlv_int(c.get("a_payload_type"), 110)),
                 "-ssrc",
-                str(c["a_ssrc"]),
+                str(_tlv_int(c["a_ssrc"], 0)),
                 "-f",
                 "rtp",
                 "-srtp_out_suite",
@@ -469,7 +473,7 @@ def build_doorbell(args: argparse.Namespace):
                 c["a_srtp_key"],
                 (
                     f"srtp://{c['address']}:{c['a_port']}?rtcpport={c['a_port']}"
-                    f"&localrtcpport={c['a_port']}&pkt_size=188"
+                    f"&localrtcpport={c['a_port']}&pkt_size=512"
                 ),
             ]
             # stderr goes to a file: an unread pipe can stall ffmpeg.
@@ -493,8 +497,20 @@ def build_doorbell(args: argparse.Namespace):
             asyncio.get_running_loop().create_task(_watch())
             if args.talkback_forward:
                 self._talkback = TalkbackForwarder(
-                    args, int(c.get("a_packet_time", 20))
+                    args, _tlv_int(c.get("a_packet_time"), 20)
                 )
+            return True
+
+        async def reconfigure_stream(self, session_info, stream_config):
+            # pyhap's default calls start_stream again: a second ffmpeg on the
+            # same ports fails ("Address in use") and orphans the running one.
+            # The copied stream does not depend on the new size.
+            _LOG.info(
+                "LIVE reconfigure to %sx%s@%s: keeping the running ffmpeg",
+                stream_config.get("width"),
+                stream_config.get("height"),
+                stream_config.get("fps"),
+            )
             return True
 
         async def stop_stream(self, session_info):
