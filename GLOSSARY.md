@@ -27,3 +27,7 @@ _Avoid_: Directory person, recipient, receiver, door guard
 **Ring**:
 One visitor-initiated call from an **Intercom** to a **Call target**.
 _Avoid_: Doorbell press, call event
+
+**Talkback**:
+Voice sent from a person's phone, tablet or Mac to the **Intercom**'s speaker while answering a **Ring**.
+_Avoid_: Two-way audio, intercom audio, backchannel
