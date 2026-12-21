@@ -1,12 +1,12 @@
 # Automations
 
-This page has examples to copy: Rings, lock rules, guests and access events. [Back to the README](../README.md).
+Examples to copy for Rings, lock rules, guests and access events. [Back to the README](../README.md)
 
-To use an example that starts with `alias` and `triggers`, open **Settings > Automations & scenes**, create an automation, choose **Edit in YAML** in the menu and paste it. Examples that start with `action` are single actions. You can add them to an automation or a script, or try them under **Settings > Tools > Actions**.
+If an example starts with `alias` and `triggers`, open **Settings > Automations & scenes**, create an automation, choose **Edit in YAML** in the menu and paste it. An example that starts with `action` is a single action for an automation or a script. You can try it under **Settings > Tools > Actions**.
 
-The names in the examples are placeholders. Yours depend on the names of your devices. You find them on the device pages under **Settings > Devices & services > UniFi Access Intercom**:
+Replace the entity names with your own, which you find on the device pages under **Settings > Devices & services > UniFi Access Intercom**:
 
-| Name in the examples | What it is |
+| In the examples | What it is |
 | --- | --- |
 | `event.front_door_doorbell` | Doorbell of the Intercom, fires for every Ring |
 | `event.flat_2` | Doorbell of the Call target "Flat 2" |
@@ -18,7 +18,7 @@ The names in the examples are placeholders. Yours depend on the names of your de
 
 ## Get a notification and open the Door
 
-Sends the latest picture of the Door with an *Open* button. The button works for two minutes.
+Sends the latest picture of the Door with an *Open* button that works for two minutes.
 
 ```yaml
 alias: Someone rings at flat 2
@@ -48,7 +48,7 @@ actions:
       entity_id: lock.front_door
 ```
 
-The picture is the latest one UniFi Access has announced. If your phone shows the one before it, add a delay of a second before the notification.
+If your phone shows the picture from the Ring before, add a delay of a second before the notification. UniFi Access needs that moment to announce the new one.
 
 ## Flash a light only in the flat that was rung
 
@@ -114,11 +114,11 @@ data:
   interval: 30
 ```
 
-All rules are listed under [Door](door.md#the-action-set_lock_rule).
+[Door](door.md#the-action-set_lock_rule) lists all rules.
 
 ## Send a PIN to a guest
 
-A script. Open **Settings > Automations & scenes > Scripts**, create one, choose **Edit in YAML** and paste:
+This one is a script. Open **Settings > Automations & scenes > Scripts**, create one, choose **Edit in YAML** and paste:
 
 ```yaml
 alias: PIN for a guest
@@ -135,7 +135,7 @@ sequence:
       message: "PIN for the front door: {{ visitor.pin }}"
 ```
 
-All fields are listed under [Visitors](visitors.md#create-a-visitor).
+[Visitors](visitors.md#create-a-visitor) lists all fields.
 
 ## Log how the Door was opened
 
@@ -171,4 +171,4 @@ actions:
 
 ## Why `doorbell.rang` and not a state trigger
 
-After a lost connection the doorbell entities come back with their last event. A plain state trigger takes that for a new Ring if the last event was `ring`. The triggers `doorbell.rang` and `event.received` do not.
+After a lost connection, the doorbell entities come back with their last event. If that was `ring`, a plain state trigger takes it for a new one and your phone reports a visitor who is not there. `doorbell.rang` and `event.received` ignore it.
