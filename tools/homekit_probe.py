@@ -94,8 +94,26 @@ def cmd_tone(args: argparse.Namespace) -> int:
             "-ar", str(args.encode_rate), "-b:a", "32k", "-frame_duration", "20",
             "-payload_type", "111", "-f", "rtp", url,
         ]
+        listen = None
+        if args.listen_rtsp_file:
+            # Self-check without a person at the door: record the Intercom's own
+            # microphone while the tone plays (echo cancelling may hide it).
+            wav = Path(args.listen_out).expanduser()
+            listen = subprocess.Popen(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-rtsp_transport", "tcp", "-tls_verify", "0",
+                 "-i", _read_secret(args.listen_rtsp_file), "-map", "0:a:0",
+                 "-t", "15", "-ac", "1", "-ar", "16000", str(wav)]
+            )
+            time.sleep(3)
         _LOG.info("sending tone + speech, Opus encoded at %s Hz", args.encode_rate)
-        return subprocess.run(cmd).returncode
+        started = time.time()
+        rc = subprocess.run(cmd).returncode
+        _LOG.info("sent in %.1f s, rc=%s", time.time() - started, rc)
+        if listen:
+            listen.wait(timeout=30)
+            _LOG.info("Intercom mic recording: %s (tone starts ~3 s in, 880 Hz, 1.5 s)", args.listen_out)
+        return rc
 
 
 # -------------------------------------------------------------- doorbell ---
@@ -374,6 +392,8 @@ def main() -> int:
     t.add_argument("--encode-rate", type=int, default=48000, choices=(16000, 24000, 48000))
     t.add_argument("--text", default="Test der Gegensprechanlage. Eins, zwei, drei.")
     t.add_argument("--voice", default="Anna")
+    t.add_argument("--listen-rtsp-file", help="file holding the RTSPS URL; records the Intercom mic meanwhile")
+    t.add_argument("--listen-out", default="./talkback-selfcheck.wav")
     d = sub.add_parser("doorbell")
     d.add_argument("--rtsp-file", required=True, help="file holding the RTSPS URL")
     d.add_argument("--address", required=True, help="this machine's LAN IPv4")
