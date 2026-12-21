@@ -28,13 +28,29 @@
         }
       },
       "reconfigure": {
-        "title": "Intercom-Kamera",
-        "description": "Ändere oder entferne die RTSPS-URL des Intercoms aus UniFi Protect. Leere das Feld, um die Kamera zu entfernen.",
+        "title": "Verbindung ändern",
+        "description": "Ändere, wie Home Assistant UniFi Access erreicht, oder die RTSPS-URL des Intercoms aus UniFi Protect. Geräte und Entitäten bleiben erhalten. Leere die RTSPS-URL, um die Kamera zu entfernen.",
         "data": {
-          "rtsps_url": "RTSPS-URL"
+          "rtsps_url": "RTSPS-URL",
+          "host": "Host",
+          "port": "Port",
+          "verify_ssl": "SSL-Zertifikat überprüfen"
         },
         "data_description": {
-          "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung."
+          "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung.",
+          "host": "IP-Adresse oder Hostname der Konsole, auf der UniFi Access läuft.",
+          "port": "Port der Access-Developer-API, meist 12445.",
+          "verify_ssl": "Für das selbstsignierte Zertifikat der Konsole ausgeschaltet lassen."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Access-API-Token erneuern",
+        "description": "UniFi Access unter {host} akzeptiert das API-Token nicht mehr. Erstelle in der UniFi-Access-App unter Einstellungen > Sicherheit > Erweitert > API-Token ein neues, mit denselben Berechtigungen wie zuvor.",
+        "data": {
+          "api_token": "API-Token"
+        },
+        "data_description": {
+          "api_token": "Das Access-API-Token, kein UniFi-OS-API-Schlüssel."
         }
       }
     },
@@ -50,7 +66,8 @@
     },
     "abort": {
       "already_configured": "Gerät ist bereits konfiguriert",
-      "reconfigure_successful": "Die Neukonfiguration war erfolgreich"
+      "reconfigure_successful": "Die Neukonfiguration war erfolgreich",
+      "reauth_successful": "Die erneute Authentifizierung war erfolgreich"
     }
   },
   "entity": {

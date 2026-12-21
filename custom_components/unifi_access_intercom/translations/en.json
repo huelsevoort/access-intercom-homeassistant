@@ -28,13 +28,29 @@
         }
       },
       "reconfigure": {
-        "title": "Intercom camera",
-        "description": "Change or remove the Intercom's RTSPS URL from UniFi Protect. Clear the field to remove the camera.",
+        "title": "Change the connection",
+        "description": "Change how Home Assistant reaches UniFi Access, or the Intercom's RTSPS URL from UniFi Protect. Devices and entities stay as they are. Clear the RTSPS URL to remove the camera.",
         "data": {
-          "rtsps_url": "RTSPS URL"
+          "rtsps_url": "RTSPS URL",
+          "host": "Host",
+          "port": "Port",
+          "verify_ssl": "Verify SSL certificate"
         },
         "data_description": {
-          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it."
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
+          "host": "IP address or host name of the console running UniFi Access.",
+          "port": "Port of the Access developer API, usually 12445.",
+          "verify_ssl": "Leave off for the console's self-signed certificate."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Renew the Access API token",
+        "description": "UniFi Access at {host} no longer accepts the API token. Create a new one in the UniFi Access app under Settings > Security > Advanced > API Token, with the same permissions as before.",
+        "data": {
+          "api_token": "API token"
+        },
+        "data_description": {
+          "api_token": "The Access API token, not a UniFi OS API key."
         }
       }
     },
@@ -50,7 +66,8 @@
     },
     "abort": {
       "already_configured": "Device is already configured",
-      "reconfigure_successful": "Reconfiguration was successful"
+      "reconfigure_successful": "Reconfiguration was successful",
+      "reauth_successful": "Re-authentication was successful"
     }
   },
   "entity": {

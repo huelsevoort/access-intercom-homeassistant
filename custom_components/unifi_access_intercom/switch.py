@@ -10,11 +10,15 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from unifi_access_intercom import UnifiAccessError
+from unifi_access_intercom import Topology, UnifiAccessError
 
 from .const import DOMAIN
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .entity import UnifiAccessIntercomEntity
+from .entity import (
+    UnifiAccessIntercomEntity,
+    async_add_tracked_entities,
+    site_intercom,
+)
 
 PARALLEL_UPDATES = 1
 
@@ -24,15 +28,19 @@ async def async_setup_entry(
     entry: UnifiAccessIntercomConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Add both switches to the first Intercom (they act on the whole site)."""
+    """Add both switches to the site's Intercom (they act on the whole site)."""
     coordinator = entry.runtime_data
-    if not coordinator.data.intercoms:
-        return
-    intercom = coordinator.data.intercoms[0]
-    async_add_entities(
-        EmergencySwitch(coordinator, intercom.id, mode)
-        for mode in ("evacuation", "lockdown")
-    )
+
+    def build(_: Topology) -> list[EmergencySwitch]:
+        intercom = site_intercom(coordinator)
+        if intercom is None:
+            return []
+        return [
+            EmergencySwitch(coordinator, intercom.id, mode)
+            for mode in ("evacuation", "lockdown")
+        ]
+
+    async_add_tracked_entities(entry, async_add_entities, build)
 
 
 class EmergencySwitch(UnifiAccessIntercomEntity, SwitchEntity):

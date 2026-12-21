@@ -10,11 +10,15 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
-from unifi_access_intercom import Door, UnifiAccessError
+from unifi_access_intercom import Door, Topology, UnifiAccessError
 
 from .const import DOMAIN
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .entity import UnifiAccessIntercomEntity, access_chain_doors
+from .entity import (
+    UnifiAccessIntercomEntity,
+    access_chain_doors,
+    async_add_tracked_entities,
+)
 
 PARALLEL_UPDATES = 1
 
@@ -26,13 +30,16 @@ async def async_setup_entry(
 ) -> None:
     """Add a thumbnail per Door an Intercom releases."""
     coordinator = entry.runtime_data
-    topology = coordinator.data
-    entities = []
-    for door in access_chain_doors(topology):
-        intercom = topology.intercom_of(door)
-        assert intercom is not None  # noqa: S101 - filtered by access_chain_doors
-        entities.append(DoorThumbnail(hass, coordinator, intercom.id, door))
-    async_add_entities(entities)
+
+    def build(topology: Topology) -> list[DoorThumbnail]:
+        entities = []
+        for door in access_chain_doors(topology):
+            intercom = topology.intercom_of(door)
+            assert intercom is not None  # noqa: S101 - filtered by access_chain_doors
+            entities.append(DoorThumbnail(hass, coordinator, intercom.id, door))
+        return entities
+
+    async_add_tracked_entities(entry, async_add_entities, build)
 
 
 class DoorThumbnail(UnifiAccessIntercomEntity, ImageEntity):

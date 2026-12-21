@@ -7,6 +7,7 @@ import logging
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.typing import ConfigType
@@ -18,7 +19,12 @@ from .coordinator import (
     UnifiAccessIntercomCoordinator,
     call_targets_signal,
 )
-from .entity import async_register_devices, async_sync_call_target_devices
+from .entity import (
+    StaleDevices,
+    async_register_devices,
+    async_sync_call_target_devices,
+    topology_item_ids,
+)
 from .fallback import RingFallback
 from .services import async_setup_services
 from .webhook import RingWebhook
@@ -60,6 +66,18 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     async_register_devices(hass, entry, coordinator.data)
+
+    stale = StaleDevices(hass, entry)
+
+    @callback
+    def sync_devices() -> None:
+        """Follow the controller: add new devices, drop vanished ones."""
+        if coordinator.last_update_success:
+            async_register_devices(hass, entry, coordinator.data)
+            stale.async_check(coordinator.data)
+
+    # Added before the platforms' listeners, so devices exist first.
+    entry.async_on_unload(coordinator.async_add_listener(sync_devices))
     entry.async_on_unload(
         async_dispatcher_connect(
             hass,
@@ -94,3 +112,14 @@ async def async_unload_entry(
 ) -> bool:
     """Unload the platforms."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant,  # noqa: ARG001
+    entry: UnifiAccessIntercomConfigEntry,
+    device: dr.DeviceEntry,
+) -> bool:
+    """Let the owner delete a device only once the controller dropped it."""
+    coordinator = entry.runtime_data
+    current = topology_item_ids(coordinator.data) | coordinator.call_targets.keys()
+    return not any(d == DOMAIN and i in current for d, i in device.identifiers)

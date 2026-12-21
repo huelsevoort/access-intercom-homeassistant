@@ -2,7 +2,18 @@
 
 A Home Assistant custom integration (domain `unifi_access_intercom`) for the UniFi Access Intercom G3 and its **Access chain**: the Intercom, its Intercom Viewers and the Doors it releases. It talks to the official UniFi Access developer API through its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), and runs side by side with core `unifi_access`, `hass-unifi-access` and `unifiprotect`.
 
-Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor that updates live over the controller's WebSocket, plus the Intercom's camera, the latest Door thumbnail, and the Door's lock and door position. Rings (instant, via a controller webhook) and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
+Status: feature complete for the Access side (spec [#23](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)); a native HomeKit doorbell with talkback is planned. The integration follows the Home Assistant quality scale up to Platinum (see [`quality_scale.yaml`](custom_components/unifi_access_intercom/quality_scale.yaml)).
+
+## Supported devices
+
+| Device | In Home Assistant |
+| --- | --- |
+| UniFi Access Intercom G3 (`UA-G3-Intercom`) | Device with connectivity, doorbell event, camera (with an RTSPS URL), Door thumbnail, PIN entry and QR code sensors, evacuation and lockdown switches |
+| Intercom Viewer (`UA-Int-Viewer`) | Device with connectivity |
+| Door an Intercom releases | Device with lock, door position, access event, lock rule select, connectivity |
+| Call target (directory entry) | Device with doorbell event |
+
+Doors without an Intercom, readers, hubs and other Access devices are left to core `unifi_access`. Tested with UniFi Access 4.3 on a UDM SE; the developer API needs Access 2.2 or newer.
 
 ## Installation (HACS)
 
@@ -15,7 +26,7 @@ Add this repository as a custom repository of type *Integration* in HACS, instal
 
 The flow tells you whether the console is unreachable, the token is invalid, or the token lacks a permission (and which one).
 
-3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration.
+3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration. Reconfigure also changes host, port and certificate verification (for example after the console got a new address); devices, entities and automations stay.
 
 Without a URL you still get an image entity with the latest Door thumbnail. It refreshes as soon as the controller pushes a new picture for the Door over the WebSocket.
 
@@ -47,9 +58,107 @@ The action `unifi_access_intercom.create_visitor` lets a guest through a Door fo
 
 A PIN or QR code only works if that access method is turned on at the Intercom. The Intercom device shows this in two diagnostic sensors, *PIN entry* and *QR code*, and the action refuses with an explanation (creating nothing) when the method you asked for is off. The integration never turns access methods on or off. If a step fails halfway, the half-created visitor is deleted again. `cancel_visitor` revokes access and keeps the visitor in the Access history; `delete_visitor` removes it for good. Users, groups, policies and schedules stay in the Access app (ADR 0002).
 
-## Connection
+## Data updates
 
-The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token on the WebSocket, live updates stop, the entities stay unavailable and an error is logged; reload the integration after fixing the token.
+The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token, at setup or on the WebSocket, live updates stop, the entities go unavailable, an error is logged and Home Assistant asks for a new token (*Reconfigure needed* on the integration); entering it reloads the integration.
+
+New Intercoms, Intercom Viewers and Doors show up with their entities as soon as the controller lists them. Devices the controller no longer lists for 10 minutes are removed with their entities; you can also delete such a device yourself from its device page. An answer without any Intercom is taken for a controller hiccup and removes nothing.
+
+## Use cases
+
+- Get a notification on your phone with the Door snapshot when someone rings, and open the Door from it.
+- Ring a chime or flash lights in the flat whose Call target was rung, not in the whole house.
+- Keep the front Door unlocked during a party or opening hours, and lock it at night with one select.
+- Send a guest a PIN valid for the weekend, created by a script.
+- Log who opened the Door how (Touch Pass, PIN, Viewer, app) without storing names.
+
+## Examples
+
+Notify on a Ring at one Call target, with the Door snapshot and an unlock button:
+
+```yaml
+automation:
+  - alias: Doorbell flat 2
+    triggers:
+      - trigger: state
+        entity_id: event.flat_2_doorbell
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.to_state.attributes.event_type == 'ring' }}"
+    actions:
+      - action: notify.mobile_app_phone
+        data:
+          message: Someone is at the door
+          data:
+            entity_id: image.front_door_front_door_thumbnail
+            actions:
+              - action: UNLOCK_FRONT_DOOR
+                title: Open
+  - alias: Open from the notification
+    triggers:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: UNLOCK_FRONT_DOOR
+    actions:
+      - action: lock.unlock
+        target:
+          entity_id: lock.front_door
+```
+
+Hold the Door unlocked for 30 minutes:
+
+```yaml
+action: unifi_access_intercom.set_lock_rule
+target:
+  entity_id: select.front_door_lock_rule
+data:
+  rule: custom
+  interval: 30
+```
+
+Create a visitor with a PIN and send it on:
+
+```yaml
+sequence:
+  - action: unifi_access_intercom.create_visitor
+    data:
+      door: "{{ device_id('lock.front_door') }}"
+      first_name: Alex
+      last_name: Guest
+      end: "{{ (now() + timedelta(days=2)).isoformat() }}"
+    response_variable: visitor
+  - action: notify.mobile_app_phone
+    data:
+      message: "PIN for the front door: {{ visitor.pin }}"
+```
+
+Entity ids depend on your device names; look them up under Settings > Devices & services.
+
+## Known limitations
+
+- Talkback (speaking through the Intercom) is not supported yet; it comes with the native HomeKit doorbell.
+- The Ring webhook's signature scheme (HMAC-SHA256 over timestamp and body) is not yet confirmed against a live controller. If deliveries are refused, a repair issue says so and Rings keep coming from the system log, a few seconds late.
+- Touch Pass, NFC, QR and face access are recognised by the controller's provider strings, which are only partly confirmed; unknown ones show as `other`.
+- The PIN entry and QR code sensors only show whether the Intercom accepts them; the integration never turns access methods on or off. The QR code sensor is disabled by default.
+- Users, groups, access policies and schedules stay in the Access app.
+- One RTSPS URL per config entry: with several Intercoms, only the one with the lowest id gets the camera.
+- The developer API has no discovery, so the console's address is entered by hand.
+
+## Troubleshooting
+
+- **Cannot connect**: check that the console is reachable from Home Assistant on port 12445 and that *Verify SSL certificate* is off for its self-signed certificate.
+- **Missing permission**: the flow names the missing ones; edit the token in the Access app and add them.
+- **Repair issue "Rings arrive late"**: the controller cannot reach Home Assistant's internal URL. Set it under Settings > System > Network to an address the console can reach (not `localhost`), then reload.
+- **Camera fails**: copy the RTSPS URL again in Protect (the key changes when RTSPS is toggled) and enter it via *Reconfigure*.
+- **Entities unavailable**: the WebSocket is down; the log shows when it drops and comes back. If the token was refused, Home Assistant asks for a new one.
+- Download the diagnostics from the integration's menu when you open an issue. They leave out the token, host, stream key, webhook id and every name, and replace device ids (which can be MACs) with pseudonyms that differ on every download.
+
+## Removal
+
+1. Under Settings > Devices & services, open **UniFi Access Intercom**, choose the controller's menu and *Delete*. This also deletes the webhook endpoint on the controller.
+2. If you installed through HACS, remove the integration in HACS and restart Home Assistant.
+3. Optionally delete the API token in the UniFi Access app.
 
 ## Development
 

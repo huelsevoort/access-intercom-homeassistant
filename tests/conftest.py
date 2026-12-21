@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
@@ -243,3 +243,14 @@ INTERNAL_URL = "http://192.0.2.50:8123"
 async def internal_url(hass: HomeAssistant) -> None:
     """Give HA an internal URL the controller webhook can point at."""
     await async_process_ha_core_config(hass, {"internal_url": INTERNAL_URL})
+
+
+@pytest.fixture
+def entity_registry_enabled_by_default() -> Generator[None]:
+    """Create entities that are disabled by default as enabled."""
+    with patch(
+        "homeassistant.helpers.entity.Entity.entity_registry_enabled_default",
+        return_value=True,
+        new_callable=PropertyMock,
+    ):
+        yield
