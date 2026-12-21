@@ -21,8 +21,9 @@ from __future__ import annotations
 import io
 import threading
 import zipfile
+from itertools import pairwise
 from pathlib import Path
-from typing import Final, Self
+from typing import Final, NamedTuple, Self
 
 import numpy as np
 from numpy.typing import NDArray
@@ -36,12 +37,12 @@ WIDTH: Final = 720
 HEIGHT: Final = 960
 SMALL: Final = (WIDTH // 2, HEIGHT // 2)
 ASPECT_TOLERANCE: Final = 0.02
-FORMAT_VERSION: Final = 1
+FORMAT_VERSION: Final = 2
 
 DAY_KEEP: Final = 15
 DAY_NEEDED: Final = 5
 NIGHTS_KEEP: Final = 4
-NIGHT_KEEP: Final = 4  # pictures of one night
+NIGHT_KEEP: Final = 4  # pictures of one night in one kind of light
 NIGHT_NEEDED: Final = 2
 
 # Log detail is stored in a signed byte: +-1 is a factor of e.
@@ -54,6 +55,10 @@ SPREAD: Final = (0.10, 0.30)
 # Brightness difference to the empty night (0..1): same up to the first
 # value, something else from the second. Noise stays below 0.03.
 CHANGE: Final = (0.03, 0.06)
+# Pictures whose overall brightness (0..1) is this close were taken in the same
+# light. The Intercom's floodlight comes and goes, and a lit yard has nothing
+# in common with a dark one.
+SAME_LIGHT: Final = 0.06
 # Structure the night picture shows by itself, and how alike it must be to
 # the day's (correlation) for both to be the same thing.
 OWN_STRUCTURE: Final = (0.02, 0.04)
@@ -141,6 +146,24 @@ def _fits(image: Image.Image) -> bool:
     return abs(ratio - 1) < ASPECT_TOLERANCE
 
 
+class Night(NamedTuple):
+    """The empty yard once at night."""
+
+    number: int  # tells nights apart
+    taken: float
+    light: float
+    plane: NDArray[np.uint8]  # smoothed brightness
+
+    @classmethod
+    def of(cls, number: int, taken: float, plane: NDArray[np.uint8]) -> Self:
+        """Note how light it was."""
+        return cls(number, taken, float(np.median(plane)) / 255, plane)
+
+    def lit_like(self, light: float) -> bool:
+        """Whether it was taken in this light."""
+        return abs(self.light - light) < SAME_LIGHT
+
+
 class Scene:
     """What the camera sees when nothing is going on, by day and by night."""
 
@@ -152,11 +175,8 @@ class Scene:
 
     def _clear(self) -> None:
         self._days: list[NDArray[np.int8]] = []
-        # (night, smoothed brightness); a night is any number that tells
-        # nights apart.
-        self._nights: list[tuple[int, NDArray[np.uint8]]] = []
+        self._nights: list[Night] = []
         self._day_at = 0.0
-        self._night_at = 0.0
         self._unlike = 0
         self._learned: tuple[Plane, Plane] | None = None
 
@@ -171,6 +191,13 @@ class Scene:
     def nights(self) -> int:
         """Night pictures known."""
         return len(self._nights)
+
+    @property
+    def lights(self) -> int:
+        """Kinds of light known, such as with and without the floodlight."""
+        levels = sorted(night.light for night in self._nights)
+        steps = sum(b - a >= SAME_LIGHT for a, b in pairwise(levels))
+        return steps + 1 if levels else 0
 
     @property
     def ready(self) -> bool:
@@ -188,8 +215,8 @@ class Scene:
 
     def night_due(self, now: float, night: int) -> bool:
         """Whether another picture of this night is wanted."""
-        seen = sum(1 for other, _ in self._nights if other == night)
-        return seen < NIGHT_NEEDED or not (0 <= now - self._night_at < NIGHT_INTERVAL_S)
+        tonight = [other for other in self._nights if other.number == night]
+        return _wanted(tonight, now)
 
     # ------------------------------------------------------------ learn ---
 
@@ -216,18 +243,32 @@ class Scene:
         return True
 
     def learn_night(self, jpeg: bytes, now: float, night: int) -> bool:
-        """Take a filtered picture of the night numbered ``night``."""
+        """Take a filtered picture of the night numbered ``night``.
+
+        False if tonight is known well enough in this light.
+        """
         image = Image.open(io.BytesIO(jpeg))
         if not _fits(image):
             return False
         smooth = np.rint(_smooth(_luma(image, SMALL), 3) * 255).astype(np.uint8)
+        new = Night.of(night, now, smooth)
         with self._lock:
-            self._night_at = now
-            same = [n for n in self._nights if n[0] == night]
-            others = [n for n in self._nights if n[0] != night]
-            keep = sorted({n[0] for n in others})[-(NIGHTS_KEEP - 1) :]
-            self._nights = [n for n in others if n[0] in keep]
-            self._nights += [*same, (night, smooth)][-NIGHT_KEEP:]
+            alike = [
+                other
+                for other in self._nights
+                if other.number == night and other.lit_like(new.light)
+            ]
+            if not _wanted(alike, now):
+                return False
+            drop = alike[: -(NIGHT_KEEP - 1)]
+            numbers = sorted({night, *(other.number for other in self._nights)})
+            keep = numbers[-NIGHTS_KEEP:]
+            self._nights = [
+                other
+                for other in self._nights
+                if other.number in keep and not any(other is old for old in drop)
+            ]
+            self._nights.append(new)
         return True
 
     def _detail_and_trust(self) -> tuple[Plane, Plane]:
@@ -250,7 +291,13 @@ class Scene:
             detail, trust = self._detail_and_trust()
             nights = list(self._nights)
         now = _luma(image, SMALL)
-        other = _ramp(_change(_smooth(now, 3), nights), CHANGE)
+        smooth = _smooth(now, 3)
+        light = float(np.median(smooth))
+        # An empty yard in another light tells nothing about this picture.
+        nights = [night for night in nights if night.lit_like(light)]
+        if len(nights) < NIGHT_NEEDED:
+            return jpeg
+        other = _ramp(_change(smooth, nights), CHANGE)
         # Grow it a little, so that nothing shows through at the outline or
         # where a dark coat is as dark as the ground behind it.
         other = np.clip(_smooth(other, 6) * 3, 0, 1)
@@ -277,7 +324,7 @@ class Scene:
         """Write what is known; replaces the file in one step."""
         with self._lock:
             days, nights = list(self._days), list(self._nights)
-            times = [self._day_at, self._night_at]
+            day_at = self._day_at
         temporary = path.with_name(f"{path.name}.new")
         with temporary.open("wb") as file:
             temporary.chmod(0o600)
@@ -285,11 +332,12 @@ class Scene:
                 file,
                 version=np.array(FORMAT_VERSION),
                 days=np.array(days, np.int8).reshape(-1, HEIGHT, WIDTH),
-                nights=np.array([n for _, n in nights], np.uint8).reshape(
+                nights=np.array([n.plane for n in nights], np.uint8).reshape(
                     -1, *SMALL[::-1]
                 ),
-                night_numbers=np.array([n for n, _ in nights], np.int64),
-                times=np.array(times, np.float64),
+                night_numbers=np.array([n.number for n in nights], np.int64),
+                night_times=np.array([n.taken for n in nights], np.float64),
+                day_at=np.array(day_at),
             )
         temporary.replace(path)
 
@@ -304,26 +352,36 @@ class Scene:
                 days = data["days"].reshape(-1, HEIGHT, WIDTH).astype(np.int8)
                 nights = data["nights"].reshape(-1, *SMALL[::-1]).astype(np.uint8)
                 numbers = [int(n) for n in data["night_numbers"]]
-                day_at, night_at = (float(t) for t in data["times"])
+                times = [float(t) for t in data["night_times"]]
+                day_at = float(data["day_at"])
         except OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile:
             return scene
         scene._days = list(days)
-        scene._nights = list(zip(numbers, nights, strict=False))
-        scene._day_at, scene._night_at = day_at, night_at
+        scene._nights = [
+            Night.of(*known) for known in zip(numbers, times, nights, strict=False)
+        ]
+        scene._day_at = day_at
         return scene
 
 
-def _change(now: Plane, nights: list[tuple[int, NDArray[np.uint8]]]) -> Plane:
-    """Difference to the empty night, whichever light it was in.
+def _wanted(known: list[Night], now: float) -> bool:
+    """Whether another picture adds something to these of the same night."""
+    if len(known) < NIGHT_NEEDED:
+        return True
+    return not 0 <= now - max(night.taken for night in known) < NIGHT_INTERVAL_S
+
+
+def _change(now: Plane, nights: list[Night]) -> Plane:
+    """Difference to the empty night; all pictures are in the same light.
 
     The empty night must have looked like this twice: in two nights once two
     are known well enough, so that a car parked for one night is no part of
     it, else in two pictures.
     """
     by_night: dict[int, list[Plane]] = {}
-    for number, plane in nights:
-        by_night.setdefault(number, []).append(
-            np.abs(now - plane.astype(np.float32) / 255)
+    for night in nights:
+        by_night.setdefault(night.number, []).append(
+            np.abs(now - night.plane.astype(np.float32) / 255)
         )
     known = [np.min(p, axis=0) for p in by_night.values() if len(p) >= NIGHT_NEEDED]
     if len(known) < 2:  # noqa: PLR2004

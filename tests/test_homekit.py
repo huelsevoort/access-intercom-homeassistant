@@ -898,7 +898,13 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
             "hardware_encoder": False,
             "views": 1,
             "failures": 0,
-            "day_detail": {"days": 0, "nights": 0, "ready": False, "pictures": 0},
+            "day_detail": {
+                "days": 0,
+                "nights": 0,
+                "lights": 0,
+                "ready": False,
+                "pictures": 0,
+            },
         }
         await acc.stop_stream(first)
         assert not homekit.night.active
@@ -1018,6 +1024,12 @@ async def test_night_previews_get_the_days_detail(
         scene.enhance.reset_mock()
         assert b"fake-jpeg" in await acc.async_get_snapshot({"image-height": 482})
         scene.enhance.assert_not_called()
+
+    with patch.object(homekit.day_detail, "async_look_afterwards") as look:
+        homekit._handle_motion(True)
+        look.assert_not_called()
+        homekit._handle_motion(False)
+        look.assert_called_once_with(0)
 
     await hass.services.async_call(
         "button",

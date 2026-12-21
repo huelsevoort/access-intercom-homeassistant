@@ -14,8 +14,8 @@ from functools import partial
 from pathlib import Path
 from typing import Final
 
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.util import dt as dt_util
 
@@ -26,6 +26,9 @@ from .hap.scene import HEIGHT, Scene
 _LOGGER = logging.getLogger(__name__)
 
 INTERVAL: Final = timedelta(minutes=10)
+# The floodlight is on for a while after someone moved: the only time to see
+# the empty yard in its light. Not more often than this.
+AFTERWARDS_GAP_S: Final = 120.0
 # Bright enough to learn from once the sun is this high (degrees).
 DAY_SUN_ELEVATION: Final = 5.0
 
@@ -52,6 +55,8 @@ class DayDetail:
         self._take = take
         self._busy = False
         self._unsub: Callable[[], None] | None = None
+        self._later: Callable[[], None] | None = None
+        self._afterwards_at = 0.0
         self.scene = Scene()
 
     async def async_start(self) -> None:
@@ -66,20 +71,48 @@ class DayDetail:
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
+        if self._later is not None:
+            self._later()
+            self._later = None
+
+    @callback
+    def async_look_afterwards(self, delay: float) -> None:
+        """Something moved: look at the yard once it should be empty again."""
+        if self._unsub is None or self._sun_elevation() > DAY_SUN_ELEVATION:
+            return
+        if self._later is not None:
+            self._later()
+
+        async def look(_now: datetime) -> None:
+            self._later = None
+            now = dt_util.utcnow().timestamp()
+            if 0 <= now - self._afterwards_at < AFTERWARDS_GAP_S:
+                return
+            self._afterwards_at = now
+            await self.async_learn(afterwards=True)
+
+        self._later = async_call_later(self._hass, delay, look)
 
     async def async_forget(self) -> None:
         """Start over: the camera or the yard has changed."""
         self.scene.forget()
         await self._hass.async_add_executor_job(self._path.unlink, True)  # noqa: FBT003
 
-    async def async_learn(self, _now: datetime | None = None) -> None:
-        """Take a picture if one is wanted at this time of day."""
+    async def async_learn(
+        self, _now: datetime | None = None, *, afterwards: bool = False
+    ) -> None:
+        """Take a picture if one is wanted at this time of day.
+
+        ``afterwards`` takes a night picture in any case: only the picture
+        tells whether the floodlight is on.
+        """
         now = dt_util.now()
         stamp = now.timestamp()
         # Evening and morning belong to the same night.
         night = (now - timedelta(hours=12)).toordinal()
         day = self._sun_elevation() > DAY_SUN_ELEVATION
         due = self.scene.day_due(stamp) if day else self.scene.night_due(stamp, night)
+        due = due or (afterwards and not day)
         if self._busy or not due:
             return
         self._busy = True
