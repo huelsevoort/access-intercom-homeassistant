@@ -53,8 +53,7 @@
     <aside>
       <h2 data-t="format"></h2>
       <div class="row" id="formats">
-        <button data-r="1.7777777778">16:9</button><button data-r="1.3333333333">4:3</button>
-        <button data-r="1">1:1</button><button data-r="0" data-t="whole"></button>
+        <button data-whole="" data-t="part"></button><button data-whole="1" data-t="whole"></button>
       </div>
       <h2 data-t="result"></h2>
       <div id="result"><img id="cut" alt=""></div>
@@ -67,13 +66,13 @@
 "use strict";
 const TEXTS = {
   en: { title: "Choose the preview", intro: "Drag the frame to the part that previews should show. Pull a corner to change its size.",
-    format: "Format", whole: "Whole picture", result: "This is the preview", save: "Save", reload: "New picture",
+    format: "Previews show", part: "Part of the picture", whole: "Whole picture", result: "This is the preview", save: "Save", reload: "New picture",
     loading: "Getting the current picture …", failed: "The Intercom gave no picture. Please try again.",
     saving: "Saving …", saved: "Saved. You can close this window and go on in Home Assistant.",
     gone: "This page has expired. Please open the options in Home Assistant again.",
     error: "Saving did not work. Please try again.", frame: "Frame. Move it with the arrow keys, change its size with plus and minus." },
   de: { title: "Vorschau wählen", intro: "Zieh den Rahmen auf den Teil, den Vorschaubilder zeigen sollen. An den Ecken änderst du die Größe.",
-    format: "Format", whole: "Ganzes Bild", result: "So sieht die Vorschau aus", save: "Speichern", reload: "Neues Bild",
+    format: "Vorschaubilder zeigen", part: "Ausschnitt", whole: "Ganzes Bild", result: "So sieht die Vorschau aus", save: "Speichern", reload: "Neues Bild",
     loading: "Das aktuelle Bild wird geholt …", failed: "Die Intercom hat kein Bild geliefert. Bitte versuch es noch einmal.",
     saving: "Wird gespeichert …", saved: "Gespeichert. Du kannst dieses Fenster schließen und in Home Assistant weitermachen.",
     gone: "Diese Seite ist abgelaufen. Bitte öffne die Optionen in Home Assistant noch einmal.",
@@ -85,7 +84,10 @@ const $ = (id) => document.getElementById(id);
 const MIN = 0.25;
 const saved = /*STATE*/ null;
 let crop = saved && { ...saved };
-let ratio = 16 / 9; // 0: the whole picture
+// Apple Home asks for 640x360 (seen on a real Intercom), so other shapes would
+// only be cut or get bars.
+const RATIO = 16 / 9;
+let whole = false;
 let ready = false;
 
 document.documentElement.lang = lang;
@@ -96,7 +98,7 @@ $("frame").setAttribute("aria-label", t.frame);
 const photo = $("photo");
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 // Height of the frame per width, both in fractions of the picture.
-const slope = () => photo.naturalWidth / photo.naturalHeight / ratio;
+const slope = () => photo.naturalWidth / photo.naturalHeight / RATIO;
 const widest = () => Math.min(1, 1 / slope());
 
 function resize(width, cx, cy) {
@@ -106,29 +108,28 @@ function resize(width, cx, cy) {
 }
 
 function draw() {
-  const c = ratio ? crop : { x: 0, y: 0, width: 1, height: 1 };
+  const c = whole ? { x: 0, y: 0, width: 1, height: 1 } : crop;
   const pct = (v) => `${v * 100}%`;
-  $("frame").hidden = !ratio;
+  $("frame").hidden = whole;
   Object.assign($("frame").style, { left: pct(c.x), top: pct(c.y), width: pct(c.width), height: pct(c.height) });
   $("result").style.aspectRatio = `${c.width * photo.naturalWidth} / ${c.height * photo.naturalHeight}`;
   Object.assign($("cut").style, { width: pct(1 / c.width), height: pct(1 / c.height),
     left: pct(-c.x / c.width), top: pct(-c.y / c.height) });
   for (const b of $("formats").children) {
-    b.setAttribute("aria-pressed", String(Math.abs(Number(b.dataset.r) - ratio) < 0.001));
+    b.setAttribute("aria-pressed", String(Boolean(b.dataset.whole) === whole));
   }
 }
 
 $("formats").addEventListener("click", (e) => {
   const button = e.target.closest("button");
   if (!button) return;
-  ratio = Number(button.dataset.r);
-  if (ratio) resize(crop ? crop.width : 1, crop ? crop.x + crop.width / 2 : 0.5, crop ? crop.y + crop.height / 2 : 0.4);
+  whole = Boolean(button.dataset.whole);
   draw();
 });
 
 $("stage").addEventListener("pointerdown", (e) => {
   const frame = $("frame");
-  if (!ratio || !frame.contains(e.target)) return;
+  if (whole || !frame.contains(e.target)) return;
   e.preventDefault();
   frame.focus({ preventScroll: true });
   const corner = e.target.dataset.c;
@@ -191,8 +192,6 @@ async function load() {
     if (!ready) {
       ready = true;
       if (crop) {
-        const stored = (crop.width * photo.naturalWidth) / (crop.height * photo.naturalHeight);
-        ratio = [16 / 9, 4 / 3, 1].reduce((a, b) => (Math.abs(b - stored) < Math.abs(a - stored) ? b : a));
         resize(crop.width, crop.x + crop.width / 2, crop.y + crop.height / 2);
       } else resize(1, 0.5, 0.4);
     }
@@ -217,7 +216,7 @@ $("save").addEventListener("click", async () => {
   $("status").textContent = t.saving;
   try {
     const answer = await fetch(location.pathname, { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ crop: ratio ? crop : null }) });
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ crop: whole ? null : crop }) });
     if (answer.status === 404) return finish(t.gone);
     if (!answer.ok) throw new Error(answer.status);
     finish(t.saved);
