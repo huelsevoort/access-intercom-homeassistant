@@ -6,8 +6,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import socket
 import struct
+import subprocess
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -114,6 +117,44 @@ def test_live_args_copy_video_and_gain_on_opus() -> None:
     assert "pkt_size=1378" in args[args.index("vkey") + 1]
     assert "pkt_size=512" in args[-1]
     assert args[args.index("-payload_type") + 1] == "99"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.parametrize(("rate", "packet_ms"), [(24, 20), (24, 60), (16, 60)])
+def test_live_audio_runs_on_the_negotiated_clock(rate: int, packet_ms: int) -> None:
+    """HomeKit counts Opus RTP time in the negotiated sample rate."""
+    config: dict[str, object] = {
+        "address": "127.0.0.1",
+        "v_port": 9,
+        "a_port": 9,
+        "v_srtp_key": "v",
+        "a_srtp_key": "a",
+        "a_sample_rate": rate,
+        "a_packet_time": packet_ms,
+    }
+    args = live_args("x", config, gain_db=0)
+    audio = args[args.index("-c:a") :]
+    encode = audio[: audio.index("-f") + 2]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(10)
+        port = sock.getsockname()[1]
+        proc = subprocess.Popen(  # noqa: S603
+            [
+                *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2"),
+                *encode,
+                f"rtp://127.0.0.1:{port}",
+            ]
+        )
+        stamps = [
+            struct.unpack("!I", sock.recv(2048)[4:8])[0]
+            for _ in range(20)  # RTP only: RTCP is off
+        ]
+        proc.kill()
+        proc.wait()
+    steps = [(b - a) & 0xFFFFFFFF for a, b in pairwise(stamps)]
+    assert sum(steps) / len(steps) == pytest.approx(rate * packet_ms, rel=0.01)
 
 
 def test_recording_args_with_and_without_audio() -> None:
