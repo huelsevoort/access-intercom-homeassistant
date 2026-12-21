@@ -421,6 +421,7 @@ class TsPrebuffer:
 
 
 def build_doorbell(args: argparse.Namespace):
+    from pyhap import hksv_recording
     from pyhap.accessory_driver import AccessoryDriver
     from pyhap.camera import (
         VIDEO_CODEC_PARAM_LEVEL_TYPES,
@@ -573,6 +574,9 @@ def build_doorbell(args: argparse.Namespace):
             super().__init__(*a, **kw)
             bell = self.add_preload_service("Doorbell")
             self.bell = bell.configure_char("ProgrammableSwitchEvent")
+            if args.doorbell_trigger and self._recording_service is not None:
+                # Let the hub treat a Ring itself as a recording event.
+                self._recording_service.add_linked_service(bell)
             sw = self.add_preload_service("StatelessProgrammableSwitch")
             self.switch = sw.configure_char(
                 "ProgrammableSwitchEvent", valid_values={"SinglePress": 0}
@@ -611,6 +615,15 @@ def build_doorbell(args: argparse.Namespace):
             self._clear = self.driver.loop.call_later(
                 30, lambda: self.set_motion_detected(False)
             )
+
+        def _default_recording_configs(self, options):
+            general, video, audio = super()._default_recording_configs(options)
+            if args.doorbell_trigger:
+                general.event_triggers = (
+                    hksv_recording.EventTrigger.MOTION
+                    | hksv_recording.EventTrigger.DOORBELL
+                )
+            return general, video, audio
 
         def get_snapshot(self, image_size):
             out = subprocess.run(
