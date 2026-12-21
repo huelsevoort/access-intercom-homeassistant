@@ -192,6 +192,10 @@ A **Call target** is an entry in the Intercom's directory that a visitor can rin
 
 ## Supported devices
 
+<p align="center">
+  <img src="./docs/assets/intercom-turntable.webp" width="300" alt="The Intercom G3 turning from side to side: light bar, camera, display, keypad and bell button">
+</p>
+
 | Device | In Home Assistant |
 | --- | --- |
 | UniFi Access Intercom G3 (`UA-G3-Intercom`) | Doorbell, camera (optional), motion (optional), latest Door picture, evacuation and lockdown, connectivity, sensors for PIN entry and QR code |
