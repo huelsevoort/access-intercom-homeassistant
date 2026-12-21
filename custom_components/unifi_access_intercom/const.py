@@ -19,10 +19,11 @@ DEFAULT_VERIFY_SSL: Final = False
 
 # Optional UniFi OS API key for the Protect Integration API (Talkback, channels).
 CONF_PROTECT_API_KEY: Final = "protect_api_key"
-# Options of the entry: the Intercom's microphone gain and motion detection.
+# Options of the entry: the Intercom's microphone gain, motion detection, night picture.
 CONF_AUDIO_GAIN: Final = "audio_gain_db"
 CONF_MOTION_DETECTION: Final = "motion_detection"
 CONF_MOTION_SENSITIVITY: Final = "motion_sensitivity"
+CONF_NIGHT_PICTURE: Final = "night_picture"
 DEFAULT_AUDIO_GAIN: Final = 12.0
 DEFAULT_MOTION_SENSITIVITY: Final = 50
 

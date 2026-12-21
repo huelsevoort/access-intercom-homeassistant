@@ -1,5 +1,10 @@
 {
   "entity": {
+    "button": {
+      "relearn_view": {
+        "default": "mdi:image-refresh"
+      }
+    },
     "event": {
       "access": {
         "default": "mdi:door-open"

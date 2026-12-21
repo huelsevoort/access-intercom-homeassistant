@@ -64,3 +64,7 @@ follow_untyped_imports = true
 [[tool.mypy.overrides]]
 module = ["pytest_homeassistant_custom_component.*"]
 follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+module = ["astral.*"]
+follow_untyped_imports = true

@@ -48,7 +48,10 @@ if kind in os.environ.get("FAKE_FFMPEG_HANG", "none"):
     wait()
 if "pipe:0" in args:
     sys.stdin.buffer.read(1)
-if os.environ.get("FAKE_FFMPEG_FAIL") and kind in os.environ["FAKE_FFMPEG_FAIL"]:
+if "-vf" in args and kind == "rtp" and os.environ.get("FAKE_FFMPEG_NIGHT_FAIL"):
+    sys.stderr.write("fake night failure\n")
+    sys.exit(1)
+if os.environ.get("FAKE_FFMPEG_FAIL") and kind in os.environ["FAKE_FFMPEG_FAIL"].split(","):
     sys.stderr.write("fake failure\n")
     sys.exit(1)
 if kind == "mp4":
@@ -76,9 +79,14 @@ elif kind == "mpegts":
         out.write(ts(0x100, start=True, payload=b"P"))
     out.flush()
     wait()
-elif kind in ("image2", "mjpeg"):
+elif kind in ("image2", "image2pipe", "mjpeg"):
     time.sleep(float(os.environ.get("FAKE_FFMPEG_IMAGE_S", "0")))
+    if kind == "image2pipe":
+        out.write(b"\xff\xd8noisy\xff\xd9")
     out.write(b"\xff\xd8fake-jpeg\xff\xd9")
+elif kind == "h264":
+    if os.environ.get("FAKE_FFMPEG_V4L2"):
+        out.write(b"\x00\x00\x00\x01\x67")
 elif kind == "rtp":
     sys.stderr.write("live view running\n")
     sys.stderr.flush()

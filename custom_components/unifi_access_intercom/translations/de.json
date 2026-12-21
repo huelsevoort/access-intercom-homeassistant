@@ -77,6 +77,11 @@
     }
   },
   "entity": {
+    "button": {
+      "relearn_view": {
+        "name": "Ansicht neu lernen"
+      }
+    },
     "image": {
       "door_thumbnail": {
         "name": "{door} Vorschaubild"
@@ -332,16 +337,18 @@
   "options": {
     "step": {
       "init": {
-        "title": "Mikrofon und Bewegung",
+        "title": "Mikrofon, Bewegung und Nachtbild",
         "data": {
           "audio_gain_db": "Mikrofon-Verstärkung",
           "motion_detection": "Bewegungserkennung",
-          "motion_sensitivity": "Empfindlichkeit der Bewegungserkennung"
+          "motion_sensitivity": "Empfindlichkeit der Bewegungserkennung",
+          "night_picture": "Nachtbild"
         },
         "data_description": {
           "audio_gain_db": "Das Mikrofon der Intercom ist leise. Die Verstärkung gilt für die HomeKit-Live-Ansicht und HKSV-Aufnahmen.",
           "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
-          "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild."
+          "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
+          "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Die Live-Ansicht kostet auf einem Raspberry Pi 4 etwa zwei CPU-Kerne, solange sie offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert. Nach ein bis zwei Tagen zeigen Vorschaubilder nachts auch feine Kanten von Dächern, Zäunen und Pflaster, die tagsüber gelernt wurden, außer dort, wo etwas davor ist. Diese Kanten sind kein Beweis dafür, was nachts dort war."
         }
       }
     }

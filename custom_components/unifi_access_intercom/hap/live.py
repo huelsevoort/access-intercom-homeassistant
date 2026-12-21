@@ -144,6 +144,8 @@ class LiveView:
     started: float
     process: asyncio.subprocess.Process | None = None
     restarts: int = 0
+    # Whether it shows the night picture instead of the copied stream.
+    filtered: bool = False
     heard: float | None = None
     rtcp: UdpListener | None = None
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
