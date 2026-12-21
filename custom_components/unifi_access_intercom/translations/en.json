@@ -90,5 +90,19 @@
     "lock_not_supported": {
       "message": "The controller locks the Door again by itself. To keep it locked, set its lock rule instead."
     }
+  },
+  "issues": {
+    "webhook_failed": {
+      "title": "Rings arrive late: webhook not registered",
+      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit), then reload the integration."
+    },
+    "webhook_unreachable": {
+      "title": "Rings arrive late: controller cannot reach Home Assistant",
+      "description": "A Ring at {host} reached Home Assistant only through the controller's system log, a few seconds late, because the controller's webhook delivery did not arrive.\n\nCheck that the controller can reach Home Assistant's internal URL (Settings > System > Network), for example that no firewall blocks it. This notice goes away by itself once a delivery arrives."
+    },
+    "webhook_signature": {
+      "title": "Rings arrive late: webhook signature rejected",
+      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nReload the integration to register the webhook again. If this notice comes back, please open an issue: the controller may sign deliveries differently than expected."
+    }
   }
 }

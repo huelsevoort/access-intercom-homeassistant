@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
+from homeassistant.core import HomeAssistant
+from homeassistant.core_config import async_process_ha_core_config
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from unifi_access_intercom import (
     RING_WEBHOOK_EVENTS,
@@ -181,6 +183,7 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     client.create_webhook = AsyncMock(side_effect=_created_endpoint)
     client.update_webhook = AsyncMock(side_effect=_updated_endpoint)
     client.delete_webhook = AsyncMock()
+    client.get_system_logs = AsyncMock(return_value=[])
     with (
         patch(
             "custom_components.unifi_access_intercom.UnifiAccessClient",
@@ -211,3 +214,12 @@ def mock_stream_probe() -> Generator[AsyncMock]:
         new=AsyncMock(return_value=None),
     ) as probe:
         yield probe
+
+
+INTERNAL_URL = "http://192.0.2.50:8123"
+
+
+@pytest.fixture
+async def internal_url(hass: HomeAssistant) -> None:
+    """Give HA an internal URL the controller webhook can point at."""
+    await async_process_ha_core_config(hass, {"internal_url": INTERNAL_URL})
