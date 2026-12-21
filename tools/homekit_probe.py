@@ -394,10 +394,14 @@ def build_doorbell(args: argparse.Namespace):
         async def start_stream(self, session_info, stream_config):
             c = stream_config
             _LOG.info(
-                "LIVE start: %sx%s@%s, audio %s %s kHz, packet %s ms",
+                "LIVE start: %sx%s@%s profile %s level %s mtu %s, audio %s %s kHz, "
+                "packet %s ms",
                 c["width"],
                 c["height"],
                 c["fps"],
+                c.get("v_profile_id"),
+                c.get("v_level"),
+                c.get("v_max_mtu"),
                 c.get("a_codec"),
                 c.get("a_sample_rate"),
                 c.get("a_packet_time"),
@@ -458,9 +462,25 @@ def build_doorbell(args: argparse.Namespace):
                     f"&localrtcpport={c['a_port']}&pkt_size=188"
                 ),
             ]
-            session_info["process"] = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            # stderr goes to a file: an unread pipe can stall ffmpeg.
+            errlog = Path(f"live-{session_info['id']}.log").open("wb")  # noqa: SIM115, ASYNC230
+            session_info["process"] = proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=errlog
             )
+            errlog.close()
+
+            async def _watch() -> None:
+                await asyncio.sleep(5)
+                if proc.returncode is not None:
+                    _LOG.error(
+                        "LIVE ffmpeg exited early: rc=%s, see %s",
+                        proc.returncode,
+                        errlog.name,
+                    )
+                else:
+                    _LOG.info("LIVE ffmpeg still running after 5 s")
+
+            asyncio.get_running_loop().create_task(_watch())
             if args.talkback_forward:
                 self._talkback = TalkbackForwarder(
                     args, int(c.get("a_packet_time", 20))
