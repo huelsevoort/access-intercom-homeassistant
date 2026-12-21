@@ -212,7 +212,7 @@
   "issues": {
     "webhook_failed": {
       "title": "Rings arrive late: webhook not registered",
-      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit), then reload the integration."
+      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit). The integration keeps trying, and this notice goes away by itself once it worked."
     },
     "webhook_unreachable": {
       "title": "Rings arrive late: controller cannot reach Home Assistant",
@@ -220,11 +220,23 @@
     },
     "webhook_signature": {
       "title": "Rings arrive late: webhook signature rejected",
-      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nReload the integration to register the webhook again. If this notice comes back, please open an issue: the controller may sign deliveries differently than expected."
+      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nThe integration has registered the webhook again to get a fresh key, and this notice goes away by itself once a delivery is accepted. If it comes back with the next Ring, please open an issue: the controller may sign deliveries differently than expected."
     },
     "homekit_no_camera": {
       "title": "HomeKit doorbells need the Intercom's camera",
       "description": "HomeKit doorbells are set up, but the integration has no RTSPS URL for the Intercom, so they are not started. Reconfigure the integration and paste the URL from UniFi Protect."
+    },
+    "stream_lost": {
+      "title": "The Intercom's video stream does not answer",
+      "description": "For more than 10 minutes the integration could not read the Intercom's video stream ({reason}). HomeKit recording and motion detection pause until it is back; the integration keeps trying.\n\nCheck that the Intercom is online in UniFi Protect and that RTSPS is still on for it. If Protect shows another RTSPS URL than before, reconfigure the integration and paste the new one. This notice goes away by itself once the stream is back."
+    },
+    "protect_key": {
+      "title": "UniFi Protect rejects the UniFi OS API key",
+      "description": "UniFi Protect refused the API key several times. Talkback and the small video channels are off until it works again; Rings, unlocking and the camera are not affected.\n\nCreate a new UniFi OS API key and enter it by reconfiguring the integration. This notice goes away by itself once Protect accepts the key."
+    },
+    "homekit_port": {
+      "title": "HomeKit doorbell {name} is not running: port in use",
+      "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or give the doorbell another port in its settings."
     }
   },
   "selector": {

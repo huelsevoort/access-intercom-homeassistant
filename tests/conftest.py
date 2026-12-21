@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Generator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -13,7 +14,11 @@ import pytest
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant
 from homeassistant.core_config import async_process_ha_core_config
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 from unifi_access_intercom import (
     RING_WEBHOOK_EVENTS,
     AccessEvent,
@@ -86,6 +91,14 @@ def admin_pair(target_id: str) -> dict[str, Any]:
     }
 
 
+async def pass_time(hass: HomeAssistant, seconds: float) -> None:
+    """Fire every timer due within ``seconds`` and let its work finish."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    for _ in range(5):
+        await hass.async_block_till_done()
+        await asyncio.sleep(0)
+
+
 def recorded_topology() -> Topology:
     return Topology.from_api(load("devices.json"), load("doors.json"))
 
@@ -117,9 +130,19 @@ class FakeEventStream:
         self.running = False
         self.cancelled = False
         self.runs = 0
+        self._ran = asyncio.Condition()
+
+    async def reached(self, runs: int) -> None:
+        """Wait until ``run`` was called that often."""
+        async with asyncio.timeout(5), self._ran:
+            await self._ran.wait_for(lambda: self.runs >= runs)
 
     async def run(self) -> None:
         self.runs += 1
+        async with self._ran:
+            self._ran.notify_all()
+        # Like the real one, never fail without going through the loop.
+        await asyncio.sleep(0)
         if self.error is not None:
             raise self.error
         self.running = True

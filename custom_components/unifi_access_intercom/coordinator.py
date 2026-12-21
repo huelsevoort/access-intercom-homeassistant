@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    ConfigEntry,
+    ConfigEntryState,
+)
 from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
+from homeassistant.util.hass_dict import HassKey
 from unifi_access_intercom import (
     AccessEvent,
     AccessMethods,
@@ -42,6 +50,7 @@ from .firmware import (
     firmware_from_device,
     firmware_from_upgrade_logs,
 )
+from .journal import async_get_journal
 from .rings import RingEvent, RingEventType, RingTracker
 
 if TYPE_CHECKING:
@@ -55,10 +64,27 @@ _LOGGER = logging.getLogger(__package__)
 RESYNC_RETRY_INTERVAL: Final = timedelta(seconds=30)
 # Pause before restarting the event stream after an unexpected error.
 STREAM_RESTART_DELAY: Final = 60
+# The controller refuses valid tokens while it starts or updates, so the
+# owner is asked for a new one only after this many refusals in a row.
+REJECTIONS_BEFORE_REAUTH: Final = 5
+REJECTED_RETRY_S: Final = 15
+# Once asked, the old token is still tried now and then: it may work again.
+REJECTED_RETRY_SLOW_S: Final = 600
+# A connection back within this time is not worth unavailable entities.
+CONNECTION_GRACE_S: Final = 10
+# Everything is read again this often, for changes nothing was pushed for.
+MAINTENANCE_INTERVAL: Final = timedelta(hours=1)
+# Setup waits this long for names and firmware from the system log.
+BACKFILL_LIMIT_S: Final = 10
 # How far back the system log is read for Call target names.
 NAME_BACKFILL: Final = timedelta(days=30)
 # How far back the system log is read for firmware upgrades.
 FIRMWARE_BACKFILL: Final = timedelta(days=365)
+
+# The log type of Door unlocks, which missed Rings are filed under as well.
+MISSED_RING_LOG_TYPE: Final = "access.door.unlock"
+# Refusals in a row by config entry; kept while setup is tried again.
+_REJECTIONS: HassKey[dict[str, int]] = HassKey(f"{DOMAIN}_token_rejections")
 
 type UnifiAccessIntercomConfigEntry = ConfigEntry[UnifiAccessIntercomCoordinator]
 
@@ -91,9 +117,9 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     """Own the client and keep the Access chain Topology current.
 
     The Topology is read at setup, after every reconnect (to catch what was
-    missed) and when a pushed update hints at a structural change; in
-    between, the WebSocket pushes online changes. There is no polling,
-    except a retry while a Topology read fails.
+    missed), when a pushed update hints at a structural change and once an
+    hour; in between, the WebSocket pushes changes. A failed read is retried
+    until it works.
     """
 
     config_entry: UnifiAccessIntercomConfigEntry
@@ -109,10 +135,17 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=None
         )
         self.client = client
-        # The first refresh proves the controller is reachable.
+        self.journal = async_get_journal(hass, entry.entry_id)
+        # The first refresh proves the controller is reachable. ``connected``
+        # is what entities show; it follows the stream after a short grace.
         self.connected = True
-        # Online changes pushed while a Topology read is in flight.
-        self._pushed_during_read: dict[str, bool] | None = None
+        self._stream_up = True
+        self._grace: CALLBACK_TYPE | None = None
+        self.connection_losses = 0
+        self._reauth_requested = False
+        self._read_lock = asyncio.Lock()
+        # Changes pushed while a Topology read is in flight.
+        self._pushed_during_read: list[Callable[[Topology], Topology]] | None = None
         self._stream = EventStream(
             client, self._handle_event, on_connection=self._handle_connection
         )
@@ -125,6 +158,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._extensions: dict[str, tuple[CallTarget, ...]] = {}
         self.rings = RingTracker(hass, entry)
         self.lock_rules: dict[str, LockRule] = {}
+        # What each Door last pushed about its lock rule.
+        self._pushed_rules: dict[str, str] = {}
         self.emergency: EmergencyStatus | None = None
         self.access_methods: dict[str, AccessMethods] = {}
         self.webhook: RingWebhook | None = None
@@ -135,60 +170,139 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.firmware: dict[str, str] = {}
 
     async def _async_update_data(self) -> Topology:
-        self._pushed_during_read = {}
         try:
-            topology = await self.client.get_topology()
+            topology = await self._async_read()
         except UnifiAccessAuthenticationError as err:
-            raise ConfigEntryAuthFailed(
-                translation_domain=DOMAIN, translation_key="invalid_auth"
-            ) from err
+            if self._token_rejected():
+                # Home Assistant asks the owner for a new token.
+                self._reauth_requested = True
+                raise ConfigEntryAuthFailed(
+                    translation_domain=DOMAIN, translation_key="invalid_auth"
+                ) from err
+            raise self._update_failed(err) from err
         except UnifiAccessError as err:
-            self.update_interval = RESYNC_RETRY_INTERVAL
-            raise UpdateFailed(
-                translation_domain=DOMAIN,
-                translation_key="cannot_connect",
-                translation_placeholders={"error": str(err)},
-            ) from err
-        finally:
-            pushed, self._pushed_during_read = self._pushed_during_read, None
+            raise self._update_failed(err) from err
         self.update_interval = None
-        # A push is newer than the snapshot that was read alongside it.
-        for device_id, is_online in pushed.items():
-            topology = topology.with_online(device_id, is_online=is_online)
-        await self._async_read_door_settings(topology)
+        self._token_accepted()
         return topology
+
+    def _update_failed(self, err: UnifiAccessError) -> UpdateFailed:
+        self.update_interval = RESYNC_RETRY_INTERVAL
+        if self.last_update_success:
+            self.journal.add("connection", "could not read the controller's devices")
+        return UpdateFailed(
+            translation_domain=DOMAIN,
+            translation_key="cannot_connect",
+            translation_placeholders={"error": str(err)},
+        )
+
+    async def _async_read(self) -> Topology:
+        """Read Topology and Door settings, one read at a time."""
+        async with self._read_lock:
+            pushed = self._pushed_during_read = []
+            try:
+                topology = await self.client.get_topology()
+                await self._async_read_door_settings(topology)
+            finally:
+                self._pushed_during_read = None
+            # A push is newer than the snapshot that was read alongside it.
+            for update in pushed:
+                topology = update(topology)
+            return topology
+
+    @callback
+    def _apply_push(self, update: Callable[[Topology], Topology]) -> None:
+        """Take a pushed change into the Topology, also into one being read."""
+        if self._pushed_during_read is not None:
+            self._pushed_during_read.append(update)
+        updated = update(self.data)
+        if updated is not self.data:
+            self.async_set_updated_data(updated)
+
+    async def async_maintain(self, _now: datetime | None = None) -> None:
+        """Read everything again and check the webhook; harmless if it fails.
+
+        Not every change is pushed, and a push can get lost. Unlike a
+        refresh, a failure here says nothing about the live connection.
+        """
+        if self.connected and self.last_update_success:
+            try:
+                self.async_set_updated_data(await self._async_read())
+            except UnifiAccessError as err:
+                _LOGGER.debug("Hourly read failed: %s", err)
+                self.journal.add("connection", "the hourly read failed")
+        if self.webhook is not None:
+            await self.webhook.async_ensure()
+
+    # ------------------------------------------------------- token checks ---
+
+    @property
+    def token_rejections(self) -> int:
+        """How often in a row the controller refused the token."""
+        return self.hass.data.get(_REJECTIONS, {}).get(self.config_entry.entry_id, 0)
+
+    @callback
+    def _token_rejected(self) -> bool:
+        """Count a refusal; return whether it is time to believe it."""
+        count = self.token_rejections + 1
+        rejections = self.hass.data.setdefault(_REJECTIONS, {})
+        rejections[self.config_entry.entry_id] = count
+        self.journal.add("connection", f"token refused ({count} in a row)")
+        if count < REJECTIONS_BEFORE_REAUTH:
+            return False
+        if self.config_entry.state is ConfigEntryState.SETUP_IN_PROGRESS:
+            # The next setup has another token, with a count of its own.
+            del rejections[self.config_entry.entry_id]
+        return True
+
+    @callback
+    def _token_accepted(self) -> None:
+        """Forget refusals; a question for a new token answered itself."""
+        self.hass.data.get(_REJECTIONS, {}).pop(self.config_entry.entry_id, None)
+        if self._reauth_requested and self._stream_up:
+            self._reauth_requested = False
+            self.journal.add("connection", "token accepted again")
+            for flow in list(
+                self.config_entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})
+            ):
+                self.hass.config_entries.flow.async_abort(flow["flow_id"])
 
     async def _async_read_door_settings(self, topology: Topology) -> None:
         """Read lock rules and emergency status; a failure keeps what was known.
 
         These are optional extras (a token may lack the permission), so a
-        failure never fails the Topology read.
+        failure never fails the Topology read. What a push changed meanwhile
+        is newer than the answer and stays.
         """
         doors = [d.id for d in topology.doors if topology.intercom_of(d)]
         intercoms = [i.id for i in topology.intercoms]
-        results = await asyncio.gather(
-            self.client.get_emergency(),
-            *(self.client.get_lock_rule(door_id) for door_id in doors),
-            *(self.client.get_access_methods(i) for i in intercoms),
-            return_exceptions=True,
-        )
-        emergency = results[0]
-        rules = results[1 : 1 + len(doors)]
-        methods = results[1 + len(doors) :]
-        for intercom_id, method in zip(intercoms, methods, strict=True):
-            if isinstance(method, AccessMethods):
-                self.access_methods[intercom_id] = method
-            elif isinstance(method, Exception):
-                _LOGGER.debug("Could not read access methods: %s", method)
-        if isinstance(emergency, EmergencyStatus):
-            self.emergency = emergency
-        elif isinstance(emergency, Exception):
-            _LOGGER.debug("Could not read the emergency status: %s", emergency)
-        for door_id, rule in zip(doors, rules, strict=True):
-            if isinstance(rule, LockRule):
+
+        async def read_emergency() -> None:
+            before = self.emergency
+            emergency = await self.client.get_emergency()
+            if self.emergency is before:
+                self.emergency = emergency
+
+        async def read_lock_rule(door_id: str) -> None:
+            before = self.lock_rules.get(door_id)
+            rule = await self.client.get_lock_rule(door_id)
+            if self.lock_rules.get(door_id) is before:
                 self.lock_rules[door_id] = rule
-            elif isinstance(rule, Exception):
-                _LOGGER.debug("Could not read the lock rule of %s: %s", door_id, rule)
+
+        async def read_access_methods(intercom_id: str) -> None:
+            before = self.access_methods.get(intercom_id)
+            methods = await self.client.get_access_methods(intercom_id)
+            if self.access_methods.get(intercom_id) is before:
+                self.access_methods[intercom_id] = methods
+
+        for result in await asyncio.gather(
+            read_emergency(),
+            *(read_lock_rule(door_id) for door_id in doors),
+            *(read_access_methods(intercom_id) for intercom_id in intercoms),
+            return_exceptions=True,
+        ):
+            if isinstance(result, Exception):
+                _LOGGER.debug("Could not read a Door setting: %s", result)
 
     async def async_refresh_lock_rule(self, door_id: str) -> None:
         """Read one Door's lock rule again after changing it."""
@@ -233,6 +347,24 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             return
         for device_id, firmware in firmware_from_upgrade_logs(hits).items():
             self.firmware.setdefault(device_id, firmware)
+        # Listeners include the device sync, which writes sw_version.
+        self.async_update_listeners()
+
+    async def async_backfill(self) -> None:
+        """Read names and firmware from the log, without holding up setup long.
+
+        What takes longer goes on in the background and arrives later.
+        """
+        tasks = [
+            self.config_entry.async_create_background_task(
+                self.hass, read, "unifi_access_intercom backfill"
+            )
+            for read in (
+                self.async_backfill_firmware(),
+                self.async_backfill_call_target_names(),
+            )
+        ]
+        await asyncio.wait(tasks, timeout=BACKFILL_LIMIT_S)
 
     @callback
     def async_set_firmware_from(self, device: object) -> None:
@@ -285,8 +417,11 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         async_dispatcher_send(self.hass, call_targets_signal(self.config_entry))
 
     @callback
-    def async_handle_ring_start(self, ring: DoorbellIncoming) -> None:
-        """Fire a Ring and learn the Call target's name from it."""
+    def async_handle_ring_start(self, ring: DoorbellIncoming, at: datetime) -> None:
+        """Fire a Ring from the webhook and learn the Call target's name.
+
+        ``at`` is the controller's time of the delivery.
+        """
         if ring.request_id is None:
             return
         if ring.call_target_id and ring.call_target_name:
@@ -294,7 +429,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 {ring.call_target_id: ring.call_target_name}
             )
         known = self.call_targets.get(ring.call_target_id or "")
-        self.rings.async_ring(
+        if self.rings.async_ring(
             RingEvent(
                 type=RingEventType.RING,
                 intercom_id=ring.device_id or (known.intercom_id if known else None),
@@ -302,52 +437,76 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 call_target_id=ring.call_target_id,
                 call_target_name=known.name if known else ring.call_target_name,
                 capture_path=ring.capture_path,
-            )
-        )
+            ),
+            at,
+        ):
+            self.journal.add("ring", "rang (webhook)")
 
     @callback
-    def async_handle_log_ring(self, ring: LogRing) -> bool:
-        """Fire a Ring found in the system log; return whether it fired."""
+    def async_handle_log_ring(
+        self, ring: LogRing, *, max_age: timedelta | None = None
+    ) -> bool:
+        """Fire a Ring found in the log; return whether the webhook missed it.
+
+        One older than ``max_age`` is only noted: the visitor is gone.
+        """
         if ring.call_target_id and ring.call_target_name:
             self.async_set_call_target_names(
                 {ring.call_target_id: ring.call_target_name}
             )
         known = self.call_targets.get(ring.call_target_id or "")
-        return self.rings.async_ring(
-            RingEvent(
-                type=RingEventType.RING,
-                intercom_id=ring.intercom_id or (known.intercom_id if known else None),
-                request_id=ring.log_id,
-                call_target_id=ring.call_target_id,
-                call_target_name=known.name if known else ring.call_target_name,
-                capture_path=None,
-            ),
-            from_log=True,
+        event = RingEvent(
+            type=RingEventType.RING,
+            intercom_id=ring.intercom_id or (known.intercom_id if known else None),
+            request_id=ring.log_id,
+            call_target_id=ring.call_target_id,
+            call_target_name=known.name if known else ring.call_target_name,
+            capture_path=None,
         )
+        now = dt_util.utcnow()
+        at = ring.published or now
+        if self.rings.is_known(event, at):
+            return False
+        age = f"{(now - at).total_seconds():.0f} s"
+        if max_age is not None and now - at > max_age:
+            self.journal.add("ring", f"found in the log after {age}, too late to ring")
+            return True
+        self.journal.add("ring", f"rang (log, after {age})")
+        return self.rings.async_ring(event, at)
 
     async def async_run_event_stream(self) -> None:
-        """Run the WebSocket until unload.
+        """Run the WebSocket until unload, whatever happens to it.
 
-        A rejected token stops it, leaving the entities unavailable; an
-        unexpected error restarts it after a pause.
+        A token that keeps being refused asks the owner for a new one; an
+        unexpected error restarts the stream after a pause.
         """
         while True:
             try:
                 await self._stream.run()
             except (UnifiAccessAuthenticationError, UnifiAccessPermissionError) as err:
                 self._handle_connection(False)  # noqa: FBT003
-                _LOGGER.error(  # noqa: TRY400 - the reason is all the user needs
-                    "UniFi Access at %s rejected the API token on the event "
-                    "stream, live updates stopped: %s",
-                    self.config_entry.data[CONF_HOST],
-                    err,
-                )
-                self.config_entry.async_start_reauth(self.hass)
-                return
+                await asyncio.sleep(self._stream_rejected(err))
             except Exception:
                 self._handle_connection(False)  # noqa: FBT003
                 _LOGGER.exception("Event stream failed, restarting")
+                self.journal.add("connection", "the event stream failed")
                 await asyncio.sleep(STREAM_RESTART_DELAY)
+
+    @callback
+    def _stream_rejected(self, err: UnifiAccessError) -> float:
+        """Handle a refused token on the stream; return how long to pause."""
+        if not self._token_rejected():
+            return REJECTED_RETRY_S
+        if not self._reauth_requested:
+            self._reauth_requested = True
+            _LOGGER.error(
+                "UniFi Access at %s rejected the API token on the event "
+                "stream, live updates stopped: %s",
+                self.config_entry.data[CONF_HOST],
+                err,
+            )
+            self.config_entry.async_start_reauth(self.hass)
+        return REJECTED_RETRY_SLOW_S
 
     @callback
     def _handle_event(self, event: AccessEvent) -> None:
@@ -357,10 +516,14 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             self._handle_location_update(event)
         elif isinstance(event, SettingUpdate):
             self._handle_setting_update(event)
-        elif isinstance(event, LogAdded) and event.access is not None:
-            async_dispatcher_send(
-                self.hass, access_signal(self.config_entry), event.access
-            )
+        elif isinstance(event, LogAdded):
+            if event.access is not None:
+                async_dispatcher_send(
+                    self.hass, access_signal(self.config_entry), event.access
+                )
+            elif event.log_type == MISSED_RING_LOG_TYPE and self.fallback is not None:
+                # An unlock entry that is no access attempt: a missed Ring.
+                self.fallback.async_ring_missed()
 
     @callback
     def _handle_setting_update(self, event: SettingUpdate) -> None:
@@ -390,11 +553,34 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             door.name,
         } or event.thumbnail_path not in {None, door.thumbnail_path}:
             self._request_resync()
-        updated = self.data.with_door_state(
-            door.id, is_locked=event.is_locked, is_open=event.is_open
+        self._check_pushed_rule(door.id, event)
+        self._apply_push(
+            lambda topology: topology.with_door_state(
+                door.id, is_locked=event.is_locked, is_open=event.is_open
+            )
         )
-        if updated is not self.data:
-            self.async_set_updated_data(updated)
+
+    @callback
+    def _check_pushed_rule(self, door_id: str, event: LocationUpdate) -> None:
+        """Read the lock rule again when the Door reports another one.
+
+        A Door's ``state`` names the rule it is held by and leaves it out
+        when there is none. The fields are undocumented, so a change in them
+        is only taken as a hint to ask the documented API.
+        """
+        state = event.data.get("state")
+        if not isinstance(state, dict) or "lock" not in state:
+            return
+        pushed = json.dumps(
+            [state.get("remain_lock"), state.get("remain_unlock")], sort_keys=True
+        )
+        if self._pushed_rules.get(door_id) != pushed:
+            self._pushed_rules[door_id] = pushed
+            self.config_entry.async_create_background_task(
+                self.hass,
+                self.async_refresh_lock_rule(door_id),
+                "unifi_access_intercom lock rule",
+            )
 
     @callback
     def _handle_device_update(self, event: DeviceUpdate) -> None:
@@ -439,13 +625,11 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             if merged != known:
                 self.access_methods[device.id] = merged
                 self.async_update_listeners()
-        if event.is_online is None:
-            return
-        if self._pushed_during_read is not None:
-            self._pushed_during_read[event.device_id] = event.is_online
-        updated = topology.with_online(event.device_id, is_online=event.is_online)
-        if updated is not topology:
-            self.async_set_updated_data(updated)
+        if (is_online := event.is_online) is not None:
+            device_id = event.device_id
+            self._apply_push(
+                lambda topology: topology.with_online(device_id, is_online=is_online)
+            )
 
     @callback
     def _request_resync(self) -> None:
@@ -455,16 +639,52 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
 
     @callback
     def _handle_connection(self, connected: bool) -> None:  # noqa: FBT001
-        if connected is self.connected:
-            return
-        host = self.config_entry.data[CONF_HOST]
-        self.connected = connected
+        """Follow the event stream; short interruptions stay invisible."""
+        was_up, self._stream_up = self._stream_up, connected
         if connected:
-            _LOGGER.info("UniFi Access at %s: connection restored", host)
-            # Entities come back once the fresh Topology is in.
-            self.config_entry.async_create_background_task(
-                self.hass, self.async_refresh(), "unifi_access_intercom resync"
+            self._token_accepted()
+        if connected is was_up:
+            return
+        if not connected:
+            self.connection_losses += 1
+            self.journal.add("connection", "event stream lost, reconnecting")
+            self._grace = async_call_later(
+                self.hass,
+                CONNECTION_GRACE_S,
+                HassJob(self._connection_lost, cancel_on_shutdown=True),
             )
-        else:
-            _LOGGER.info("UniFi Access at %s: connection lost, reconnecting", host)
-            self.async_update_listeners()
+            return
+        self.journal.add("connection", "event stream is back")
+        self.async_cancel_grace()
+        if not self.connected:
+            self.connected = True
+            _LOGGER.info(
+                "UniFi Access at %s: connection restored",
+                self.config_entry.data[CONF_HOST],
+            )
+        # Read what was missed; entities come back once that is in. The
+        # controller may have restarted, so check on the webhook as well.
+        self.config_entry.async_create_background_task(
+            self.hass, self.async_refresh(), "unifi_access_intercom resync"
+        )
+        if self.webhook is not None:
+            self.config_entry.async_create_background_task(
+                self.hass, self.webhook.async_ensure(), "unifi_access_intercom webhook"
+            )
+
+    @callback
+    def async_cancel_grace(self) -> None:
+        """Stop waiting for a quick reconnect."""
+        if self._grace is not None:
+            self._grace()
+            self._grace = None
+
+    @callback
+    def _connection_lost(self, _now: datetime) -> None:
+        self._grace = None
+        self.connected = False
+        _LOGGER.info(
+            "UniFi Access at %s: connection lost, reconnecting",
+            self.config_entry.data[CONF_HOST],
+        )
+        self.async_update_listeners()
