@@ -17,9 +17,11 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from unifi_access_intercom import (
     RING_WEBHOOK_EVENTS,
     AccessEvent,
+    AccessMethods,
     EmergencyStatus,
     LockRule,
     Topology,
+    Visitor,
     WebhookEndpoint,
     parse_event,
 )
@@ -192,6 +194,16 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
         return_value=EmergencyStatus(evacuation=False, lockdown=False)
     )
     client.set_emergency = AsyncMock()
+    client.get_access_methods = AsyncMock(
+        return_value=AccessMethods({"pin_code": True, "qr_code": False})
+    )
+    client.create_visitor = AsyncMock(return_value=Visitor("visitor-1", 1))
+    client.generate_pin = AsyncMock(return_value="4711")
+    client.assign_pin = AsyncMock()
+    client.assign_qr = AsyncMock()
+    client.download_qr = AsyncMock(return_value=b"\x89PNGqr")
+    client.cancel_visitor = AsyncMock()
+    client.delete_visitor = AsyncMock()
     with (
         patch(
             "custom_components.unifi_access_intercom.UnifiAccessClient",

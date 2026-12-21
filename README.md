@@ -41,6 +41,12 @@ Each Door also gets an access `event` entity that fires for every access attempt
 
 Each Door gets a *Lock rule* select: *Schedule* (back to the Door's schedule), *Keep unlocked*, *Keep locked* and *Lock now* (ends a temporary unlock early). For holding the Door unlocked for a number of minutes, use the action `unifi_access_intercom.set_lock_rule` with `rule: custom` and `interval` in minutes; the select then shows *Unlocked for a while*. The Intercom device also gets two configuration switches, *Evacuation* (unlocks every Door of the site) and *Lockdown* (locks them all), which follow changes made elsewhere at once. The lock rule is read again after every change and on reconnect.
 
+## Visitors
+
+The action `unifi_access_intercom.create_visitor` lets a guest through a Door for a time window: pick the Door device, enter first and last name, an end (and optionally a start; default now), and whether the guest gets a PIN (default), a QR code, or both. It returns `visitor_id`, `pin` and `qr_code` (the QR image as base64 PNG) as response data, so a script can send them on; neither is logged. The PIN has the site's PIN length because the controller generates it.
+
+A PIN or QR code only works if that access method is turned on at the Intercom. The Intercom device shows this in two diagnostic sensors, *PIN entry* and *QR code*, and the action refuses with an explanation (creating nothing) when the method you asked for is off. The integration never turns access methods on or off. If a step fails halfway, the half-created visitor is deleted again. `cancel_visitor` revokes access and keeps the visitor in the Access history; `delete_visitor` removes it for good. Users, groups, policies and schedules stay in the Access app (ADR 0002).
+
 ## Connection
 
 The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token on the WebSocket, live updates stop, the entities stay unavailable and an error is logged; reload the integration after fixing the token.

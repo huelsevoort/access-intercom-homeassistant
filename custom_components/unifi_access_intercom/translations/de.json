@@ -121,6 +121,14 @@
       "lockdown": {
         "name": "Abriegelung"
       }
+    },
+    "binary_sensor": {
+      "pin_code_enabled": {
+        "name": "PIN-Eingabe"
+      },
+      "qr_code_enabled": {
+        "name": "QR-Code"
+      }
     }
   },
   "exceptions": {
@@ -147,6 +155,30 @@
     },
     "emergency_failed": {
       "message": "Der Notfallmodus konnte nicht geändert werden: {error}"
+    },
+    "entry_not_found": {
+      "message": "Kein UniFi-Access-Intercom-Eintrag mit dieser ID."
+    },
+    "entry_not_loaded": {
+      "message": "Der UniFi-Access-Intercom-Eintrag ist nicht geladen."
+    },
+    "door_not_found": {
+      "message": "Wähle ein Tür-Gerät von UniFi Access Intercom, das eine Intercom öffnet."
+    },
+    "visitor_window": {
+      "message": "Der Besuch muss nach seinem Beginn enden."
+    },
+    "visitor_no_credential": {
+      "message": "Wähle eine PIN, einen QR-Code oder beides."
+    },
+    "pin_disabled": {
+      "message": "Die PIN-Eingabe ist an der Intercom ausgeschaltet, eine Besucher-PIN würde die Tür also nicht öffnen. Schalte sie in der UniFi-Access-App ein (Intercom-Einstellungen, Zutrittsmethoden) oder nutze einen QR-Code. Es wurde nichts angelegt."
+    },
+    "qr_disabled": {
+      "message": "QR-Codes sind an der Intercom ausgeschaltet, ein Besucher-QR-Code würde die Tür also nicht öffnen. Schalte sie in der UniFi-Access-App ein (Intercom-Einstellungen, Zutrittsmethoden) oder nutze eine PIN. Es wurde nichts angelegt."
+    },
+    "visitor_failed": {
+      "message": "Die Besucher-Aktion ist fehlgeschlagen: {error}"
     }
   },
   "issues": {
@@ -186,6 +218,68 @@
         "interval": {
           "name": "Dauer",
           "description": "Minuten, die sie entriegelt bleibt; nur für „Für eine Dauer entriegeln“."
+        }
+      }
+    },
+    "create_visitor": {
+      "name": "Besucher anlegen",
+      "description": "Lässt einen Gast in einem Zeitfenster mit PIN und/oder QR-Code durch eine Tür. Gibt Besucher-ID, PIN und das QR-Code-Bild (PNG, Base64) zurück.",
+      "fields": {
+        "door": {
+          "name": "Tür",
+          "description": "Die Tür, die der Gast öffnen darf."
+        },
+        "first_name": {
+          "name": "Vorname",
+          "description": "Vorname des Gasts."
+        },
+        "last_name": {
+          "name": "Nachname",
+          "description": "Nachname des Gasts."
+        },
+        "start": {
+          "name": "Beginn",
+          "description": "Ab wann der Zutritt gilt; leer heißt ab jetzt."
+        },
+        "end": {
+          "name": "Ende",
+          "description": "Bis wann der Zutritt gilt."
+        },
+        "pin": {
+          "name": "PIN",
+          "description": "Dem Gast eine PIN in der PIN-Länge des Standorts geben."
+        },
+        "qr_code": {
+          "name": "QR-Code",
+          "description": "Dem Gast einen QR-Code geben."
+        }
+      }
+    },
+    "cancel_visitor": {
+      "name": "Besucher stornieren",
+      "description": "Entzieht einem Besucher den Zutritt; er bleibt im Verlauf der Access-App.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Controller",
+          "description": "Der UniFi-Access-Intercom-Eintrag."
+        },
+        "visitor_id": {
+          "name": "Besucher-ID",
+          "description": "Die ID aus „Besucher anlegen“."
+        }
+      }
+    },
+    "delete_visitor": {
+      "name": "Besucher löschen",
+      "description": "Löscht einen Besucher samt Zutritt endgültig.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Controller",
+          "description": "Der UniFi-Access-Intercom-Eintrag."
+        },
+        "visitor_id": {
+          "name": "Besucher-ID",
+          "description": "Die ID aus „Besucher anlegen“."
         }
       }
     }
