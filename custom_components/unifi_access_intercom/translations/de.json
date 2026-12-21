@@ -337,6 +337,13 @@
   "options": {
     "step": {
       "init": {
+        "title": "Was möchtest du ändern?",
+        "menu_options": {
+          "settings": "Mikrofon, Bewegung und Nachtbild",
+          "crop": "Bildausschnitt der Vorschau"
+        }
+      },
+      "settings": {
         "title": "Mikrofon, Bewegung und Nachtbild",
         "data": {
           "audio_gain_db": "Mikrofon-Verstärkung",
@@ -350,7 +357,23 @@
           "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
           "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Die Live-Ansicht kostet auf einem Raspberry Pi 4 etwa zwei CPU-Kerne, solange sie offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert. Nach ein bis zwei Tagen zeigen Vorschaubilder nachts auch feine Kanten von Dächern, Zäunen und Pflaster, die tagsüber gelernt wurden, außer dort, wo etwas davor ist. Diese Kanten sind kein Beweis dafür, was nachts dort war."
         }
+      },
+      "crop": {
+        "title": "Vorschau wählen",
+        "description": "Das Bild der Intercom ist hochkant, die meisten Vorschauen sind quer. Auf der nächsten Seite ziehst du im aktuellen Kamerabild einen Rahmen um den Teil, den Vorschaubilder zeigen sollen.\n\nDas ändert die Standbilder in Apple Home (Kachel und Klingel-Mitteilung). Live-Ansicht und Aufnahmen zeigen immer das ganze Bild.",
+        "data": {
+          "preview_crop_camera": "Auch Standbilder in Home Assistant zuschneiden"
+        },
+        "data_description": {
+          "preview_crop_camera": "Gilt für die Standbilder der Kamera-Entität, auch bei `camera.snapshot`. Ausschalten, um dort das ganze Bild zu behalten."
+        }
       }
+    },
+    "abort": {
+      "not_loaded": "Die Integration läuft gerade nicht. Bitte versuch es noch einmal, sobald sie geladen ist."
+    },
+    "progress": {
+      "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter."
     }
   },
   "config_subentries": {

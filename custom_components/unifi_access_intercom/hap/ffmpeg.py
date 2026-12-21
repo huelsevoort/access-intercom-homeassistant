@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
+from .crop import Crop
+
 SRTP_SUITE: Final = "AES_CM_128_HMAC_SHA1_80"
 # RTSPS from Protect: certificate names only unifi.local, TCP for reliability.
 # Without a timeout ffmpeg waits for ever on a console that stopped answering.
@@ -330,8 +332,11 @@ def recording_args(
     ]
 
 
-def snapshot_args(input_: list[str], height: int) -> list[str]:
-    """One JPEG frame, scaled to the requested height."""
+def snapshot_args(
+    input_: list[str], height: int, crop: Crop | None = None
+) -> list[str]:
+    """One JPEG frame or a part of it, scaled to the requested height."""
+    scale = f"scale=-2:{height}"
     return [
         "-hide_banner",
         "-loglevel",
@@ -340,7 +345,7 @@ def snapshot_args(input_: list[str], height: int) -> list[str]:
         "-frames:v",
         "1",
         "-vf",
-        f"scale=-2:{height}",
+        f"{crop.ffmpeg_filter()},{scale}" if crop else scale,
         "-f",
         "image2",
         "-c:v",

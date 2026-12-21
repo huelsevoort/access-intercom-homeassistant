@@ -337,6 +337,13 @@
   "options": {
     "step": {
       "init": {
+        "title": "What do you want to change?",
+        "menu_options": {
+          "settings": "Microphone, motion and night picture",
+          "crop": "Preview crop"
+        }
+      },
+      "settings": {
         "title": "Microphone, motion and night picture",
         "data": {
           "audio_gain_db": "Microphone gain",
@@ -350,7 +357,23 @@
           "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
           "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
         }
+      },
+      "crop": {
+        "title": "Choose the preview",
+        "description": "The Intercom's picture is portrait, most previews are landscape. On the next page you drag a frame around the part of the current camera picture that previews should show.\n\nThis changes the still pictures in Apple Home (tile and doorbell notification). Live view and recordings always show the whole picture.",
+        "data": {
+          "preview_crop_camera": "Also crop still pictures in Home Assistant"
+        },
+        "data_description": {
+          "preview_crop_camera": "Applies to the camera entity's still pictures, including `camera.snapshot`. Turn off to keep the whole picture there."
+        }
       }
+    },
+    "abort": {
+      "not_loaded": "The integration is not running. Please try again once it is loaded."
+    },
+    "progress": {
+      "crop_page": "{link}Choose the part of the picture{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself."
     }
   },
   "config_subentries": {

@@ -30,6 +30,7 @@ from .coordinator import (
     UnifiAccessIntercomCoordinator,
     call_targets_signal,
 )
+from .crop import async_register_crop_views
 from .day_detail import scene_file
 from .entity import (
     StaleDevices,
@@ -63,6 +64,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa:
     """Register the actions."""
     async_setup_services(hass)
     async_register_qr_view(hass)
+    async_register_crop_views(hass)
     return True
 
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, override
 
 import probatio
 from homeassistant.components.stream import (
@@ -56,6 +57,7 @@ from .const import (
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
+    CONF_PREVIEW_CROP_CAMERA,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     CONF_VERIFY_SSL,
@@ -67,6 +69,7 @@ from .const import (
     HOMEKIT_PORT_START,
     SUBENTRY_HOMEKIT,
 )
+from .crop import CropSession, async_close_session, async_open_session
 from .protect import ProtectAuthError, ProtectClient, ProtectError
 
 _LOGGER = logging.getLogger(__name__)
@@ -421,7 +424,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:  # noqa: ARG004
-        """Microphone gain, motion detection and night picture."""
+        """Microphone, motion, night picture and the preview's crop."""
         return OptionsFlow()
 
     @classmethod
@@ -469,18 +472,100 @@ OPTIONS_SCHEMA = probatio.Schema(
     }
 )
 
+CROP_SCHEMA = probatio.Schema(
+    {probatio.Required(CONF_PREVIEW_CROP_CAMERA, default=True): bool}
+)
+
 
 class OptionsFlow(BaseOptionsFlow):
-    """Microphone gain (live and HKSV), own motion detection, night picture."""
+    """Microphone gain and motion detection; which part previews show."""
+
+    def __init__(self) -> None:
+        """Nothing waits until the crop page is opened."""
+        self._crop_session: CropSession | None = None
+        self._crop_task: asyncio.Task[bool] | None = None
 
     async def async_step_init(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Offer the topics; without a camera there is only one."""
+        if not self.config_entry.data.get(CONF_RTSPS_URL):
+            return await self.async_step_settings()
+        return self.async_show_menu(step_id="init", menu_options=["settings", "crop"])
+
+    async def async_step_crop(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """One form."""
+        """Explain the page that comes next, and ask where the crop applies."""
+        if self.config_entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            self._crop_session = async_open_session(
+                self.hass,
+                self.config_entry,
+                for_camera=user_input[CONF_PREVIEW_CROP_CAMERA],
+            )
+            self._crop_task = self.hass.async_create_background_task(
+                self._crop_session.saved.wait(), "unifi_access_intercom crop page"
+            )
+            return await self.async_step_crop_page()
         return self.async_show_form(
-            step_id="init",
+            step_id="crop",
+            data_schema=self.add_suggested_values_to_schema(
+                CROP_SCHEMA, self.config_entry.options
+            ),
+            last_step=False,
+        )
+
+    async def async_step_crop_page(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Link to the page with the picture and wait until it saved."""
+        session, task = self._crop_session, self._crop_task
+        assert session is not None  # noqa: S101 - set by the crop step
+        assert task is not None  # noqa: S101
+        if task.done():
+            return self.async_show_progress_done(next_step_id="crop_saved")
+        return self.async_show_progress(
+            step_id="crop_page",
+            progress_action="crop_page",
+            # Translations may not hold HTML, and a plain link would open
+            # inside Home Assistant's own window, which has no such page.
+            description_placeholders={
+                "link": f'<a href="{session.url}" target="_blank" rel="noreferrer">',
+                "link_end": "</a>",
+            },
+            progress_task=task,
+        )
+
+    async def async_step_crop_saved(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Finish; the page has saved the options already."""
+        return self.async_create_entry(data=dict(self.config_entry.options))
+
+    @callback
+    @override
+    def async_remove(self) -> None:
+        """Shut the page when the dialog is closed or done."""
+        if self._crop_session is not None:
+            async_close_session(self.hass, self._crop_session)
+        if self._crop_task is not None:
+            self._crop_task.cancel()
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Microphone gain and motion detection."""
+        if user_input is not None:
+            return self.async_create_entry(
+                data={**self.config_entry.options, **user_input}
+            )
+        return self.async_show_form(
+            step_id="settings",
             data_schema=self.add_suggested_values_to_schema(
                 OPTIONS_SCHEMA, self.config_entry.options
             ),

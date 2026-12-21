@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, override
@@ -26,6 +27,7 @@ from pyhap.camera import (
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
+from .crop import Crop, crop_jpeg
 from .ffmpeg import (
     JPEG_INPUT,
     NIGHT_HEIGHT,
@@ -71,6 +73,8 @@ SNAPSHOT_FRESH_S: Final = 2.0
 SNAPSHOT_STALE_S: Final = 90.0
 # Picture heights remembered (the Home app asks for two or three).
 SNAPSHOT_HEIGHTS: Final = 4
+# Requested sizes counted for diagnostics.
+SNAPSHOT_SIZES: Final = 20
 # A night snapshot averages at least this much of the prebuffer.
 NIGHT_SNAPSHOT_S: Final = 2.0
 # Height of the Intercom's low channel, for small live views.
@@ -119,6 +123,8 @@ class DoorbellHooks:
     gain_db: Callable[[], float] = lambda: 12.0
     # A current JPEG of the Intercom from Protect; faster than the stream.
     fetch_image: Callable[[], Awaitable[bytes]] | None = None
+    # The part of the picture that previews show; None for all of it.
+    crop: Callable[[], Crop | None] = lambda: None
     # The night picture; None while the option is off.
     night: NightView | None = None
     # What the camera sees by day, to sharpen night previews with.
@@ -144,6 +150,8 @@ class DoorbellStatus:
     snapshots_failed: int = 0
     # Answered with an older picture because the new one took too long.
     snapshots_stale: int = 0
+    # Sizes the Home app asked for, and how often.
+    snapshot_sizes: Counter[str] = field(default_factory=Counter)
     rings: int = 0
     # Rings sent again because no controller listened at that moment, and
     # those that still found nobody.
@@ -625,6 +633,11 @@ class IntercomDoorbell(Camera):
         Several controllers ask at once after a Ring: they share one picture.
         """
         height = max(120, min(1600, int(image_size.get("image-height") or 480)))
+        size = f"{image_size.get('image-width')}x{image_size.get('image-height')}"
+        if size in self.status.snapshot_sizes or (
+            len(self.status.snapshot_sizes) < SNAPSHOT_SIZES
+        ):
+            self.status.snapshot_sizes[size] += 1
         now = self.driver.loop.time()
         taken, image = self._images.get(height, (0.0, b""))
         if image and now - taken < SNAPSHOT_FRESH_S:
@@ -667,30 +680,40 @@ class IntercomDoorbell(Camera):
             del self._images[next(iter(self._images))]
 
     async def _make_image(self, height: int) -> bytes:
-        """Take a picture; at night add the day's detail once that is known."""
-        image, filtered = await self.async_take_picture(height)
+        """Take the chosen part; at night add the day's detail once it is known."""
+        crop = self.hooks.crop()
+        image, filtered = await self.async_take_picture(height, crop)
+        if not filtered:
+            return image
+        loop = asyncio.get_running_loop()
         scene = self.hooks.scene()
-        if not filtered or scene is None or not scene.ready:
-            return image
-        try:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, scene.enhance, image)
-        except Exception:
-            _LOGGER.exception("The night preview goes without the day's detail")
-            return image
+        if scene is not None and scene.ready:
+            try:
+                image = await loop.run_in_executor(None, scene.enhance, image)
+            except Exception:
+                _LOGGER.exception("The night preview goes without the day's detail")
+        if crop is not None:
+            image = await loop.run_in_executor(None, crop_jpeg, image, crop)
+        return image
 
-    async def async_take_picture(self, height: int) -> tuple[bytes, bool]:
+    async def async_take_picture(
+        self, height: int, crop: Crop | None = None
+    ) -> tuple[bytes, bool]:
         """Return a JPEG and whether it is a filtered night picture.
 
         From the prebuffer's newest keyframe, else from Protect, else live.
 
         The stream alone needs up to 5 s until its next keyframe. In the dark
         the night picture comes first, made from seconds instead of a keyframe.
+
+        With ``crop`` that part fills the height. Only a filtered picture is
+        still whole then, just bigger: the day's detail needs all of it.
         """
+        needed = min(1600, round(height / crop.height)) if crop else height
         night = self.hooks.night
         dark = night is not None and night.dark
         if dark and (data := self.recorder.prebuffer.recent(NIGHT_SNAPSHOT_S)):
-            args = night_snapshot_args(list(TS_INPUT), height, frames=True)
+            args = night_snapshot_args(list(TS_INPUT), needed, frames=True)
             try:
                 return await self._run_image(args, data), True
             except SnapshotError as err:
@@ -705,11 +728,12 @@ class IntercomDoorbell(Camera):
                 _LOGGER.debug("No picture from Protect: %s", err)
         filtered = data is not None and dark
         if filtered:
-            args = night_snapshot_args(list(input_), height, frames=False)
+            args = night_snapshot_args(list(input_), needed, frames=False)
         elif data is not None:
-            args = snapshot_args(list(input_), height)
+            args = snapshot_args(list(input_), height, crop)
         else:
-            args = snapshot_args(input_args(self.sources.for_height(height)), height)
+            source = self.sources.for_height(needed)
+            args = snapshot_args(input_args(source), height, crop)
         return await self._run_image(args, data), filtered
 
     async def _run_image(self, args: list[str], data: bytes | None) -> bytes:
