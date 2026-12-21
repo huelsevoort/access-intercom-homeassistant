@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to UniFi Access",
+        "description": "Create an API token in the UniFi Access app under Settings > Security > Advanced > API Token. Give it these permissions: Users and groups (view), Visitors (edit), Locations (edit), Device (edit), System log (view), Webhooks (edit), Credentials (view).",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "api_token": "API token",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
+          "host": "IP address or host name of the console running UniFi Access.",
+          "port": "Port of the Access developer API, usually 12445.",
+          "api_token": "The Access API token, not a UniFi OS API key.",
+          "verify_ssl": "Leave off for the console's self-signed certificate."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect",
+      "invalid_auth": "Invalid authentication",
+      "missing_permission": "The API token lacks permissions: {missing}. Edit the token in the Access app and try again.",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "Device is already configured"
+    }
+  },
+  "exceptions": {
+    "cannot_connect": {
+      "message": "Could not reach the UniFi Access controller: {error}"
+    },
+    "invalid_auth": {
+      "message": "The UniFi Access controller rejected the API token."
+    }
+  }
+}
