@@ -32,7 +32,7 @@ dev = [
     { name = "mypy", specifier = ">=1.18" },
     { name = "pytest-homeassistant-custom-component", specifier = "==0.13.375" },
     { name = "ruff", specifier = ">=0.14" },
-    { name = "unifi-access-intercom", git = "https://github.com/huelsevoort/unifi-access-intercom?rev=b8ab113d0341e3cfe1baf1140f6e6a73fff29561" },
+    { name = "unifi-access-intercom", git = "https://github.com/huelsevoort/unifi-access-intercom?rev=c4acde318381921db04ec257c8a42df907f96c0b" },
 ]
 
 [[package]]
@@ -3252,7 +3252,7 @@ wheels = [
 [[package]]
 name = "unifi-access-intercom"
 version = "0.1.0"
-source = { git = "https://github.com/huelsevoort/unifi-access-intercom?rev=b8ab113d0341e3cfe1baf1140f6e6a73fff29561#b8ab113d0341e3cfe1baf1140f6e6a73fff29561" }
+source = { git = "https://github.com/huelsevoort/unifi-access-intercom?rev=c4acde318381921db04ec257c8a42df907f96c0b#c4acde318381921db04ec257c8a42df907f96c0b" }
 dependencies = [
     { name = "aiohttp" },
 ]

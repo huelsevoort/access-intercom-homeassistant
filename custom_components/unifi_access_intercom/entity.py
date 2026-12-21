@@ -64,3 +64,8 @@ class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator
         self._item_id = item.id
         self._attr_unique_id = f"{item.id}_{self.key}"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, item.id)})
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the controller connection is down."""
+        return super().available and self.coordinator.connected

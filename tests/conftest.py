@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from unifi_access_intercom import Topology
+from unifi_access_intercom import AccessEvent, Topology
 
 from custom_components.unifi_access_intercom.const import (
     CONF_VERIFY_SSL,
@@ -46,8 +47,63 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
     """Let HA load the integration from custom_components."""
 
 
+class FakeEventStream:
+    """Stands in for the library's ``EventStream``; tests push into it."""
+
+    def __init__(
+        self,
+        client: object,
+        on_event: Callable[[AccessEvent], None],
+        *,
+        on_connection: Callable[[bool], None] | None = None,
+    ) -> None:
+        self.client = client
+        self.on_event = on_event
+        self.on_connection = on_connection
+        self.error: BaseException | None = None
+        self.running = False
+        self.cancelled = False
+
+    async def run(self) -> None:
+        self.running = True
+        if self.error is not None:
+            raise self.error
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+    def push(self, event: AccessEvent) -> None:
+        self.on_event(event)
+
+    def set_connected(self, connected: bool) -> None:  # noqa: FBT001
+        assert self.on_connection is not None
+        self.on_connection(connected)
+
+
 @pytest.fixture
-def mock_client() -> Generator[MagicMock]:
+def mock_stream() -> Generator[list[FakeEventStream]]:
+    """Patch the integration's ``EventStream``; yields the streams created."""
+    streams: list[FakeEventStream] = []
+    error: list[BaseException] = []
+
+    def factory(*args: Any, **kwargs: Any) -> FakeEventStream:
+        stream = FakeEventStream(*args, **kwargs)
+        if error:
+            stream.error = error[0]
+        streams.append(stream)
+        return stream
+
+    with patch(
+        "custom_components.unifi_access_intercom.coordinator.EventStream",
+        side_effect=factory,
+    ):
+        yield streams
+
+
+@pytest.fixture
+def mock_client(mock_stream: list[FakeEventStream]) -> Generator[MagicMock]:
     """Replace the library client everywhere the integration creates one."""
     client = MagicMock()
     client.get_topology = AsyncMock(return_value=recorded_topology())
