@@ -83,7 +83,7 @@ async def test_select_reflects_and_sets_rule(
 
     for option, rule in (
         ("schedule", LockRuleType.RESET),
-        ("lock_now", LockRuleType.LOCK_EARLY),
+        ("lock_now", LockRuleType.LOCK_NOW),
         ("keep_lock", LockRuleType.KEEP_LOCK),
     ):
         await hass.services.async_call(

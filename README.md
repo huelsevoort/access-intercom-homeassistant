@@ -50,7 +50,7 @@ Each Door also gets an access `event` entity that fires for every access attempt
 
 ### Lock rules and emergency modes
 
-Each Door gets a *Lock rule* select: *Schedule* (back to the Door's schedule), *Keep unlocked*, *Keep locked* and *Lock now* (ends a temporary unlock early). For holding the Door unlocked for a number of minutes, use the action `unifi_access_intercom.set_lock_rule` with `rule: custom` and `interval` in minutes; the select then shows *Unlocked for a while*. The Intercom device also gets two configuration switches, *Evacuation* (unlocks every Door of the site) and *Lockdown* (locks them all), which follow changes made elsewhere at once. The lock rule is read again after every change and on reconnect.
+Each Door gets a *Lock rule* select: *Schedule* (back to the Door's schedule), *Keep unlocked*, *Keep locked* and *Lock now* (ends a temporary unlock and a running unlock schedule). For holding the Door unlocked for a number of minutes, use the action `unifi_access_intercom.set_lock_rule` with `rule: custom` and `interval` in minutes; the select then shows *Unlocked for a while*. The Intercom device also gets two configuration switches, *Evacuation* (unlocks every Door of the site) and *Lockdown* (locks them all), which follow changes made elsewhere at once. The lock rule is read again after every change and on reconnect.
 
 ## Visitors
 

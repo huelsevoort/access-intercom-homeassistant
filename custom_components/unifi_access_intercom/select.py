@@ -30,7 +30,7 @@ _RULE_BY_OPTION: Final = {
     SCHEDULE: LockRuleType.RESET,
     "keep_unlock": LockRuleType.KEEP_UNLOCK,
     "keep_lock": LockRuleType.KEEP_LOCK,
-    LOCK_NOW: LockRuleType.LOCK_EARLY,
+    LOCK_NOW: LockRuleType.LOCK_NOW,
 }
 
 

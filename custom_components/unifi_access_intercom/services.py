@@ -56,6 +56,7 @@ SETTABLE_RULES: Final = [
     LockRuleType.CUSTOM.value,
     LockRuleType.RESET.value,
     LockRuleType.LOCK_EARLY.value,
+    LockRuleType.LOCK_NOW.value,
 ]
 
 
