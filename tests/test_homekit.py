@@ -13,12 +13,13 @@ from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigSubentryDataWithId
+from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -58,6 +59,7 @@ from custom_components.unifi_access_intercom.entity import STALE_AFTER, serial_n
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
+from custom_components.unifi_access_intercom.hap.server import DoorbellServer
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
     homekit_firmware,
@@ -273,6 +275,30 @@ async def test_start_reads_no_file_on_the_event_loop(
     homekit = await setup(hass, homekit_entry(port=free_port()))
     assert SUBENTRY_ID in homekit.doorbells
     assert [path for path in opened if "pyhap" in path or DOMAIN in path] == []
+
+
+async def test_hub_that_connects_during_the_start_is_shown(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Hubs are back within the second it takes to advertise the doorbell."""
+    start = DoorbellServer.async_start
+
+    async def start_with_hub(server: DoorbellServer) -> None:
+        await start(server)
+        await server.accessory.client_verified(("192.0.2.9", 5000), uuid4())
+
+    with patch.object(DoorbellServer, "async_start", start_with_hub):
+        homekit = await setup(hass, homekit_entry(port=free_port()))
+    sensor = entity_registry.async_get_entity_id(
+        "sensor", DOMAIN, f"homekit_{SUBENTRY_ID}_last_connected"
+    )
+    assert sensor is not None
+    state = hass.states.get(sensor)
+    assert state is not None
+    assert state.state != STATE_UNKNOWN
+    assert homekit.doorbells[SUBENTRY_ID].last_controller == "192.0.2.9"
 
 
 async def test_doorbell_device_is_never_stale(
