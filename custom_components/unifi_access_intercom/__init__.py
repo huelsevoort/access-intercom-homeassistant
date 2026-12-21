@@ -65,6 +65,7 @@ async def async_setup_entry(
     coordinator = UnifiAccessIntercomCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
+    await coordinator.async_backfill_firmware()
     async_register_devices(hass, entry, coordinator.data)
 
     stale = StaleDevices(hass, entry)
