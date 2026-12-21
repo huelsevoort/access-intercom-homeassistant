@@ -141,7 +141,7 @@ Entity ids depend on your device names; look them up under Settings > Devices & 
 
 - Talkback (speaking through the Intercom) is not supported yet; it comes with the native HomeKit doorbell.
 - The Ring webhook's signature scheme (HMAC-SHA256 over timestamp and body) is not yet confirmed against a live controller. If deliveries are refused, a repair issue says so and Rings keep coming from the system log, a few seconds late.
-- Touch Pass, NFC, QR and face access are recognised by the controller's provider strings, which are only partly confirmed; unknown ones show as `other`.
+- Touch Pass (iPhone, Apple Watch) and PIN access are confirmed against a live controller; NFC card, QR and face access are recognised by assumed provider strings, and unknown ones show as `other`.
 - The PIN entry and QR code sensors only show whether the Intercom accepts them; the integration never turns access methods on or off. The QR code sensor is disabled by default.
 - Users, groups, access policies and schedules stay in the Access app.
 - One RTSPS URL per config entry: with several Intercoms, only the one with the lowest id gets the camera.
