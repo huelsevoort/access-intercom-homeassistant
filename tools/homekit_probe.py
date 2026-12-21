@@ -493,7 +493,12 @@ def build_doorbell(args: argparse.Namespace):
             feed = None
             source = rtsp_in
             if prebuffer is not None and prebuffer.running:
-                replay, queue, reach = prebuffer.subscribe(self.prebuffer_ms / 1000)
+                # Like Scrypted: replay further back and drop the first media
+                # fragment, which ffmpeg often emits broken from a TS input.
+                back_s = (
+                    self.prebuffer_ms / 1000 * (2.5 if args.skip_first_fragment else 1)
+                )
+                replay, queue, reach = prebuffer.subscribe(back_s)
                 _LOG.info("HKSV replay reaches back %.1f s", reach)
                 source = ["-f", "mpegts", "-i", "pipe:0"]
                 feed = (replay, queue)
@@ -546,8 +551,14 @@ def build_doorbell(args: argparse.Namespace):
             started = time.monotonic()
             count = 0
             try:
+                skip = bool(feed) and args.skip_first_fragment
                 async for packet in fmp4_recording_packets(proc.stdout):
                     count += 1
+                    if skip and count == 2:  # packet 1 is the init segment
+                        _LOG.info(
+                            "HKSV skipping first fragment, %d bytes", len(packet.data)
+                        )
+                        continue
                     if count <= 4:
                         _LOG.info(
                             "HKSV packet %d after %.1f s, %d bytes",
@@ -861,6 +872,11 @@ def main() -> int:
     t.add_argument("--listen-out", default="./talkback-selfcheck.wav")
     d = sub.add_parser("doorbell")
     d.add_argument("--rtsp-file", required=True, help="file holding the RTSPS URL")
+    d.add_argument(
+        "--skip-first-fragment",
+        action="store_true",
+        help="with a prebuffer, replay 2.5x further back and drop fragment 1",
+    )
     d.add_argument(
         "--doorbell-trigger",
         action="store_true",
