@@ -219,7 +219,8 @@
         "keep_lock": "Verriegelt halten",
         "custom": "Für eine Dauer entriegeln",
         "reset": "Zurück zum Zeitplan",
-        "lock_early": "Jetzt verriegeln"
+        "lock_early": "Zeitplan vorzeitig beenden",
+        "lock_now": "Jetzt verriegeln"
       }
     }
   },

@@ -219,7 +219,8 @@
         "keep_lock": "Keep locked",
         "custom": "Unlock for an interval",
         "reset": "Back to schedule",
-        "lock_early": "Lock now"
+        "lock_early": "End the schedule early",
+        "lock_now": "Lock now"
       }
     }
   },

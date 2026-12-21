@@ -15,6 +15,7 @@ set_lock_rule:
             - custom
             - reset
             - lock_early
+            - lock_now
     interval:
       selector:
         number:
