@@ -74,6 +74,7 @@ class RingFallback:
         self._poller = SystemLogPoller(coordinator.client, lookback=LOOKBACK)
         self._timer: CALLBACK_TYPE | None = None
         self._running = False
+        self._stopped = False
         self._polling = False
         self._issue: str | None = None
         self._bad_signature = False
@@ -107,6 +108,7 @@ class RingFallback:
         self._running = False
         self._cancel()
         self._set_issue(None)
+        self._stopped = True
 
     # ------------------------------------------- what the webhook reports ---
 
@@ -174,7 +176,8 @@ class RingFallback:
 
     @callback
     def _set_issue(self, key: str | None, **placeholders: str) -> None:
-        if key == self._issue:
+        # What is still under way during an unload must not leave an issue.
+        if key == self._issue or self._stopped:
             return
         if self._issue is not None:
             ir.async_delete_issue(self._hass, DOMAIN, self.issue_id)
@@ -234,6 +237,8 @@ class RingFallback:
         finally:
             self._polling = False
             self._schedule()
+        if self._stopped:
+            return
         if self.failures:
             self._coordinator.journal.add("log", "can read the system log again")
             self.failures = 0

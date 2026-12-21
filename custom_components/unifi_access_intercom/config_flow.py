@@ -56,6 +56,7 @@ from .const import (
     CONF_HOMEKIT_PORT,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
+    CONF_NIGHT_PICTURE,
     CONF_PREVIEW_CROP_CAMERA,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
@@ -423,7 +424,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:  # noqa: ARG004
-        """Microphone gain, motion detection and the preview's crop."""
+        """Microphone, motion, night picture and the preview's crop."""
         return OptionsFlow()
 
     @classmethod
@@ -467,6 +468,7 @@ OPTIONS_SCHEMA = probatio.Schema(
             ),
             probatio.Coerce(int),
         ),
+        probatio.Required(CONF_NIGHT_PICTURE, default=False): bool,
     }
 )
 

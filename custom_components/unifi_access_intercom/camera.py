@@ -15,13 +15,13 @@ from unifi_access_intercom import Device, Topology
 
 from .const import CONF_PREVIEW_CROP_CAMERA, CONF_RTSPS_URL, DOMAIN
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .crop import crop_jpeg, entry_crop
+from .crop import entry_crop
 from .entity import (
     UnifiAccessIntercomEntity,
     async_add_tracked_entities,
     site_intercom,
 )
-from .hap.crop import Crop
+from .hap.crop import Crop, crop_jpeg
 
 PARALLEL_UPDATES = 0
 

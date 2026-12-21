@@ -13,7 +13,6 @@ Home Assistant shows those empty (2026.10).
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import logging
 import secrets
@@ -32,7 +31,6 @@ from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from PIL import Image
 
 from .const import CONF_PREVIEW_CROP, CONF_PREVIEW_CROP_CAMERA, DOMAIN
 from .entity import site_intercom
@@ -73,15 +71,6 @@ def entry_crop(entry: UnifiAccessIntercomConfigEntry) -> Crop | None:
     except ValueError as err:
         _LOGGER.warning("Ignoring the stored preview crop: %s", err)
         return None
-
-
-def crop_jpeg(image: bytes, crop: Crop) -> bytes:
-    """Cut a JPEG (in an executor)."""
-    with Image.open(io.BytesIO(image)) as picture:
-        cut = picture.crop(crop.box(*picture.size))
-        out = io.BytesIO()
-        cut.save(out, "JPEG", quality=90)
-    return out.getvalue()
 
 
 @dataclass(frozen=True, slots=True)

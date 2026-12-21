@@ -158,6 +158,35 @@ async def test_homekit_picture_is_cut_from_a_big_enough_channel(
     assert doorbell.status.snapshot_sizes == {"640x360": 2}
 
 
+async def test_night_picture_is_cut_last(
+    doorbell: IntercomDoorbell,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The day's detail fits only the whole picture."""
+    whole = picture()
+    seen: list[bytes] = []
+    heights: list[str] = []
+
+    async def run(args: list[str], data: bytes | None) -> bytes:
+        heights.append(args[args.index("-vf") + 1].split(",")[0])
+        return whole
+
+    def enhance(image: bytes) -> bytes:
+        seen.append(image)
+        return image
+
+    monkeypatch.setattr(doorbell, "_run_image", run)
+    monkeypatch.setattr(doorbell.recorder.prebuffer, "recent", lambda _s: b"ts")
+    doorbell.hooks.night = MagicMock(dark=True)
+    doorbell.hooks.scene = lambda: MagicMock(ready=True, enhance=enhance)
+    doorbell.hooks.crop = lambda: Crop.from_dict(CROP)
+    assert is_green(await doorbell.async_get_snapshot({"image-height": 360}))
+    assert seen == [whole]
+    # Learning gets the whole picture at the size it asked for.
+    assert await doorbell.async_take_picture(960) == (whole, True)
+    assert heights == ["scale=-2:720", "scale=-2:960"]
+
+
 async def test_choose_on_the_page(
     hass: HomeAssistant,
     mock_client: MagicMock,

@@ -240,6 +240,24 @@ class TsPrebuffer:
         with contextlib.suppress(ValueError):
             self._replays.remove(replay)
 
+    def recent(self, back_s: float) -> bytes | None:
+        """Return at least ``back_s`` seconds up to the last complete picture.
+
+        Starts at the newest keyframe that is that old, else at the oldest.
+        """
+        now = self._clock()
+        keys = [i for i, chunk in enumerate(self._ring) if chunk.key]
+        if not keys or self._ring[-1].arrived < now - MAX_KEYFRAME_AGE_S:
+            return None
+        old = [i for i in keys if self._ring[i].arrived <= now - back_s]
+        start = old[-1] if old else keys[0]
+        data = b"".join(c.data for c in itertools.islice(self._ring, start, None))
+        # The newest picture is still arriving: leave it out.
+        pictures = [offset for offset, pid in unit_starts(data) if pid == VIDEO_PID]
+        if len(pictures) < 2:  # noqa: PLR2004 - the keyframe itself is unfinished
+            return None
+        return self._pat + self._pmt + data[: pictures[-1]]
+
     def last_keyframe(self) -> bytes | None:
         """Return PAT, PMT and exactly the newest complete keyframe.
 

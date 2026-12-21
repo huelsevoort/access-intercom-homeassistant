@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -344,6 +345,41 @@ async def test_failed_replacement_falls_back_to_the_log(
     await hass.async_block_till_done()
     assert confirmed.delete_webhook.await_count == deleted
     assert not await webhook.async_ensure()
+
+
+async def test_unload_while_talking_to_the_controller_leaves_nothing(
+    hass: HomeAssistant,
+    internal_url: None,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = config_entry.runtime_data
+    answer = asyncio.Event()
+
+    async def slow_log(**_: Any) -> list[Any]:
+        await answer.wait()
+        return [log_ring("during")]
+
+    async def slow_list() -> list[Any]:
+        await answer.wait()
+        raise UnifiAccessConnectionError
+
+    mock_client.get_system_logs.side_effect = slow_log
+    mock_client.list_webhooks.side_effect = slow_list
+    poll = asyncio.create_task(coordinator.fallback._async_poll())
+    check = asyncio.create_task(coordinator.webhook.async_ensure())
+    await asyncio.sleep(0)
+    unload = asyncio.create_task(
+        hass.config_entries.async_unload(config_entry.entry_id)
+    )
+    await asyncio.sleep(0.05)
+    answer.set()
+    assert await unload
+    await asyncio.gather(poll, check)
+    assert _translation_key(hass, config_entry) is None
 
 
 async def test_unreadable_log_is_asked_less_often(

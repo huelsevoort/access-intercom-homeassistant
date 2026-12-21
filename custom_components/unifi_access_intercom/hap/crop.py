@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Self
+
+from PIL import Image
 
 # Smaller parts would be blurry even from the high channel.
 MIN_SIZE: Final = 0.1
@@ -63,3 +66,12 @@ class Crop:
             round((self.x + self.width) * width),
             round((self.y + self.height) * height),
         )
+
+
+def crop_jpeg(image: bytes, crop: Crop) -> bytes:
+    """Cut a JPEG (in an executor)."""
+    with Image.open(io.BytesIO(image)) as picture:
+        cut = picture.crop(crop.box(*picture.size))
+        out = io.BytesIO()
+        cut.save(out, "JPEG", quality=90)
+    return out.getvalue()

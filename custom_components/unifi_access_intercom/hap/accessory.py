@@ -27,21 +27,27 @@ from pyhap.camera import (
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
-from .crop import Crop
+from .crop import Crop, crop_jpeg
 from .ffmpeg import (
     JPEG_INPUT,
+    NIGHT_HEIGHT,
+    NIGHT_HIGH_HEIGHT,
     TS_INPUT,
     Sources,
     input_args,
     live_args,
+    night_snapshot_args,
+    night_video_args,
     read_errors,
     snapshot_args,
     stop_process,
     tlv_int,
 )
 from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
+from .night import EARLY_FAILURE_S, NightView
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
+from .scene import Scene
 from .talkback import SessionOpener, TalkbackForwarder
 
 if TYPE_CHECKING:
@@ -69,9 +75,15 @@ SNAPSHOT_STALE_S: Final = 90.0
 SNAPSHOT_HEIGHTS: Final = 4
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
+# A night snapshot averages at least this much of the prebuffer.
+NIGHT_SNAPSHOT_S: Final = 2.0
+# Height of the Intercom's low channel, for small live views.
+LOW_HEIGHT: Final = 480
 # ffmpeg is restarted for a bigger channel at most this often per live view:
 # the RTP sequence numbers must not wrap (see ``live_args``).
 MAX_LIVE_RESTARTS: Final = 2
+# Never inside JPEG data, where 0xff is escaped.
+JPEG_START: Final = b"\xff\xd8"
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -113,6 +125,10 @@ class DoorbellHooks:
     fetch_image: Callable[[], Awaitable[bytes]] | None = None
     # The part of the picture that previews show; None for all of it.
     crop: Callable[[], Crop | None] = lambda: None
+    # The night picture; None while the option is off.
+    night: NightView | None = None
+    # What the camera sees by day, to sharpen night previews with.
+    scene: Callable[[], Scene | None] = lambda: None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -375,10 +391,16 @@ class IntercomDoorbell(Camera):
     async def start_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
-        """Copy the channel that fits the requested size; Opus audio."""
+        """Send the channel that fits the requested size; Opus audio.
+
+        The video is copied, or filtered while it is dark (``NightView``).
+        """
         session_id = session_info["id"]
         now = self.driver.loop.time()
-        live = LiveView(self._source_for(stream_config), dict(stream_config), now)
+        night = self.hooks.night
+        filtered = night is not None and night.claim(session_id)
+        source = self._source_for(stream_config, filtered=filtered)
+        live = LiveView(source, dict(stream_config), now, filtered=filtered)
         session_info["live"] = live
         live.rtcp = self._listen_rtcp(live)
         receiver = session_info.get("audio_backchannel")
@@ -393,8 +415,24 @@ class IntercomDoorbell(Camera):
         self._check_live_later(session_id, live)
         return True
 
-    def _source_for(self, stream_config: dict[str, Any]) -> str:
-        return self.sources.for_height(int(stream_config.get("height") or 1600))
+    def _source_for(self, stream_config: dict[str, Any], *, filtered: bool) -> str:
+        height = int(stream_config.get("height") or 1600)
+        if filtered:
+            height = min(height, NIGHT_HEIGHT)
+        return self.sources.for_height(height)
+
+    def _night_video(self, live: LiveView) -> list[str] | None:
+        """Video arguments of the night picture, None to copy the stream."""
+        if not live.filtered or self.hooks.night is None:
+            return None
+        # The video chip takes widths in steps of 32; the low channel has 360.
+        small = live.source == self.sources.low
+        big = NIGHT_HIGH_HEIGHT if live.source == self.sources.high else NIGHT_HEIGHT
+        return night_video_args(
+            live.config,
+            height=LOW_HEIGHT if small else big,
+            hardware=self.hooks.night.hardware and not small,
+        )
 
     async def _start_ffmpeg(self, session_id: UUID, live: LiveView) -> bool:
         """Start sending; the controller chose address, ports and keys."""
@@ -407,6 +445,7 @@ class IntercomDoorbell(Camera):
                 config,
                 gain_db=self.hooks.gain_db(),
                 restarts=live.restarts,
+                video=self._night_video(live),
             )
             live.process = await asyncio.create_subprocess_exec(
                 self._ffmpeg,
@@ -419,6 +458,8 @@ class IntercomDoorbell(Camera):
             _LOGGER.warning("Live view could not start: %s", err)
             self.hooks.note("Live view could not start")
             return False
+        if live.filtered:
+            channel += " (night picture)"
         _LOGGER.debug("Live view %s from the %s channel", size, channel)
         self.hooks.note(f"Live view {size} from the {channel} channel")
         self._spawn(self._watch_live(session_id, live, live.process))
@@ -462,7 +503,11 @@ class IntercomDoorbell(Camera):
     async def _watch_live(
         self, session_id: UUID, live: LiveView, proc: asyncio.subprocess.Process
     ) -> None:
-        """Free the live view when ffmpeg ends by itself, and say why it did."""
+        """Free the live view when ffmpeg ends by itself, and say why it did.
+
+        A night picture that fails right away is replaced by the copied one.
+        """
+        started = self.driver.loop.time()
         assert proc.stderr is not None  # noqa: S101 - PIPE above
         reason = await read_errors(proc.stderr)
         code = await proc.wait()
@@ -471,6 +516,19 @@ class IntercomDoorbell(Camera):
         self.status.live_failed += 1
         _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
         self.hooks.note(f"Live view ffmpeg ended ({code}): {reason}")
+        if (
+            live.filtered
+            and self.hooks.night is not None
+            and live.restarts < MAX_LIVE_RESTARTS
+            and self.driver.loop.time() - started < EARLY_FAILURE_S
+        ):
+            self.hooks.night.failed(session_id)
+            self.hooks.note("Night picture failed, going on with the normal picture")
+            live.filtered = False
+            live.source = self._source_for(live.config, filtered=False)
+            live.restarts += 1
+            if await self._start_ffmpeg(session_id, live):
+                return
         await self._end_live(session_id)
 
     async def _end_live(self, session_id: UUID) -> None:
@@ -508,7 +566,7 @@ class IntercomDoorbell(Camera):
         live: LiveView | None = session_info.get("live")
         if live is None:
             return await self.start_stream(session_info, stream_config)
-        source = self._source_for(stream_config)
+        source = self._source_for(stream_config, filtered=live.filtered)
         if (
             self.sources.rank(source) <= self.sources.rank(live.source)
             or live.restarts >= MAX_LIVE_RESTARTS
@@ -534,6 +592,8 @@ class IntercomDoorbell(Camera):
             forwarder.close()
         if (receiver := session_info.pop("audio_backchannel", None)) is not None:
             receiver.stop()
+        if self.hooks.night is not None:
+            self.hooks.night.release(session_info["id"])
         live: LiveView | None = session_info.pop("live", None)
         if live is None:
             return
@@ -620,11 +680,44 @@ class IntercomDoorbell(Camera):
             del self._images[next(iter(self._images))]
 
     async def _make_image(self, height: int) -> bytes:
-        """From the prebuffer's newest keyframe, else from Protect, else live.
-
-        The stream alone needs up to 5 s until its next keyframe.
-        """
+        """Take the chosen part; at night add the day's detail once it is known."""
         crop = self.hooks.crop()
+        image, filtered = await self.async_take_picture(height, crop)
+        if not filtered:
+            return image
+        loop = asyncio.get_running_loop()
+        scene = self.hooks.scene()
+        if scene is not None and scene.ready:
+            try:
+                image = await loop.run_in_executor(None, scene.enhance, image)
+            except Exception:
+                _LOGGER.exception("The night preview goes without the day's detail")
+        if crop is not None:
+            image = await loop.run_in_executor(None, crop_jpeg, image, crop)
+        return image
+
+    async def async_take_picture(
+        self, height: int, crop: Crop | None = None
+    ) -> tuple[bytes, bool]:
+        """Return a JPEG and whether it is a filtered night picture.
+
+        From the prebuffer's newest keyframe, else from Protect, else live.
+
+        The stream alone needs up to 5 s until its next keyframe. In the dark
+        the night picture comes first, made from seconds instead of a keyframe.
+
+        With ``crop`` that part fills the height. Only a filtered picture is
+        still whole then, just bigger: the day's detail needs all of it.
+        """
+        needed = min(1600, round(height / crop.height)) if crop else height
+        night = self.hooks.night
+        dark = night is not None and night.dark
+        if dark and (data := self.recorder.prebuffer.recent(NIGHT_SNAPSHOT_S)):
+            args = night_snapshot_args(list(TS_INPUT), needed, frames=True)
+            try:
+                return await self._run_image(args, data), True
+            except SnapshotError as err:
+                _LOGGER.debug("No night picture from the video buffer: %s", err)
         data = self.recorder.prebuffer.last_keyframe()
         input_ = TS_INPUT
         if data is None and self.hooks.fetch_image is not None:
@@ -633,13 +726,18 @@ class IntercomDoorbell(Camera):
                 input_ = JPEG_INPUT
             except Exception as err:  # noqa: BLE001 - the stream has one too
                 _LOGGER.debug("No picture from Protect: %s", err)
-        if data is not None:
+        filtered = data is not None and dark
+        if filtered:
+            args = night_snapshot_args(list(input_), needed, frames=False)
+        elif data is not None:
             args = snapshot_args(list(input_), height, crop)
         else:
-            # The part alone must fill the height.
-            needed = round(height / crop.height) if crop else height
             source = self.sources.for_height(needed)
             args = snapshot_args(input_args(source), height, crop)
+        return await self._run_image(args, data), filtered
+
+    async def _run_image(self, args: list[str], data: bytes | None) -> bytes:
+        """Run ffmpeg for a picture; of several JPEGs the last one counts."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._ffmpeg,
@@ -662,7 +760,7 @@ class IntercomDoorbell(Camera):
         if not image:
             msg = f"ffmpeg made none ({proc.returncode})"
             raise SnapshotError(msg)
-        return image
+        return image[image.rfind(JPEG_START) :]
 
     # --------------------------------------------------------------- stop ---
 
