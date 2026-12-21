@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from unifi_access_intercom import UnifiAccessClient
 
 from .const import CONF_VERIFY_SSL
-from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .entity import async_register_devices
+from .coordinator import (
+    UnifiAccessIntercomConfigEntry,
+    UnifiAccessIntercomCoordinator,
+    call_targets_signal,
+)
+from .entity import async_register_devices, async_sync_call_target_devices
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
@@ -35,6 +40,14 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     async_register_devices(hass, entry, coordinator.data)
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass,
+            call_targets_signal(entry),
+            callback(lambda: async_sync_call_target_devices(hass, entry)),
+        )
+    )
+    await coordinator.async_backfill_call_target_names()
     entry.async_create_background_task(
         hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
     )
