@@ -17,7 +17,7 @@ The flow tells you whether the console is unreachable, the token is invalid, or 
 
 ## Connection
 
-The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed.
+The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename or a move pushed by the controller also triggers one read. If the controller refuses the token on the WebSocket, live updates stop, the entities stay unavailable and an error is logged; reload the integration after fixing the token.
 
 ## Development
 

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from datetime import timedelta
+from typing import Final
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
@@ -13,6 +16,7 @@ from unifi_access_intercom import (
     AccessEvent,
     DeviceUpdate,
     EventStream,
+    LocationUpdate,
     Topology,
     UnifiAccessAuthenticationError,
     UnifiAccessClient,
@@ -24,15 +28,21 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__package__)
 
+# Only while a Topology read fails; a good read turns polling off again.
+RESYNC_RETRY_INTERVAL: Final = timedelta(seconds=30)
+# Pause before restarting the event stream after an unexpected error.
+STREAM_RESTART_DELAY: Final = 60
+
 type UnifiAccessIntercomConfigEntry = ConfigEntry[UnifiAccessIntercomCoordinator]
 
 
 class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     """Own the client and keep the Access chain Topology current.
 
-    The Topology is read once at setup and again after every reconnect, to
-    catch changes missed while away; in between, the WebSocket pushes
-    changes. There is no polling.
+    The Topology is read at setup, after every reconnect (to catch what was
+    missed) and when a pushed update hints at a structural change; in
+    between, the WebSocket pushes online changes. There is no polling,
+    except a retry while a Topology read fails.
     """
 
     config_entry: UnifiAccessIntercomConfigEntry
@@ -50,49 +60,108 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.client = client
         # The first refresh proves the controller is reachable.
         self.connected = True
+        # Online changes pushed while a Topology read is in flight.
+        self._pushed_during_read: dict[str, bool] | None = None
         self._stream = EventStream(
             client, self._handle_event, on_connection=self._handle_connection
         )
 
     async def _async_update_data(self) -> Topology:
+        self._pushed_during_read = {}
         try:
-            return await self.client.get_topology()
+            topology = await self.client.get_topology()
         except UnifiAccessAuthenticationError as err:
             raise ConfigEntryError(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
             ) from err
         except UnifiAccessError as err:
+            self.update_interval = RESYNC_RETRY_INTERVAL
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="cannot_connect",
                 translation_placeholders={"error": str(err)},
             ) from err
+        finally:
+            pushed, self._pushed_during_read = self._pushed_during_read, None
+        self.update_interval = None
+        # A push is newer than the snapshot that was read alongside it.
+        for device_id, is_online in pushed.items():
+            topology = topology.with_online(device_id, is_online=is_online)
+        return topology
 
     async def async_run_event_stream(self) -> None:
-        """Run the WebSocket until unload; a rejected token reloads the entry.
+        """Run the WebSocket until unload.
 
-        The reload then fails setup with the same error the REST call gives.
+        A rejected token stops it, leaving the entities unavailable; an
+        unexpected error restarts it after a pause.
         """
-        try:
-            await self._stream.run()
-        except (UnifiAccessAuthenticationError, UnifiAccessPermissionError) as err:
-            _LOGGER.error(  # noqa: TRY400 - the reason is all the user needs
-                "UniFi Access at %s rejected the API token on the event stream: %s",
-                self.config_entry.data[CONF_HOST],
-                err,
-            )
-            self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+        while True:
+            try:
+                await self._stream.run()
+            except (UnifiAccessAuthenticationError, UnifiAccessPermissionError) as err:
+                self._handle_connection(False)  # noqa: FBT003
+                _LOGGER.error(  # noqa: TRY400 - the reason is all the user needs
+                    "UniFi Access at %s rejected the API token on the event "
+                    "stream, live updates stopped: %s",
+                    self.config_entry.data[CONF_HOST],
+                    err,
+                )
+                return
+            except Exception:
+                self._handle_connection(False)  # noqa: FBT003
+                _LOGGER.exception("Event stream failed, restarting")
+                await asyncio.sleep(STREAM_RESTART_DELAY)
 
     @callback
     def _handle_event(self, event: AccessEvent) -> None:
-        if (
-            isinstance(event, DeviceUpdate)
-            and event.device_id is not None
-            and event.is_online is not None
+        if isinstance(event, DeviceUpdate):
+            self._handle_device_update(event)
+        elif isinstance(event, LocationUpdate):
+            door = next((d for d in self.data.doors if d.id == event.location_id), None)
+            if door and event.location_name not in {None, door.name}:
+                self._request_resync()
+
+    @callback
+    def _handle_device_update(self, event: DeviceUpdate) -> None:
+        if event.device_id is None:
+            return
+        topology = self.data
+        device = next(
+            (
+                d
+                for d in (
+                    *topology.intercoms,
+                    *topology.viewers,
+                    *topology.hubs,
+                    *topology.unknown_devices,
+                )
+                if d.id == event.device_id
+            ),
+            None,
+        )
+        if device is None or any(
+            pushed is not None and pushed != known
+            for pushed, known in (
+                (event.device_name, device.name),
+                (event.alias, device.alias),
+                (event.location_id, device.location_id),
+            )
         ):
-            topology = self.data.with_online(event.device_id, is_online=event.is_online)
-            if topology is not self.data:
-                self.async_set_updated_data(topology)
+            # A new device, a rename or a move: read the whole Topology.
+            self._request_resync()
+        if event.is_online is None:
+            return
+        if self._pushed_during_read is not None:
+            self._pushed_during_read[event.device_id] = event.is_online
+        updated = topology.with_online(event.device_id, is_online=event.is_online)
+        if updated is not topology:
+            self.async_set_updated_data(updated)
+
+    @callback
+    def _request_resync(self) -> None:
+        self.config_entry.async_create_background_task(
+            self.hass, self.async_request_refresh(), "unifi_access_intercom resync"
+        )
 
     @callback
     def _handle_connection(self, connected: bool) -> None:  # noqa: FBT001

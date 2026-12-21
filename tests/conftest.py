@@ -63,11 +63,13 @@ class FakeEventStream:
         self.error: BaseException | None = None
         self.running = False
         self.cancelled = False
+        self.runs = 0
 
     async def run(self) -> None:
-        self.running = True
+        self.runs += 1
         if self.error is not None:
             raise self.error
+        self.running = True
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -82,16 +84,20 @@ class FakeEventStream:
         self.on_connection(connected)
 
 
+class StreamList(list[FakeEventStream]):
+    """The streams created; ``error`` makes each new one fail on ``run``."""
+
+    error: BaseException | None = None
+
+
 @pytest.fixture
-def mock_stream() -> Generator[list[FakeEventStream]]:
+def mock_stream() -> Generator[StreamList]:
     """Patch the integration's ``EventStream``; yields the streams created."""
-    streams: list[FakeEventStream] = []
-    error: list[BaseException] = []
+    streams = StreamList()
 
     def factory(*args: Any, **kwargs: Any) -> FakeEventStream:
         stream = FakeEventStream(*args, **kwargs)
-        if error:
-            stream.error = error[0]
+        stream.error = streams.error
         streams.append(stream)
         return stream
 
@@ -103,7 +109,7 @@ def mock_stream() -> Generator[list[FakeEventStream]]:
 
 
 @pytest.fixture
-def mock_client(mock_stream: list[FakeEventStream]) -> Generator[MagicMock]:
+def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     """Replace the library client everywhere the integration creates one."""
     client = MagicMock()
     client.get_topology = AsyncMock(return_value=recorded_topology())
