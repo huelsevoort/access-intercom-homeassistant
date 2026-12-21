@@ -31,6 +31,8 @@ known-first-party = ["custom_components"]
 known-third-party = ["homeassistant", "unifi_access_intercom"]
 
 [tool.ruff.lint.per-file-ignores]
+# Dev-only live probes: CLI scripts that shell out to ffmpeg and print setup codes.
+"tools/**" = ["ANN", "ARG002", "C901", "D", "FBT001", "INP001", "PLC0415", "PLR2004", "S310", "S311", "S603", "S607", "T201"]
 "tests/**" = ["ARG001", "ANN401", "PLR0913", "PLR0917", "D", "PLR2004", "S101", "SLF001"]
 
 [tool.mypy]

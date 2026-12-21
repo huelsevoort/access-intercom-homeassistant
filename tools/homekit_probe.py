@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import random
-import shlex
 import signal
 import socket
 import ssl
@@ -61,9 +61,12 @@ def open_talkback_session(console: str, key_file: str, camera_id: str) -> dict:
         session = json.loads(resp.read())
     target = urlsplit(session["url"])
     _LOG.info(
-        "talkback session: scheme=%s host=%s port=%s codec=%s rate=%s (path/query redacted)",
-        target.scheme, target.hostname, target.port,
-        session.get("codec"), session.get("samplingRate"),
+        "talkback session: scheme=%s host=%s port=%s codec=%s rate=%s (path redacted)",
+        target.scheme,
+        target.hostname,
+        target.port,
+        session.get("codec"),
+        session.get("samplingRate"),
     )
     return session
 
@@ -88,11 +91,32 @@ def cmd_tone(args: argparse.Namespace) -> int:
         # --encode-rate 24000 mimics what iOS sends (Opus 24 kHz), i.e. the
         # passthrough path; RTP for Opus always runs on a 48 kHz clock.
         cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "warning", *sources,
-            "-filter_complex", filt, "-map", "[a]",
-            "-c:a", "libopus", "-application", "voip", "-ac", "1",
-            "-ar", str(args.encode_rate), "-b:a", "32k", "-frame_duration", "20",
-            "-payload_type", "111", "-f", "rtp", url,
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            *sources,
+            "-filter_complex",
+            filt,
+            "-map",
+            "[a]",
+            "-c:a",
+            "libopus",
+            "-application",
+            "voip",
+            "-ac",
+            "1",
+            "-ar",
+            str(args.encode_rate),
+            "-b:a",
+            "32k",
+            "-frame_duration",
+            "20",
+            "-payload_type",
+            "111",
+            "-f",
+            "rtp",
+            url,
         ]
         listen = None
         if args.listen_rtsp_file:
@@ -100,19 +124,40 @@ def cmd_tone(args: argparse.Namespace) -> int:
             # microphone while the tone plays (echo cancelling may hide it).
             wav = Path(args.listen_out).expanduser()
             listen = subprocess.Popen(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                 "-rtsp_transport", "tcp", "-tls_verify", "0",
-                 "-i", _read_secret(args.listen_rtsp_file), "-map", "0:a:0",
-                 "-t", "15", "-ac", "1", "-ar", "16000", str(wav)]
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-tls_verify",
+                    "0",
+                    "-i",
+                    _read_secret(args.listen_rtsp_file),
+                    "-map",
+                    "0:a:0",
+                    "-t",
+                    "15",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    str(wav),
+                ]
             )
             time.sleep(3)
         _LOG.info("sending tone + speech, Opus encoded at %s Hz", args.encode_rate)
         started = time.time()
-        rc = subprocess.run(cmd).returncode
+        rc = subprocess.run(cmd, check=False).returncode
         _LOG.info("sent in %.1f s, rc=%s", time.time() - started, rc)
         if listen:
             listen.wait(timeout=30)
-            _LOG.info("Intercom mic recording: %s (tone starts ~3 s in, 880 Hz, 1.5 s)", args.listen_out)
+            _LOG.info(
+                "Intercom mic recording: %s (tone starts ~3 s in, 880 Hz, 1.5 s)",
+                args.listen_out,
+            )
         return rc
 
 
@@ -138,7 +183,8 @@ class TalkbackForwarder:
         )
         target = urlsplit(session["url"])
         if target.scheme not in ("rtp", "udp"):
-            raise RuntimeError(f"unsupported talkback scheme {target.scheme!r}")
+            msg = f"unsupported talkback scheme {target.scheme!r}"
+            raise RuntimeError(msg)
         self._target = (target.hostname, target.port)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
@@ -164,13 +210,12 @@ class TalkbackForwarder:
 def build_doorbell(args: argparse.Namespace):
     from pyhap.accessory_driver import AccessoryDriver
     from pyhap.camera import (
-        Camera,
         VIDEO_CODEC_PARAM_LEVEL_TYPES,
         VIDEO_CODEC_PARAM_PROFILE_ID_TYPES,
+        Camera,
     )
     from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
     from pyhap.hds_recording import fmp4_recording_packets
-    from pyhap import hksv_recording
 
     rtsp = _read_secret(args.rtsp_file)
     rtsp_in = ["-rtsp_transport", "tcp", "-tls_verify", "0", "-i", rtsp]
@@ -189,11 +234,14 @@ def build_doorbell(args: argparse.Namespace):
             )
             v = selected.video
             _LOG.info(
-                "HKSV recording requested: %sx%s@%s, iframe %s ms, fragment %s ms, mode=%s",
-                v.attributes[0].width, v.attributes[0].height,
-                v.attributes[0].frame_rate, v.iframe_interval_ms,
+                "HKSV recording: %sx%s@%s, iframe %s ms, fragment %s ms, mode=%s",
+                v.attributes[0].width,
+                v.attributes[0].height,
+                v.attributes[0].frame_rate,
+                v.iframe_interval_ms,
                 selected.general.media_containers[0].fragment_length_ms
-                if hasattr(selected, "general") else "?",
+                if hasattr(selected, "general")
+                else "?",
                 args.record_mode,
             )
             if args.record_mode == "copy":
@@ -201,17 +249,50 @@ def build_doorbell(args: argparse.Namespace):
             else:
                 fps = v.attributes[0].frame_rate
                 video = [
-                    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                    "-bf", "0", "-pix_fmt", "yuv420p", "-r", str(fps),
-                    "-g", str(int(fps * v.iframe_interval_ms / 1000)),
-                    "-sc_threshold", "0", "-b:v", f"{v.bitrate_kbps}k",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-tune",
+                    "zerolatency",
+                    "-bf",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-r",
+                    str(fps),
+                    "-g",
+                    str(int(fps * v.iframe_interval_ms / 1000)),
+                    "-sc_threshold",
+                    "0",
+                    "-b:v",
+                    f"{v.bitrate_kbps}k",
                 ]
             cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "warning", *rtsp_in,
-                "-map", "0:v:0", *video, "-map", "0:a:0",
-                "-c:a", "aac", "-profile:a", "aac_low", "-ac", "1", "-ar", str(rate),
-                "-b:a", "32k", "-f", "mp4",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                *rtsp_in,
+                "-map",
+                "0:v:0",
+                *video,
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "aac",
+                "-profile:a",
+                "aac_low",
+                "-ac",
+                "1",
+                "-ar",
+                str(rate),
+                "-b:a",
+                "32k",
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof+skip_trailer",
                 "-",
             ]
             proc = await asyncio.create_subprocess_exec(
@@ -225,7 +306,9 @@ def build_doorbell(args: argparse.Namespace):
                     if count <= 4:
                         _LOG.info(
                             "HKSV packet %d after %.1f s, %d bytes",
-                            count, time.monotonic() - started, len(packet.data),
+                            count,
+                            time.monotonic() - started,
+                            len(packet.data),
                         )
                     yield packet
             finally:
@@ -259,11 +342,17 @@ def build_doorbell(args: argparse.Namespace):
 
         def _lock_set(self, value: int) -> None:
             # Mock: log only. The real integration calls Access unlock here.
-            _LOG.warning("LOCK: Home app asked for target state %s (mock, nothing opened)", value)
+            _LOG.warning(
+                "LOCK: Home app asked for target state %s (mock, nothing opened)", value
+            )
             self.lock_current.set_value(value)
             if value == 0:
                 self.driver.loop.call_later(
-                    5, lambda: (self.lock_target.set_value(1), self.lock_current.set_value(1))
+                    5,
+                    lambda: (
+                        self.lock_target.set_value(1),
+                        self.lock_current.set_value(1),
+                    ),
                 )
 
         def ring(self) -> None:
@@ -279,10 +368,25 @@ def build_doorbell(args: argparse.Namespace):
 
         def get_snapshot(self, image_size):
             out = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", *rtsp_in,
-                 "-frames:v", "1", "-vf", f"scale=-2:{image_size['image-height']}",
-                 "-f", "image2", "-c:v", "mjpeg", "-"],
-                capture_output=True, timeout=15,
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    *rtsp_in,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale=-2:{image_size['image-height']}",
+                    "-f",
+                    "image2",
+                    "-c:v",
+                    "mjpeg",
+                    "-",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=15,
             )
             _LOG.info("snapshot %s bytes", len(out.stdout))
             return out.stdout
@@ -291,31 +395,76 @@ def build_doorbell(args: argparse.Namespace):
             c = stream_config
             _LOG.info(
                 "LIVE start: %sx%s@%s, audio %s %s kHz, packet %s ms",
-                c["width"], c["height"], c["fps"], c.get("a_codec"),
-                c.get("a_sample_rate"), c.get("a_packet_time"),
+                c["width"],
+                c["height"],
+                c["fps"],
+                c.get("a_codec"),
+                c.get("a_sample_rate"),
+                c.get("a_packet_time"),
             )
             srtp = "AES_CM_128_HMAC_SHA1_80"
             cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "warning", *rtsp_in,
-                "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "dump_extra",
-                "-payload_type", str(c.get("v_payload_type", 99)), "-ssrc", str(c["v_ssrc"]),
-                "-f", "rtp", "-srtp_out_suite", srtp, "-srtp_out_params", c["v_srtp_key"],
-                f"srtp://{c['address']}:{c['v_port']}?rtcpport={c['v_port']}"
-                f"&localrtcpport={c['v_port']}&pkt_size={c.get('v_max_mtu', 1378)}",
-                "-map", "0:a:0", "-c:a", "libopus", "-application", "lowdelay",
-                "-ac", "1", "-ar", str(int(c.get("a_sample_rate", 24)) * 1000),
-                "-b:a", f"{c.get('a_max_bitrate', 24)}k",
-                "-frame_duration", str(c.get("a_packet_time", 20)),
-                "-payload_type", str(c.get("a_payload_type", 110)), "-ssrc", str(c["a_ssrc"]),
-                "-f", "rtp", "-srtp_out_suite", srtp, "-srtp_out_params", c["a_srtp_key"],
-                f"srtp://{c['address']}:{c['a_port']}?rtcpport={c['a_port']}"
-                f"&localrtcpport={c['a_port']}&pkt_size=188",
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                *rtsp_in,
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-bsf:v",
+                "dump_extra",
+                "-payload_type",
+                str(c.get("v_payload_type", 99)),
+                "-ssrc",
+                str(c["v_ssrc"]),
+                "-f",
+                "rtp",
+                "-srtp_out_suite",
+                srtp,
+                "-srtp_out_params",
+                c["v_srtp_key"],
+                (
+                    f"srtp://{c['address']}:{c['v_port']}?rtcpport={c['v_port']}"
+                    f"&localrtcpport={c['v_port']}&pkt_size={c.get('v_max_mtu', 1378)}"
+                ),
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "libopus",
+                "-application",
+                "lowdelay",
+                "-ac",
+                "1",
+                "-ar",
+                str(int(c.get("a_sample_rate", 24)) * 1000),
+                "-b:a",
+                f"{c.get('a_max_bitrate', 24)}k",
+                "-frame_duration",
+                str(c.get("a_packet_time", 20)),
+                "-payload_type",
+                str(c.get("a_payload_type", 110)),
+                "-ssrc",
+                str(c["a_ssrc"]),
+                "-f",
+                "rtp",
+                "-srtp_out_suite",
+                srtp,
+                "-srtp_out_params",
+                c["a_srtp_key"],
+                (
+                    f"srtp://{c['address']}:{c['a_port']}?rtcpport={c['a_port']}"
+                    f"&localrtcpport={c['a_port']}&pkt_size=188"
+                ),
             ]
             session_info["process"] = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
             )
             if args.talkback_forward:
-                self._talkback = TalkbackForwarder(args, int(c.get("a_packet_time", 20)))
+                self._talkback = TalkbackForwarder(
+                    args, int(c.get("a_packet_time", 20))
+                )
             return True
 
         async def stop_stream(self, session_info):
@@ -353,18 +502,30 @@ def build_doorbell(args: argparse.Namespace):
                 ],
             },
             "resolutions": [
-                [1200, 1600, 30], [1080, 1440, 30], [720, 960, 30],
-                [1920, 1080, 30], [1280, 720, 30], [640, 360, 30], [320, 240, 15],
+                [1200, 1600, 30],
+                [1080, 1440, 30],
+                [720, 960, 30],
+                [1920, 1080, 30],
+                [1280, 720, 30],
+                [640, 360, 30],
+                [320, 240, 15],
             ],
         },
-        "audio": {"codecs": [{"type": "OPUS", "samplerate": 24}, {"type": "OPUS", "samplerate": 16}]},
+        "audio": {
+            "codecs": [
+                {"type": "OPUS", "samplerate": 24},
+                {"type": "OPUS", "samplerate": 16},
+            ]
+        },
         "srtp": True,
         "address": args.address,
         "talkback": True,
         "recording": {"delegate": Recorder()},
     }
     state = Path(args.state).expanduser()
-    driver = AccessoryDriver(port=args.port, persist_file=str(state), address=args.address)
+    driver = AccessoryDriver(
+        port=args.port, persist_file=str(state), address=args.address
+    )
     acc = ProbeDoorbell(options, driver, args.name)
     driver.add_accessory(acc)
     return driver, acc
@@ -372,27 +533,34 @@ def build_doorbell(args: argparse.Namespace):
 
 def cmd_doorbell(args: argparse.Namespace) -> int:
     driver, acc = build_doorbell(args)
-    print(f"Setup code: {driver.state.pincode.decode()}  (pid {os.getpid()})", flush=True)
-    try:
+    print(
+        f"Setup code: {driver.state.pincode.decode()}  (pid {os.getpid()})", flush=True
+    )
+    with contextlib.suppress(Exception):
         print(acc.xhm_uri(), flush=True)
-    except Exception:  # noqa: BLE001
-        pass
     signal.signal(signal.SIGUSR1, lambda *_: driver.loop.call_soon_threadsafe(acc.ring))
     driver.start()
     return 0
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--console", default=DEFAULT_CONSOLE)
     p.add_argument("--key-file", default=DEFAULT_KEY_FILE)
     p.add_argument("--camera-id", default=DEFAULT_CAMERA_ID)
     sub = p.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("tone")
-    t.add_argument("--encode-rate", type=int, default=48000, choices=(16000, 24000, 48000))
+    t.add_argument(
+        "--encode-rate", type=int, default=48000, choices=(16000, 24000, 48000)
+    )
     t.add_argument("--text", default="Test der Gegensprechanlage. Eins, zwei, drei.")
     t.add_argument("--voice", default="Anna")
-    t.add_argument("--listen-rtsp-file", help="file holding the RTSPS URL; records the Intercom mic meanwhile")
+    t.add_argument(
+        "--listen-rtsp-file",
+        help="file holding the RTSPS URL; records the Intercom mic meanwhile",
+    )
     t.add_argument("--listen-out", default="./talkback-selfcheck.wav")
     d = sub.add_parser("doorbell")
     d.add_argument("--rtsp-file", required=True, help="file holding the RTSPS URL")
