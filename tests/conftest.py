@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Generator
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from custom_components.unifi_access_intercom.const import (
     DEFAULT_PORT,
     DOMAIN,
 )
+from custom_components.unifi_access_intercom.discovery import Console
 
 FIXTURES = Path(__file__).parent / "fixtures"
 HOST = "192.0.2.10"
@@ -244,6 +246,51 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     ):
         client.factory = factory
         yield client
+
+
+@dataclass
+class FakeNetwork:
+    """The consoles on the network, as the config flow sees them."""
+
+    gateway: Console | None = None
+    scan: list[Console] = field(default_factory=list)
+    consoles: dict[str, Console] = field(default_factory=dict)
+    scans: int = 0
+
+    def add(self, host: str, mac: str | None = None, name: str | None = None) -> None:
+        self.consoles[host] = Console(host, mac, name)
+
+
+@pytest.fixture(autouse=True)
+def network() -> Generator[FakeNetwork]:
+    """Keep the config flow off the real network; the router runs Access."""
+    fake = FakeNetwork(gateway=Console("192.0.2.254", name="Router"))
+
+    async def gateway(hass: HomeAssistant) -> Console | None:
+        return fake.gateway
+
+    async def scan(hass: HomeAssistant) -> list[Console]:
+        fake.scans += 1
+        return fake.scan
+
+    async def console_at(hass: HomeAssistant, host: str) -> Console | None:
+        return fake.consoles.get(host)
+
+    async def identify(hass: HomeAssistant, host: str) -> Console:
+        return fake.consoles.get(host, Console(host))
+
+    async def has_access(hass: HomeAssistant, host: str) -> bool:
+        return host in fake.consoles
+
+    with patch.multiple(
+        "custom_components.unifi_access_intercom.config_flow",
+        async_gateway_console=gateway,
+        async_scan=scan,
+        async_console_at=console_at,
+        async_identify=identify,
+        async_has_access=has_access,
+    ):
+        yield fake
 
 
 @pytest.fixture

@@ -1,5 +1,6 @@
 {
   "config": {
+    "flow_title": "{name} ({host})",
     "step": {
       "user": {
         "title": "Mit UniFi Access verbinden",
@@ -11,8 +12,20 @@
           "verify_ssl": "SSL-Zertifikat überprüfen"
         },
         "data_description": {
-          "host": "IP-Adresse oder Hostname der Konsole, auf der UniFi Access läuft.",
+          "host": "IP-Adresse oder Hostname der Konsole, auf der UniFi Access läuft. Im Netzwerk gefundene Konsolen stehen zur Auswahl, jede andere Adresse lässt sich eintippen.",
           "port": "Port der Access-Developer-API, meist 12445.",
+          "api_token": "Das Access-API-Token, kein UniFi-OS-API-Schlüssel.",
+          "verify_ssl": "Für das selbstsignierte Zertifikat der Konsole ausgeschaltet lassen."
+        }
+      },
+      "discovery_confirm": {
+        "title": "Mit {name} verbinden",
+        "description": "UniFi Access wurde auf {name} ({host}) gefunden. Erstelle in der UniFi-Access-App unter Einstellungen > Sicherheit > Erweitert > API-Token ein API-Token mit diesen Berechtigungen: Benutzer und Gruppen (Ansehen), Besucher (Bearbeiten), Standorte (Bearbeiten), Gerät (Bearbeiten), Systemprotokoll (Ansehen), Webhooks (Bearbeiten), Zugangsdaten (Ansehen).",
+        "data": {
+          "api_token": "API-Token",
+          "verify_ssl": "SSL-Zertifikat überprüfen"
+        },
+        "data_description": {
           "api_token": "Das Access-API-Token, kein UniFi-OS-API-Schlüssel.",
           "verify_ssl": "Für das selbstsignierte Zertifikat der Konsole ausgeschaltet lassen."
         }
@@ -73,7 +86,12 @@
     "abort": {
       "already_configured": "Gerät ist bereits konfiguriert",
       "reconfigure_successful": "Die Neukonfiguration war erfolgreich",
-      "reauth_successful": "Die erneute Authentifizierung war erfolgreich"
+      "reauth_successful": "Die erneute Authentifizierung war erfolgreich",
+      "no_access": "Unter dieser Adresse läuft kein UniFi Access.",
+      "already_in_progress": "Die Einrichtung läuft bereits"
+    },
+    "progress": {
+      "search": "Dein Netzwerk wird nach UniFi-Konsolen durchsucht. Das dauert etwa 10 Sekunden."
     }
   },
   "entity": {

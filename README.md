@@ -22,11 +22,11 @@ Add this repository as a custom repository of type *Integration* in HACS, instal
 ## Setup
 
 1. In the UniFi Access app, open Settings > Security > Advanced > API Token and create a token with these permissions: Users and groups (view), Visitors (edit), Locations (edit), Device (edit), System log (view), Webhooks (edit), Credentials (view).
-2. In Home Assistant, enter the console's IP address, port `12445` and the token. Leave *Verify SSL certificate* off unless the console has a trusted certificate.
+2. Home Assistant finds the console by itself: pick the discovered **UniFi Access Intercom** under Settings > Devices & services and enter the token. If you add the integration by hand, the console it finds is already selected; you can also type any address (port `12445`). Leave *Verify SSL certificate* off unless the console has a trusted certificate.
 
 The flow tells you whether the console is unreachable, the token is invalid, or the token lacks a permission (and which one).
 
-3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration. Reconfigure also changes host, port and certificate verification (for example after the console got a new address); devices, entities and automations stay.
+3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration. Reconfigure also changes host, port and certificate verification (a console that got a new IP address is usually followed automatically); devices, entities and automations stay.
 
 Without a URL you still get an image entity with the latest Door thumbnail. It refreshes as soon as the controller pushes a new picture for the Door over the WebSocket.
 
@@ -173,7 +173,7 @@ Entity ids depend on your device names; look them up under Settings > Devices & 
 - The PIN entry and QR code sensors only show whether the Intercom accepts them; the integration never turns access methods on or off. The QR code sensor is disabled by default.
 - Users, groups, access policies and schedules stay in the Access app.
 - One RTSPS URL per config entry: with several Intercoms, only the one with the lowest id gets the camera.
-- The developer API has no discovery, so the console's address is entered by hand.
+- The console is found when it is Home Assistant's router (in any VLAN) or in a network Home Assistant is part of. A separate console behind a router, or one whose port `12445` a firewall blocks, has to be entered by its address.
 
 ## Troubleshooting
 

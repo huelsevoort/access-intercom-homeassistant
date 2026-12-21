@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
+from ipaddress import ip_address
 from typing import Any, override
 
 import probatio
@@ -36,10 +37,13 @@ from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
+from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 from unifi_access_intercom import (
     Topology,
     UnifiAccessAuthenticationError,
@@ -70,25 +74,55 @@ from .const import (
     SUBENTRY_HOMEKIT,
 )
 from .crop import CropSession, async_close_session, async_open_session
+from .discovery import (
+    Console,
+    async_console_at,
+    async_gateway_console,
+    async_has_access,
+    async_identify,
+    async_scan,
+)
 from .protect import ProtectAuthError, ProtectClient, ProtectError
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_USER_SCHEMA = probatio.Schema(
+STEP_DISCOVERY_SCHEMA = probatio.Schema(
     {
-        probatio.Required(CONF_HOST): TextSelector(),
-        probatio.Required(CONF_PORT, default=DEFAULT_PORT): probatio.All(
-            NumberSelector(
-                NumberSelectorConfig(min=1, max=65535, mode=NumberSelectorMode.BOX)
-            ),
-            probatio.Coerce(int),
-        ),
         probatio.Required(CONF_API_TOKEN): TextSelector(
             TextSelectorConfig(type=TextSelectorType.PASSWORD)
         ),
         probatio.Required(CONF_VERIFY_SSL, default=DEFAULT_VERIFY_SSL): bool,
     }
 )
+
+
+def user_schema(consoles: list[Console]) -> probatio.Schema:
+    """Build the connection form; consoles found can be picked as the host."""
+    host: SelectSelector | TextSelector = TextSelector()
+    if consoles:
+        host = SelectSelector(
+            SelectSelectorConfig(
+                options=[
+                    SelectOptionDict(value=c.host, label=f"{c.label} ({c.host})")
+                    for c in consoles
+                ],
+                custom_value=True,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        )
+    return probatio.Schema(
+        {
+            probatio.Required(CONF_HOST): host,
+            probatio.Required(CONF_PORT, default=DEFAULT_PORT): probatio.All(
+                NumberSelector(
+                    NumberSelectorConfig(min=1, max=65535, mode=NumberSelectorMode.BOX)
+                ),
+                probatio.Coerce(int),
+            ),
+            **STEP_DISCOVERY_SCHEMA.schema,
+        }
+    )
+
 
 STEP_REAUTH_SCHEMA = probatio.Schema(
     {
@@ -219,6 +253,11 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         """Hold the connection data until the camera step finishes."""
         self._data: dict[str, Any] = {}
         self._title = ""
+        self._consoles: list[Console] = []
+        self._searched = False
+        self._placeholders: dict[str, str] = {}
+        self._search: asyncio.Task[list[Console]] | None = None
+        self._discovered: Console | None = None
 
     async def _async_test(
         self, host: str, port: int, token: str, *, verify_ssl: bool
@@ -252,36 +291,184 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         return topology, {}, {}
 
+    async def _async_known_entry(self, console: Console) -> ConfigEntry | None:
+        """Return the entry of this console, whichever address it uses.
+
+        Entries from before discovery are keyed on their host. They move to the
+        console's MAC here, so a later change of address can be followed.
+        """
+        for entry in self._async_current_entries(include_ignore=False):
+            host = entry.data[CONF_HOST]
+            known = host == console.host or entry.unique_id == console.unique_id
+            if not known and console.mac and entry.unique_id == host:
+                known = (await async_identify(self.hass, host)).mac == console.mac
+            if known:
+                if console.mac and entry.unique_id == host:
+                    self.hass.config_entries.async_update_entry(
+                        entry, unique_id=console.mac
+                    )
+                return entry
+        return None
+
+    async def _async_follow(self, entry: ConfigEntry, console: Console) -> None:
+        """Move an entry to the console's new address.
+
+        A console has an address in every VLAN, so the configured one is only
+        replaced once Access no longer answers there. Host names stay: DNS
+        follows the console by itself.
+        """
+        old = entry.data[CONF_HOST]
+        if old == console.host or entry.data[CONF_PORT] != DEFAULT_PORT:
+            return
+        try:
+            ip_address(old)
+        except ValueError:
+            return
+        if await async_has_access(self.hass, old):
+            return
+        data = {**entry.data, CONF_HOST: console.host}
+        if (stream := entry.data.get(CONF_RTSPS_URL)) and URL(stream).host == old:
+            data[CONF_RTSPS_URL] = str(URL(stream).with_host(console.host))
+        _LOGGER.info("UniFi Access moved from %s to %s", old, console.host)
+        self.hass.config_entries.async_update_entry(entry, data=data)
+        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    async def async_step_ssdp(
+        self, discovery_info: SsdpServiceInfo
+    ) -> ConfigFlowResult:
+        """Handle a console that announced itself over SSDP."""
+        host = URL(discovery_info.ssdp_location or "").host
+        if not host:
+            return self.async_abort(reason="no_access")
+        return await self._async_discovered(host)
+
+    async def async_step_dhcp(
+        self, discovery_info: DhcpServiceInfo
+    ) -> ConfigFlowResult:
+        """Handle a Ubiquiti device seen on the network."""
+        return await self._async_discovered(discovery_info.ip)
+
+    async def _async_discovered(self, host: str) -> ConfigFlowResult:
+        """Offer the console at or behind an address if it is new."""
+        # One device triggers several flows at once; only the first goes on.
+        await self.async_set_unique_id(host)
+        # An access point, camera or the Intercom itself gives away the console
+        # too: it is mostly their router.
+        console = await async_console_at(
+            self.hass, host
+        ) or await async_gateway_console(self.hass)
+        if console is None:
+            return self.async_abort(reason="no_access")
+        if entry := await self._async_known_entry(console):
+            await self._async_follow(entry, console)
+            return self.async_abort(reason="already_configured")
+        await self.async_set_unique_id(console.unique_id)
+        self._abort_if_unique_id_configured()
+        self._discovered = console
+        self.context["title_placeholders"] = {
+            "name": console.label,
+            "host": console.host,
+        }
+        return await self.async_step_discovery_confirm()
+
+    async def _async_connect(self, data: dict[str, Any]) -> dict[str, str]:
+        """Test the connection and keep it for the camera step."""
+        host = data[CONF_HOST]
+        topology, errors, self._placeholders = await self._async_test(
+            host,
+            data[CONF_PORT],
+            data[CONF_API_TOKEN],
+            verify_ssl=data[CONF_VERIFY_SSL],
+        )
+        if topology is not None:
+            self._title = (
+                topology.intercoms[0].display_name if topology.intercoms else host
+            )
+            self._data = data
+        return errors
+
+    async def async_step_discovery_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the token of a discovered console."""
+        console = self._discovered
+        assert console is not None  # noqa: S101
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors = await self._async_connect(
+                {CONF_HOST: console.host, CONF_PORT: DEFAULT_PORT, **user_input}
+            )
+            if not errors:
+                return await self.async_step_camera()
+        return self.async_show_form(
+            step_id="discovery_confirm",
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_DISCOVERY_SCHEMA, user_input
+            ),
+            errors=errors,
+            description_placeholders={
+                "name": console.label,
+                "host": console.host,
+                **self._placeholders,
+            },
+        )
+
+    async def _async_new(self, consoles: list[Console]) -> list[Console]:
+        """Leave out the consoles that are set up already."""
+        return [c for c in consoles if await self._async_known_entry(c) is None]
+
+    async def async_step_search(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Show progress while the network is searched."""
+        if self._search is None:
+            self._search = self.hass.async_create_task(
+                async_scan(self.hass), eager_start=False
+            )
+        if not self._search.done():
+            return self.async_show_progress(
+                step_id="search",
+                progress_action="search",
+                progress_task=self._search,
+            )
+        self._consoles = await self._async_new(self._search.result())
+        return self.async_show_progress_done(next_step_id="user")
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Ask for host, port, token and TLS verification, then test them."""
+        if not self._searched:
+            self._searched = True
+            gateway = await async_gateway_console(self.hass)
+            self._consoles = await self._async_new([gateway] if gateway else [])
+            if not self._consoles:
+                return await self.async_step_search()
         errors: dict[str, str] = {}
-        placeholders: dict[str, str] = {}
         if user_input is not None:
             host = user_input[CONF_HOST].strip().lower()
-            # The developer API exposes no controller id, so the host is the id.
-            await self.async_set_unique_id(host)
-            self._abort_if_unique_id_configured()
-            topology, errors, placeholders = await self._async_test(
-                host,
-                user_input[CONF_PORT],
-                user_input[CONF_API_TOKEN],
-                verify_ssl=user_input[CONF_VERIFY_SSL],
-            )
-            if topology is not None:
-                self._title = (
-                    topology.intercoms[0].display_name if topology.intercoms else host
+            self._async_abort_entries_match({CONF_HOST: host})
+            errors = await self._async_connect({**user_input, CONF_HOST: host})
+            if not errors:
+                console = await async_identify(self.hass, host)
+                if await self._async_known_entry(console):
+                    return self.async_abort(reason="already_configured")
+                await self.async_set_unique_id(
+                    console.unique_id, raise_on_progress=False
                 )
-                self._data = {**user_input, CONF_HOST: host}
+                self._abort_if_unique_id_configured()
                 return await self.async_step_camera()
+        suggested = user_input
+        if suggested is None and self._consoles:
+            suggested = {CONF_HOST: self._consoles[0].host}
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(
-                STEP_USER_SCHEMA, user_input
+                user_schema(self._consoles), suggested
             ),
             errors=errors,
-            description_placeholders=placeholders or None,
+            description_placeholders=self._placeholders or None,
         )
 
     async def async_step_camera(
@@ -362,9 +549,8 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         placeholders: dict[str, str] = {}
         if user_input is not None:
             host = user_input[CONF_HOST].strip().lower()
-            if host != entry.unique_id:
-                await self.async_set_unique_id(host)
-                self._abort_if_unique_id_configured()
+            if host != entry.data[CONF_HOST]:
+                self._async_abort_entries_match({CONF_HOST: host})
             topology, errors, placeholders = await self._async_test(
                 host,
                 user_input[CONF_PORT],
@@ -372,6 +558,13 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                 verify_ssl=user_input[CONF_VERIFY_SSL],
             )
             if topology is not None:
+                unique_id = (await async_identify(self.hass, host)).unique_id
+                if unique_id == entry.data[CONF_HOST]:
+                    # Same host, no MAC this time: keep the one known before.
+                    unique_id = entry.unique_id or host
+                if unique_id != entry.unique_id:
+                    await self.async_set_unique_id(unique_id)
+                    self._abort_if_unique_id_configured()
                 try:
                     camera = await self._camera_data(user_input)
                     protect = await self._protect_data(
@@ -392,7 +585,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                     }
                     return self.async_update_reload_and_abort(
                         entry,
-                        unique_id=host,
+                        unique_id=unique_id,
                         data={
                             **data,
                             CONF_HOST: host,
