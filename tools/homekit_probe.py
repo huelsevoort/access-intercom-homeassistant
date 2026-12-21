@@ -861,6 +861,11 @@ def main() -> int:
     t.add_argument("--listen-out", default="./talkback-selfcheck.wav")
     d = sub.add_parser("doorbell")
     d.add_argument("--rtsp-file", required=True, help="file holding the RTSPS URL")
+    d.add_argument(
+        "--doorbell-trigger",
+        action="store_true",
+        help="advertise the HKSV doorbell event trigger",
+    )
     d.add_argument("--address", required=True, help="this machine's LAN IPv4")
     d.add_argument("--port", type=int, default=21199)
     d.add_argument("--name", default="Klingel Test")
