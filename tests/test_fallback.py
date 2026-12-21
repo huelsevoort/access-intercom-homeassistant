@@ -219,7 +219,7 @@ async def test_log_ring_after_webhook_ring_fires_once(
     assert not config_entry.runtime_data.async_handle_log_ring(ring)
     fallback = config_entry.runtime_data.fallback
     assert fallback is not None
-    fallback._handle_ring(ring)
+    fallback._handle_ring(ring, recent=True)
     other = parse_ring_log(log_ring("other", B, "2 Entry B"))
     assert config_entry.runtime_data.async_handle_log_ring(other)
     await hass.async_block_till_done()

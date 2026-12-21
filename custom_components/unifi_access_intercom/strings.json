@@ -217,7 +217,7 @@
   "issues": {
     "webhook_failed": {
       "title": "Rings arrive late: webhook not registered",
-      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit), then reload the integration."
+      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit). The integration keeps trying, and this notice goes away by itself once it worked."
     },
     "webhook_unreachable": {
       "title": "Rings arrive late: controller cannot reach Home Assistant",
@@ -225,7 +225,7 @@
     },
     "webhook_signature": {
       "title": "Rings arrive late: webhook signature rejected",
-      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nReload the integration to register the webhook again. If this notice comes back, please open an issue: the controller may sign deliveries differently than expected."
+      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nThe integration has registered the webhook again to get a fresh key, and this notice goes away by itself once a delivery is accepted. If it comes back with the next Ring, please open an issue: the controller may sign deliveries differently than expected."
     },
     "homekit_no_camera": {
       "title": "HomeKit doorbells need the Intercom's camera",

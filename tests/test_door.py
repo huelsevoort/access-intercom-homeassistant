@@ -17,7 +17,7 @@ from unifi_access_intercom import AccessEvent, UnifiAccessConnectionError, parse
 
 from custom_components.unifi_access_intercom.const import DOMAIN
 
-from .conftest import DOOR_ID, StreamList
+from .conftest import DOOR_ID, StreamList, pass_time
 
 
 def frame(name: str, data: dict[str, Any]) -> AccessEvent:
@@ -137,7 +137,7 @@ async def test_unavailable_while_disconnected(
 ) -> None:
     (stream,) = mock_stream
     stream.set_connected(False)
-    await hass.async_block_till_done()
+    await pass_time(hass, 11)
     lock = hass.states.get(_entity_id(entity_registry, "lock", "lock"))
     assert lock is not None
     assert lock.state == STATE_UNAVAILABLE

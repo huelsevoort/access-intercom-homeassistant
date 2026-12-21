@@ -217,7 +217,7 @@
   "issues": {
     "webhook_failed": {
       "title": "Klingeln kommt verspätet: Webhook nicht registriert",
-      "description": "Die Integration konnte ihren Webhook auf dem UniFi-Access-Controller {host} nicht registrieren ({error}). Klingeln kommt trotzdem an, aber aus dem Systemprotokoll des Controllers, einige Sekunden später.\n\nPrüfe, ob Home Assistant eine interne URL hat, die der Controller erreicht (Einstellungen > System > Netzwerk), und ob das API-Token Webhooks (bearbeiten) darf. Lade die Integration danach neu."
+      "description": "Die Integration konnte ihren Webhook auf dem UniFi-Access-Controller {host} nicht registrieren ({error}). Klingeln kommt trotzdem an, aber aus dem Systemprotokoll des Controllers, einige Sekunden später.\n\nPrüfe, ob Home Assistant eine interne URL hat, die der Controller erreicht (Einstellungen > System > Netzwerk), und ob das API-Token Webhooks (bearbeiten) darf. Die Integration versucht es weiter, und der Hinweis verschwindet von selbst, sobald es klappt."
     },
     "webhook_unreachable": {
       "title": "Klingeln kommt verspätet: Controller erreicht Home Assistant nicht",
@@ -225,7 +225,7 @@
     },
     "webhook_signature": {
       "title": "Klingeln kommt verspätet: Webhook-Signatur abgelehnt",
-      "description": "Der Controller {host} stellt Webhooks zu, aber ihre Signatur stimmte nicht. Sie wurden abgelehnt, und Klingeln kam stattdessen einige Sekunden später aus dem Systemprotokoll.\n\nLade die Integration neu, um den Webhook neu zu registrieren. Kommt der Hinweis wieder, eröffne bitte ein Issue: Der Controller signiert dann vermutlich anders als erwartet."
+      "description": "Der Controller {host} stellt Webhooks zu, aber ihre Signatur stimmte nicht. Sie wurden abgelehnt, und Klingeln kam stattdessen einige Sekunden später aus dem Systemprotokoll.\n\nDie Integration hat den Webhook neu registriert, um einen frischen Schlüssel zu bekommen. Der Hinweis verschwindet von selbst, sobald eine Zustellung angenommen wird. Kommt er beim nächsten Klingeln wieder, eröffne bitte ein Issue: Der Controller signiert dann vermutlich anders als erwartet."
     },
     "homekit_no_camera": {
       "title": "HomeKit-Klingeln brauchen die Kamera der Intercom",

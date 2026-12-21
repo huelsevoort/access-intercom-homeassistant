@@ -9,12 +9,15 @@ repeats (a source may report the same Ring twice), and sends one
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 from unifi_access_intercom import RingOutcome
 
 from .const import DOMAIN
@@ -26,7 +29,7 @@ if TYPE_CHECKING:
 MAX_TRACKED: Final = 64
 # A log Ring this soon after a webhook Ring of the same Call target is the
 # same Ring seen twice (the log trails the webhook by 2-9 s).
-DUPLICATE_WINDOW: Final = 30.0
+DUPLICATE_WINDOW: Final = timedelta(seconds=30)
 
 
 class RingEventType(StrEnum):
@@ -72,6 +75,15 @@ _OUTCOME_EVENTS: Final = {
 }
 
 
+@dataclass(slots=True)
+class _Tracked:
+    """A Ring that was fired, when it happened and whether it ended."""
+
+    event: RingEvent
+    at: datetime
+    ended: bool = False
+
+
 class RingTracker:
     """Turn Ring starts and outcomes into events, each once."""
 
@@ -79,38 +91,50 @@ class RingTracker:
         """Track nothing yet."""
         self._hass = hass
         self._signal = ring_signal(entry)
-        self._rings: OrderedDict[str, RingEvent] = OrderedDict()
-        self._ended: set[str] = set()
-        self._last_ring: dict[tuple[str | None, str | None], float] = {}
+        self._rings: OrderedDict[str, _Tracked] = OrderedDict()
+
+    def is_known(self, event: RingEvent, at: datetime) -> bool:
+        """Whether this Ring was fired already, under this or another request id.
+
+        The log knows no request ids, so there the same Call target (at the
+        same Intercom) ringing within ``DUPLICATE_WINDOW`` is the same Ring.
+        """
+        return event.request_id in self._rings or any(
+            (ring.event.intercom_id, ring.event.call_target_id)
+            == (event.intercom_id, event.call_target_id)
+            for ring in self._near(at)
+        )
+
+    def rang_near(self, at: datetime) -> bool:
+        """Whether any Ring was fired within ``DUPLICATE_WINDOW`` of a time."""
+        return any(True for _ in self._near(at))
+
+    def _near(self, at: datetime) -> Iterator[_Tracked]:
+        """Rings around a time; the controller's clock, not ours, on both sides."""
+        return (r for r in self._rings.values() if abs(r.at - at) < DUPLICATE_WINDOW)
 
     @callback
-    def async_ring(self, event: RingEvent, *, from_log: bool = False) -> bool:
-        """Fire a Ring unless it was seen; return whether it fired.
-
-        A Ring from the log is also skipped when the same Call target (at
-        the same Intercom) rang within ``DUPLICATE_WINDOW`` seconds.
-        """
+    def async_ring(self, event: RingEvent, at: datetime | None = None) -> bool:
+        """Fire a Ring unless its request id was seen; return whether it fired."""
         if event.request_id in self._rings:
             return False
-        key = (event.intercom_id, event.call_target_id)
-        now = self._hass.loop.time()
-        last = self._last_ring.get(key)
-        if from_log and last is not None and now - last < DUPLICATE_WINDOW:
-            return False
-        self._last_ring[key] = now
-        self._rings[event.request_id] = event
+        self._rings[event.request_id] = _Tracked(event, at or dt_util.utcnow())
         while len(self._rings) > MAX_TRACKED:
-            old, _ = self._rings.popitem(last=False)
-            self._ended.discard(old)
+            self._rings.popitem(last=False)
         async_dispatcher_send(self._hass, self._signal, event)
         return True
 
-    def last_open_ring(self, intercom_id: str | None) -> str | None:
-        """Return the newest Ring at an Intercom without an outcome yet."""
+    def last_open_ring(
+        self, intercom_id: str | None, before: datetime | None = None
+    ) -> str | None:
+        """Return the newest Ring at an Intercom without an outcome yet.
+
+        ``before`` is when the outcome was logged: a later Ring is not meant.
+        """
         for request_id, ring in reversed(self._rings.items()):
-            if request_id in self._ended:
+            if ring.ended or (before is not None and ring.at > before):
                 continue
-            if intercom_id is None or ring.intercom_id in {None, intercom_id}:
+            if intercom_id is None or ring.event.intercom_id in {None, intercom_id}:
                 return request_id
         return None
 
@@ -122,19 +146,10 @@ class RingTracker:
         """
         ring = self._rings.get(request_id)
         event_type = _OUTCOME_EVENTS.get(outcome)
-        if ring is None or event_type is None or request_id in self._ended:
+        if ring is None or event_type is None or ring.ended:
             return False
-        self._ended.add(request_id)
+        ring.ended = True
         async_dispatcher_send(
-            self._hass,
-            self._signal,
-            RingEvent(
-                type=event_type,
-                intercom_id=ring.intercom_id,
-                request_id=request_id,
-                call_target_id=ring.call_target_id,
-                call_target_name=ring.call_target_name,
-                capture_path=ring.capture_path,
-            ),
+            self._hass, self._signal, replace(ring.event, type=event_type)
         )
         return True
