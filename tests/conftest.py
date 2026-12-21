@@ -95,6 +95,11 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
     """Let HA load the integration from custom_components."""
 
 
+@pytest.fixture(autouse=True)
+def auto_mock_zeroconf(mock_async_zeroconf: MagicMock) -> None:
+    """Zeroconf is a dependency (HomeKit doorbells advertise through it)."""
+
+
 class FakeEventStream:
     """Stands in for the library's ``EventStream``; tests push into it."""
 

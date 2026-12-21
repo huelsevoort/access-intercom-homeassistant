@@ -1,0 +1,88 @@
+"""The few Protect Integration API calls the HomeKit doorbell needs.
+
+Authenticated with a UniFi OS API key (``X-API-KEY``), optional: without it
+there is no Talkback, and live view and motion detection use the one RTSPS
+URL the owner entered. The Intercom is found in Protect by its MAC, which
+is also its Access device id.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Final
+from urllib.parse import urlsplit
+
+import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
+
+API_PATH: Final = "/proxy/protect/integration/v1"
+TIMEOUT: Final = aiohttp.ClientTimeout(total=10)
+TALKBACK_SCHEMES: Final = frozenset({"rtp", "udp"})
+
+
+class ProtectError(Exception):
+    """A Protect call failed."""
+
+
+class ProtectAuthError(ProtectError):
+    """Protect rejected the API key."""
+
+
+def normalize_mac(value: str) -> str:
+    """``AA:BB:..`` or ``aabb..`` to ``AABB..``."""
+    return value.replace(":", "").replace("-", "").upper()
+
+
+class ProtectClient:
+    """Read the Intercom's camera and open Talkback sessions."""
+
+    def __init__(self, session: aiohttp.ClientSession, host: str, api_key: str) -> None:
+        """Talk to the console at ``host`` (port 443)."""
+        self._session = session
+        self._base = f"https://{host}{API_PATH}"
+        self._headers = {"X-API-KEY": api_key, "Accept": "application/json"}
+
+    async def _request(self, method: str, path: str) -> Any:  # noqa: ANN401
+        try:
+            async with self._session.request(
+                method, f"{self._base}{path}", headers=self._headers, timeout=TIMEOUT
+            ) as resp:
+                if resp.status in (401, 403):
+                    msg = f"HTTP {resp.status}"
+                    raise ProtectAuthError(msg)
+                if resp.status >= 400:  # noqa: PLR2004
+                    msg = f"HTTP {resp.status}"
+                    raise ProtectError(msg)
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise ProtectError(str(err) or type(err).__name__) from err
+
+    async def find_camera(self, mac: str) -> str | None:
+        """Return the Protect camera id of the device with this MAC."""
+        cameras = await self._request("GET", "/cameras")
+        wanted = normalize_mac(mac)
+        for camera in cameras if isinstance(cameras, list) else []:
+            if normalize_mac(str(camera.get("mac") or "")) == wanted:
+                return str(camera["id"])
+        return None
+
+    async def rtsps_streams(self, camera_id: str) -> dict[str, str]:
+        """Return the RTSPS URLs Protect has on, by channel (high/medium/low)."""
+        data = await self._request("GET", f"/cameras/{camera_id}/rtsps-stream")
+        if not isinstance(data, dict):
+            return {}
+        return {
+            channel: url
+            for channel in ("high", "medium", "low")
+            if isinstance(url := data.get(channel), str) and url
+        }
+
+    async def talkback(self, camera_id: str) -> tuple[str, int]:
+        """Open a talkback session; return where to send Opus RTP to."""
+        data = await self._request("POST", f"/cameras/{camera_id}/talkback-session")
+        target = urlsplit(str(data.get("url") or ""))
+        if target.scheme not in TALKBACK_SCHEMES or not target.hostname:
+            msg = f"unexpected talkback target scheme {target.scheme!r}"
+            raise ProtectError(msg)
+        return target.hostname, target.port or 0

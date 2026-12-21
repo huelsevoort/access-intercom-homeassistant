@@ -20,7 +20,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_RTSPS_URL, CONF_WEBHOOK_ID
+from .const import CONF_PROTECT_API_KEY, CONF_RTSPS_URL, CONF_WEBHOOK_ID
 from .coordinator import UnifiAccessIntercomConfigEntry
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ REDACTED = "**REDACTED**"
 TO_REDACT = {
     CONF_API_TOKEN,
     CONF_HOST,
+    CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     CONF_WEBHOOK_ID,
     "alias",
@@ -136,6 +137,9 @@ async def async_get_config_entry_diagnostics(
             pseudo(device_id): dict(methods.enabled)
             for device_id, methods in coordinator.access_methods.items()
         },
+        "homekit": (
+            coordinator.homekit.as_diagnostics() if coordinator.homekit else None
+        ),
     }
     return {
         "entry": async_redact_data(entry.as_dict(), TO_REDACT),

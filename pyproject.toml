@@ -8,6 +8,10 @@ dependencies = []
 [dependency-groups]
 dev = [
     "av==19.0.0",
+    # Floor of manifest.json; core's HomeKit Bridge pins the same on 2027.1.
+    "HAP-python==6.0.1",
+    "PyQRCode==1.2.1",
+    "base36==0.1.1",
     "mypy>=1.18",
     "numpy==2.3.2",
     "pytest-homeassistant-custom-component==0.13.375",
@@ -31,7 +35,7 @@ known-first-party = ["custom_components"]
 known-third-party = ["homeassistant", "unifi_access_intercom"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["ARG001", "ANN401", "PLR0913", "PLR0917", "D", "PLR2004", "S101", "SLF001"]
+"tests/**" = ["ARG001", "ANN401", "ASYNC240", "FBT003", "PLR0913", "PLR0917", "D", "PLR2004", "S101", "SLF001"]
 
 [tool.mypy]
 strict = true
@@ -47,6 +51,15 @@ addopts = "--cov=custom_components.unifi_access_intercom --cov-branch --cov-repo
 [[tool.mypy.overrides]]
 module = ["homeassistant.*"]
 implicit_reexport = true
+
+[[tool.mypy.overrides]]
+# HA's aiohttp test mocker is untyped.
+module = ["tests.test_homekit", "tests.test_homekit_flow"]
+disallow_untyped_calls = false
+
+[[tool.mypy.overrides]]
+module = ["pyhap.*", "pyqrcode"]
+follow_untyped_imports = true
 
 [[tool.mypy.overrides]]
 module = ["pytest_homeassistant_custom_component.*"]

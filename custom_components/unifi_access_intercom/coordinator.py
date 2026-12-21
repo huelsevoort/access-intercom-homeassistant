@@ -46,6 +46,7 @@ from .rings import RingEvent, RingEventType, RingTracker
 
 if TYPE_CHECKING:
     from .fallback import RingFallback
+    from .homekit import HomeKitDoorbells
     from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__package__)
@@ -128,6 +129,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.access_methods: dict[str, AccessMethods] = {}
         self.webhook: RingWebhook | None = None
         self.fallback: RingFallback | None = None
+        self.homekit: HomeKitDoorbells | None = None
         self.site_intercom_id: str | None = None
         # Firmware by device id, from the log at setup and then from events.
         self.firmware: dict[str, str] = {}
