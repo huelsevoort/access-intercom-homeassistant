@@ -443,7 +443,7 @@ class HomeKitDoorbells:
                 "answers",
                 err,
             )
-        self._note(f"Protect API failed: {err}")
+        self._note(f"Protect API failed: {err.kind}")
         self.protect_error = type(err).__name__
         self._protect_failures += 1
         if (

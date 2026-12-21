@@ -11,11 +11,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
-import re
 from dataclasses import dataclass
 from typing import Final
 
 from .crop import Crop
+from .redact import redact
 
 SRTP_SUITE: Final = "AES_CM_128_HMAC_SHA1_80"
 # RTSPS from Protect: certificate names only unifi.local, TCP for reliability.
@@ -52,14 +52,6 @@ RECORDING_SAMPLE_RATES: Final = {
     4: 44100,
     5: 48000,
 }
-
-
-_URL = re.compile(r"\b(rtsps?|srtp)://[^\s'\"]+")
-
-
-def redact(text: str) -> str:
-    """Take stream URLs out of a text: they hold the key to the video."""
-    return _URL.sub(r"\1://...", text)
 
 
 def tlv_int(value: object, default: int) -> int:
