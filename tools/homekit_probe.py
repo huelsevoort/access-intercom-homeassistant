@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import contextlib
 import json
 import logging
@@ -216,6 +217,150 @@ class TalkbackForwarder:
         self._sock = None
 
 
+TS_PACKET = 188
+
+
+class TsPrebuffer:
+    """Keep the last seconds of the Intercom stream as MPEG-TS, keyframe-indexed.
+
+    ffmpeg copies RTSPS to MPEG-TS on stdout (video PID 0x100, audio 0x101).
+    The ring holds (time, chunk, starts_keyframe); PAT/PMT are cached and put
+    in front of every replay so a consumer can start at any keyframe.
+    """
+
+    def __init__(self, rtsp_in: list[str], keep_s: float) -> None:
+        self._rtsp_in = rtsp_in
+        self._keep_s = keep_s
+        self._ring: collections.deque[tuple[float, bytes, bool]] = collections.deque()
+        self._pat = b""
+        self._pmt = b""
+        self._pmt_pid = -1
+        self._subscribers: list[asyncio.Queue[bytes | None]] = []
+        self._proc: asyncio.subprocess.Process | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(self) -> None:
+        if self.running:
+            return
+        self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def stop(self) -> None:
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        self._task = None
+        self._ring.clear()
+
+    async def _run(self) -> None:
+        delay = 1.0
+        while True:
+            self._proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *self._rtsp_in,
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c",
+                "copy",
+                "-f",
+                "mpegts",
+                "-pat_period",
+                "0.5",
+                "-",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            _LOG.info("prebuffer: pulling the stream (keep %.0f s)", self._keep_s)
+            try:
+                await self._read(self._proc.stdout)
+            finally:
+                if self._proc.returncode is None:
+                    self._proc.terminate()
+                    await self._proc.wait()
+            _LOG.warning("prebuffer: stream ended, reopening in %.0f s", delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+    async def _read(self, reader: asyncio.StreamReader) -> None:
+        chunk = bytearray()
+        chunk_key = False
+        while True:
+            try:
+                pkt = await reader.readexactly(TS_PACKET)
+            except asyncio.IncompleteReadError:
+                return
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            pusi = bool(pkt[1] & 0x40)
+            if pid == 0:
+                self._pat = pkt
+                # PAT: pointer, table header, first program's PMT PID
+                off = 5 + pkt[4]
+                self._pmt_pid = ((pkt[off + 10] & 0x1F) << 8) | pkt[off + 11]
+                continue
+            if pid == self._pmt_pid:
+                self._pmt = pkt
+                continue
+            key = (
+                pid == 0x100
+                and pusi
+                and bool(pkt[3] & 0x20)
+                and pkt[4] > 0
+                and bool(pkt[5] & 0x40)  # random_access_indicator
+            )
+            if key or (pid == 0x100 and pusi and len(chunk) > 64 * TS_PACKET):
+                self._push(bytes(chunk), chunk_key)
+                chunk = bytearray()
+                chunk_key = key
+            chunk += pkt
+
+    def _push(self, data: bytes, key: bool) -> None:
+        if not data:
+            return
+        now = time.monotonic()
+        self._ring.append((now, data, key))
+        while self._ring and now - self._ring[0][0] > self._keep_s:
+            self._ring.popleft()
+        for q in self._subscribers:
+            q.put_nowait(data)
+
+    def subscribe(
+        self, back_s: float
+    ) -> tuple[bytes, asyncio.Queue[bytes | None], float]:
+        """Replay from the keyframe at or before ``now - back_s``, then follow live.
+
+        Returns the replay (headers + buffered chunks), a queue of live chunks
+        and how many seconds the replay actually reaches back.
+        """
+        now = time.monotonic()
+        start = None
+        for i, (t, _data, key) in enumerate(self._ring):
+            if key and (t <= now - back_s or start is None):
+                start = i
+        replay = bytearray(self._pat + self._pmt)
+        reach = 0.0
+        if start is not None:
+            items = list(self._ring)[start:]
+            reach = now - items[0][0]
+            for _t, data, _key in items:
+                replay += data
+        q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._subscribers.append(q)
+        return bytes(replay), q, reach
+
+    def unsubscribe(self, q: asyncio.Queue[bytes | None]) -> None:
+        with contextlib.suppress(ValueError):
+            self._subscribers.remove(q)
+
+
 def build_doorbell(args: argparse.Namespace):
     from pyhap.accessory_driver import AccessoryDriver
     from pyhap.camera import (
@@ -229,13 +374,21 @@ def build_doorbell(args: argparse.Namespace):
     rtsp = _read_secret(args.rtsp_file)
     rtsp_in = ["-rtsp_transport", "tcp", "-tls_verify", "0", "-i", rtsp]
 
-    class Recorder:
-        """HKSV producer: copied video, AAC audio, no prebuffer (probe)."""
+    prebuffer = (
+        TsPrebuffer(rtsp_in, keep_s=args.prebuffer_ms / 1000 + 7)
+        if args.prebuffer_ms
+        else None
+    )
 
-        prebuffer_ms = 0
+    class Recorder:
+        """HKSV producer: copied video, AAC audio, optional H.264 prebuffer."""
+
+        prebuffer_ms = args.prebuffer_ms
 
         async def set_armed(self, armed: bool) -> None:
             _LOG.info("HKSV %s by the hub", "armed" if armed else "disarmed")
+            if prebuffer is not None:
+                await (prebuffer.start() if armed else prebuffer.stop())
 
         async def record(self, selected, audio: bool):
             rate = {0: 8000, 1: 16000, 2: 24000, 3: 32000, 4: 44100, 5: 48000}.get(
@@ -277,12 +430,19 @@ def build_doorbell(args: argparse.Namespace):
                     "-b:v",
                     f"{v.bitrate_kbps}k",
                 ]
+            feed = None
+            source = rtsp_in
+            if prebuffer is not None and prebuffer.running:
+                replay, queue, reach = prebuffer.subscribe(self.prebuffer_ms / 1000)
+                _LOG.info("HKSV replay reaches back %.1f s", reach)
+                source = ["-f", "mpegts", "-i", "pipe:0"]
+                feed = (replay, queue)
             cmd = [
                 "ffmpeg",
                 "-hide_banner",
                 "-loglevel",
                 "warning",
-                *rtsp_in,
+                *source,
                 "-map",
                 "0:v:0",
                 *video,
@@ -305,8 +465,24 @@ def build_doorbell(args: argparse.Namespace):
                 "-",
             ]
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                *cmd,
+                stdin=asyncio.subprocess.PIPE if feed else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
             )
+            feeder = None
+            if feed:
+
+                async def _feed(replay: bytes, queue: asyncio.Queue) -> None:
+                    try:
+                        proc.stdin.write(replay)
+                        while (data := await queue.get()) is not None:
+                            proc.stdin.write(data)
+                            await proc.stdin.drain()
+                    except OSError:  # broken pipe when ffmpeg ends
+                        pass
+
+                feeder = asyncio.get_running_loop().create_task(_feed(*feed))
             started = time.monotonic()
             count = 0
             try:
@@ -322,6 +498,10 @@ def build_doorbell(args: argparse.Namespace):
                     yield packet
             finally:
                 _LOG.info("HKSV recording ended after %d packets", count)
+                if feed:
+                    prebuffer.unsubscribe(feed[1])
+                if feeder:
+                    feeder.cancel()
                 if proc.returncode is None:
                     proc.terminate()
                     await proc.wait()
@@ -615,6 +795,9 @@ def main() -> int:
     d.add_argument("--name", default="Klingel Test")
     d.add_argument("--state", default="~/.config/access-intercom/homekit-probe.state")
     d.add_argument("--record-mode", choices=("copy", "transcode"), default="copy")
+    d.add_argument(
+        "--prebuffer-ms", type=int, default=0, help="HKSV prebuffer, e.g. 4000"
+    )
     d.add_argument("--talkback-forward", action="store_true")
     d.add_argument("--no-lock", action="store_true")
     args = p.parse_args()
