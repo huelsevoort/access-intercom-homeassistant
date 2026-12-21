@@ -1,0 +1,98 @@
+"""The latest Door thumbnail, shown on the Intercom."""
+
+from __future__ import annotations
+
+from typing import override
+
+from homeassistant.components.image import Image, ImageEntity
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
+from unifi_access_intercom import Door, UnifiAccessError
+
+from .const import DOMAIN
+from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
+from .entity import UnifiAccessIntercomEntity, access_chain_doors
+
+PARALLEL_UPDATES = 1
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: UnifiAccessIntercomConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Add a thumbnail per Door an Intercom releases."""
+    coordinator = entry.runtime_data
+    topology = coordinator.data
+    entities = []
+    for door in access_chain_doors(topology):
+        intercom = topology.intercom_of(door)
+        assert intercom is not None  # noqa: S101 - filtered by access_chain_doors
+        entities.append(DoorThumbnail(hass, coordinator, intercom.id, door))
+    async_add_entities(entities)
+
+
+class DoorThumbnail(UnifiAccessIntercomEntity, ImageEntity):
+    """The picture Access took at the Door's last activity.
+
+    Lives on the Intercom device (whose camera took it). It follows the
+    Topology: a new ``thumbnail_path`` means a new picture.
+    """
+
+    _attr_content_type = "image/jpeg"
+    _attr_translation_key = "door_thumbnail"
+    key = "thumbnail"
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        coordinator: UnifiAccessIntercomCoordinator,
+        intercom_id: str,
+        door: Door,
+    ) -> None:
+        """Key on the Door, attach to the Intercom."""
+        super().__init__(coordinator, door)
+        ImageEntity.__init__(self, hass)
+        self._door_id = door.id
+        self._attr_device_info = {"identifiers": {(DOMAIN, intercom_id)}}
+        self._attr_translation_placeholders = {"door": door.name}
+        self._path: str | None = None
+        self._take(door)
+
+    def _take(self, door: Door) -> None:
+        """Adopt the Door's thumbnail if it is a new one."""
+        if door.thumbnail_path == self._path:
+            return
+        self._path = door.thumbnail_path
+        self._cached_image = None
+        self._attr_image_last_updated = (
+            (door.thumbnail_updated_at or dt_util.utcnow()) if self._path else None
+        )
+
+    @callback
+    @override
+    def _handle_coordinator_update(self) -> None:
+        doors = self.coordinator.data.doors
+        if door := next((d for d in doors if d.id == self._door_id), None):
+            self._take(door)
+        super()._handle_coordinator_update()
+
+    @override
+    async def async_image(self) -> bytes | None:
+        """Download the thumbnail once per path."""
+        if self._cached_image is not None:
+            return self._cached_image.content
+        if self._path is None:
+            return None
+        try:
+            content = await self.coordinator.client.get_static(self._path)
+        except UnifiAccessError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="thumbnail_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+        self._cached_image = Image(self.content_type, content)
+        return content

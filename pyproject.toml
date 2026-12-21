@@ -7,8 +7,11 @@ dependencies = []
 
 [dependency-groups]
 dev = [
+    "av==19.0.0",
     "mypy>=1.18",
+    "numpy==2.3.2",
     "pytest-homeassistant-custom-component==0.13.375",
+    "pyturbojpeg==1.8.3",
     "ruff>=0.14",
     "unifi-access-intercom",
 ]
@@ -20,7 +23,7 @@ constraint-dependencies = ["habluetooth==7.1.2", "bleak==3.0.2"]
 
 [tool.uv.sources]
 # Until the first PyPI release; keep in step with manifest.json.
-unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "b8ab113d0341e3cfe1baf1140f6e6a73fff29561" }
+unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "ae0a08ba5bd09f5764dc3c98da244429b3260fd1" }
 
 [tool.ruff.lint]
 select = ["ALL"]

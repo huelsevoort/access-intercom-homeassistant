@@ -33,11 +33,19 @@ async def _start(hass: HomeAssistant) -> str:
     return str(result["flow_id"])
 
 
+async def _connect(hass: HomeAssistant, flow_id: str) -> None:
+    """Submit the user step and land on the optional camera step."""
+    result = await hass.config_entries.flow.async_configure(flow_id, USER_INPUT)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "camera"
+
+
 async def test_user_flow_creates_entry(
     hass: HomeAssistant, mock_client: MagicMock
 ) -> None:
     flow_id = await _start(hass)
-    result = await hass.config_entries.flow.async_configure(flow_id, USER_INPUT)
+    await _connect(hass, flow_id)
+    result = await hass.config_entries.flow.async_configure(flow_id, {})
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -54,7 +62,8 @@ async def test_title_falls_back_to_host_without_intercom(
 ) -> None:
     mock_client.get_topology.return_value = Topology.from_api([], [])
     flow_id = await _start(hass)
-    result = await hass.config_entries.flow.async_configure(flow_id, USER_INPUT)
+    await _connect(hass, flow_id)
+    result = await hass.config_entries.flow.async_configure(flow_id, {})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == HOST
 
@@ -82,8 +91,7 @@ async def test_user_flow_errors_then_recovers(
     assert result["errors"] == {"base": expected}
 
     mock_client.get_topology.side_effect = None
-    result = await hass.config_entries.flow.async_configure(flow_id, USER_INPUT)
-    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await _connect(hass, flow_id)
 
 
 async def test_user_flow_lists_missing_permissions(

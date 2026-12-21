@@ -25,6 +25,8 @@ TOKEN = "test-token"  # noqa: S105
 INTERCOM_ID = "intercom0000000000000ccf2"
 DOOR_ID = "door000000000000000947d"
 VIEWER_IDS = ("viewer000000000000005a13", "viewer0000000000000059dc")
+RTSPS_URL = "rtsps://192.0.2.1:7441/streamkey0000000"
+THUMBNAIL = b"\xff\xd8\xff\xe0door-thumbnail"
 USER_INPUT: dict[str, Any] = {
     CONF_HOST: HOST,
     CONF_PORT: DEFAULT_PORT,
@@ -52,6 +54,7 @@ def mock_client() -> Generator[MagicMock]:
     client = MagicMock()
     client.get_topology = AsyncMock(return_value=recorded_topology())
     client.missing_permissions = AsyncMock(return_value=set())
+    client.get_static = AsyncMock(return_value=THUMBNAIL)
     with (
         patch(
             "custom_components.unifi_access_intercom.UnifiAccessClient",
@@ -71,3 +74,14 @@ def config_entry() -> MockConfigEntry:
     return MockConfigEntry(
         domain=DOMAIN, title="Front Door", unique_id=HOST, data=dict(USER_INPUT)
     )
+
+
+@pytest.fixture
+def mock_stream_probe() -> Generator[AsyncMock]:
+    """Stand in for opening the RTSPS stream in the config flow."""
+    with patch(
+        "custom_components.unifi_access_intercom.config_flow."
+        "async_check_stream_client_error",
+        new=AsyncMock(return_value=None),
+    ) as probe:
+        yield probe
