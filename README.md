@@ -1,0 +1,25 @@
+# UniFi Access Intercom for Home Assistant
+
+A Home Assistant custom integration (domain `unifi_access_intercom`) for the UniFi Access Intercom G3 and its **Access chain**: the Intercom, its Intercom Viewers and the Doors it releases. It talks to the official UniFi Access developer API through its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), and runs side by side with core `unifi_access`, `hass-unifi-access` and `unifiprotect`.
+
+Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor. Rings, camera, unlock and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
+
+## Installation (HACS)
+
+Add this repository as a custom repository of type *Integration* in HACS, install **UniFi Access Intercom**, restart Home Assistant, then add the integration under Settings > Devices & services. Requires Home Assistant 2026.10 or newer.
+
+## Setup
+
+1. In the UniFi Access app, open Settings > Security > Advanced > API Token and create a token with these permissions: Users and groups (view), Visitors (edit), Locations (edit), Device (edit), System log (view), Webhooks (edit), Credentials (view).
+2. In Home Assistant, enter the console's IP address, port `12445` and the token. Leave *Verify SSL certificate* off unless the console has a trusted certificate.
+
+The flow tells you whether the console is unreachable, the token is invalid, or the token lacks a permission (and which one).
+
+## Development
+
+```sh
+uv sync
+uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
+```
+
+CI also runs hassfest and HACS validation on every pull request. Domain vocabulary is in [`GLOSSARY.md`](GLOSSARY.md), decisions in [`docs/adr/`](docs/adr/).
