@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import copy
-from datetime import UTC, datetime, timedelta
+import json
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,15 +15,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_fire_time_changed,
-)
-from unifi_access_intercom import Topology, UnifiAccessConnectionError
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from unifi_access_intercom import Topology, UnifiAccessConnectionError, parse_event
 
-from custom_components.unifi_access_intercom.const import DOMAIN, UPDATE_INTERVAL
+from custom_components.unifi_access_intercom.const import DOMAIN
 
-from .conftest import DOOR_ID, INTERCOM_ID, THUMBNAIL, load
+from .conftest import DOOR_ID, INTERCOM_ID, THUMBNAIL, StreamList, load
 
 IMAGE = "image.front_door_front_door_thumbnail"
 RECORDED_PATH = "/preview/reader_000000000000_door000000000000000947d_1766300000.jpg"
@@ -32,6 +30,19 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+
+
+def _push_thumbnail(streams: StreamList, path: str) -> None:
+    event = parse_event(
+        json.dumps(
+            {
+                "event": "access.data.location.update",
+                "data": {"unique_id": DOOR_ID, "extras": {"door_thumbnail": path}},
+            }
+        )
+    )
+    assert event is not None
+    streams[0].push(event)
 
 
 def _topology(path: str | None, updated: int | None) -> Topology:
@@ -71,20 +82,22 @@ async def test_thumbnail_entity_on_the_intercom(
     assert mock_client.get_static.await_count == 1
 
 
-async def test_thumbnail_follows_the_topology(
+async def test_thumbnail_follows_location_update(
     hass: HomeAssistant,
     mock_client: MagicMock,
+    mock_stream: StreamList,
     config_entry: MockConfigEntry,
-    freezer: FrozenDateTimeFactory,
 ) -> None:
     await _setup(hass, config_entry)
     await async_get_image(hass, IMAGE)
+    reads = mock_client.get_topology.await_count
 
     new_path = "/preview/reader_000000000000_door000000000000000947d_1766300600.jpg"
     mock_client.get_topology.return_value = _topology(new_path, 1766300600)
-    freezer.tick(UPDATE_INTERVAL + timedelta(seconds=1))
-    async_fire_time_changed(hass)
+    _push_thumbnail(mock_stream, new_path)
     await hass.async_block_till_done()
+    # The push names the new picture; one read fetches its timestamp.
+    assert mock_client.get_topology.await_count == reads + 1
 
     state = hass.states.get(IMAGE)
     assert state is not None
@@ -93,10 +106,10 @@ async def test_thumbnail_follows_the_topology(
     mock_client.get_static.assert_awaited_with(new_path)
     assert mock_client.get_static.await_count == 2
 
-    # Same thumbnail again: no new download.
-    freezer.tick(UPDATE_INTERVAL + timedelta(seconds=1))
-    async_fire_time_changed(hass)
+    # Same thumbnail again: no read, no new download.
+    _push_thumbnail(mock_stream, new_path)
     await hass.async_block_till_done()
+    assert mock_client.get_topology.await_count == reads + 1
     await async_get_image(hass, IMAGE)
     assert mock_client.get_static.await_count == 2
 
@@ -141,14 +154,12 @@ async def test_thumbnail_keeps_last_picture_when_door_vanishes(
     hass: HomeAssistant,
     mock_client: MagicMock,
     config_entry: MockConfigEntry,
-    freezer: FrozenDateTimeFactory,
 ) -> None:
     await _setup(hass, config_entry)
     before = hass.states.get(IMAGE)
     assert before is not None
     mock_client.get_topology.return_value = Topology.from_api(load("devices.json"), [])
-    freezer.tick(UPDATE_INTERVAL + timedelta(seconds=1))
-    async_fire_time_changed(hass)
+    await config_entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
     after = hass.states.get(IMAGE)
     assert after is not None
@@ -159,13 +170,12 @@ async def test_thumbnail_rewritten_in_place(
     hass: HomeAssistant,
     mock_client: MagicMock,
     config_entry: MockConfigEntry,
-    freezer: FrozenDateTimeFactory,
 ) -> None:
     await _setup(hass, config_entry)
     await async_get_image(hass, IMAGE)
     mock_client.get_topology.return_value = _topology(RECORDED_PATH, 1766300900)
-    freezer.tick(UPDATE_INTERVAL + timedelta(seconds=1))
-    async_fire_time_changed(hass)
+    # Seen on any full read, e.g. the resync after a reconnect.
+    await config_entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
 
     state = hass.states.get(IMAGE)

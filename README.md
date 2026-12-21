@@ -2,7 +2,7 @@
 
 A Home Assistant custom integration (domain `unifi_access_intercom`) for the UniFi Access Intercom G3 and its **Access chain**: the Intercom, its Intercom Viewers and the Doors it releases. It talks to the official UniFi Access developer API through its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), and runs side by side with core `unifi_access`, `hass-unifi-access` and `unifiprotect`.
 
-Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor, plus the Intercom's camera and the latest Door thumbnail. Rings, unlock and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
+Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor that updates live over the controller's WebSocket, plus the Intercom's camera and the latest Door thumbnail. Rings, unlock and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
 
 ## Installation (HACS)
 
@@ -17,7 +17,11 @@ The flow tells you whether the console is unreachable, the token is invalid, or 
 
 3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration.
 
-Without a URL you still get an image entity with the latest Door thumbnail. It refreshes when the controller reports a new picture (for now on the 60 s poll; live with the WebSocket in #25).
+Without a URL you still get an image entity with the latest Door thumbnail. It refreshes as soon as the controller pushes a new picture for the Door over the WebSocket.
+
+## Connection
+
+The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token on the WebSocket, live updates stop, the entities stay unavailable and an error is logged; reload the integration after fixing the token.
 
 ## Development
 
