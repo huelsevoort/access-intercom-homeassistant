@@ -55,6 +55,13 @@ def device_update(device_id: str, *, online: bool | None, **extra: Any) -> Acces
     )
 
 
+async def _settle(hass: HomeAssistant) -> None:
+    """Let a scheduled (background) refresh finish its few awaits."""
+    for _ in range(5):
+        await hass.async_block_till_done()
+        await asyncio.sleep(0)
+
+
 async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
@@ -189,7 +196,7 @@ async def test_drop_and_recovery_log_once_and_toggle_availability(
     ).with_online(VIEWER_IDS[1], is_online=True)
     stream.set_connected(True)
     stream.set_connected(True)
-    await hass.async_block_till_done()
+    await _settle(hass)
     assert _state(hass, entity_registry, VIEWER_IDS[1]) == STATE_ON
     assert _state(hass, entity_registry, INTERCOM_ID) == STATE_ON
     lost_line, restored = _connection_lines(caplog)
@@ -281,7 +288,7 @@ async def test_failed_resync_retries_until_it_works(
 
     mock_client.get_topology.side_effect = None
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
-    await hass.async_block_till_done()
+    await _settle(hass)
     assert _state(hass, entity_registry, INTERCOM_ID) == STATE_ON
     # Back to push only.
     assert config_entry.runtime_data.update_interval is None
@@ -335,5 +342,5 @@ async def test_structural_change_rereads_topology(
     mock_stream[0].push(event)
     await hass.async_block_till_done()
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
-    await hass.async_block_till_done()
+    await _settle(hass)
     assert mock_client.get_topology.await_count == calls + 1

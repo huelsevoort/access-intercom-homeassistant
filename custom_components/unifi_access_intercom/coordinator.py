@@ -21,10 +21,13 @@ from unifi_access_intercom import (
     DeviceKind,
     DeviceUpdate,
     DoorbellIncoming,
+    EmergencyStatus,
     EventStream,
     LocationUpdate,
+    LockRule,
     LogAdded,
     LogRing,
+    SettingUpdate,
     Topology,
     UnifiAccessAuthenticationError,
     UnifiAccessClient,
@@ -112,6 +115,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._call_target_names: dict[str, str] = {}
         self._extensions: dict[str, tuple[CallTarget, ...]] = {}
         self.rings = RingTracker(hass, entry)
+        self.lock_rules: dict[str, LockRule] = {}
+        self.emergency: EmergencyStatus | None = None
         self.webhook: RingWebhook | None = None
         self.fallback: RingFallback | None = None
 
@@ -136,7 +141,46 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         # A push is newer than the snapshot that was read alongside it.
         for device_id, is_online in pushed.items():
             topology = topology.with_online(device_id, is_online=is_online)
+        await self._async_read_door_settings(topology)
         return topology
+
+    async def _async_read_door_settings(self, topology: Topology) -> None:
+        """Read lock rules and emergency status; a failure keeps what was known.
+
+        These are optional extras (a token may lack the permission), so a
+        failure never fails the Topology read.
+        """
+        doors = [d.id for d in topology.doors if topology.intercom_of(d)]
+        results = await asyncio.gather(
+            self.client.get_emergency(),
+            *(self.client.get_lock_rule(door_id) for door_id in doors),
+            return_exceptions=True,
+        )
+        emergency, *rules = results
+        if isinstance(emergency, EmergencyStatus):
+            self.emergency = emergency
+        elif isinstance(emergency, Exception):
+            _LOGGER.debug("Could not read the emergency status: %s", emergency)
+        for door_id, rule in zip(doors, rules, strict=True):
+            if isinstance(rule, LockRule):
+                self.lock_rules[door_id] = rule
+            elif isinstance(rule, Exception):
+                _LOGGER.debug("Could not read the lock rule of %s: %s", door_id, rule)
+
+    async def async_refresh_lock_rule(self, door_id: str) -> None:
+        """Read one Door's lock rule again after changing it."""
+        try:
+            self.lock_rules[door_id] = await self.client.get_lock_rule(door_id)
+        except UnifiAccessError as err:
+            _LOGGER.debug("Could not read the lock rule of %s: %s", door_id, err)
+        self.async_update_listeners()
+
+    @callback
+    def async_set_emergency(self, status: EmergencyStatus) -> None:
+        """Adopt a known emergency status and tell the entities."""
+        if status != self.emergency:
+            self.emergency = status
+            self.async_update_listeners()
 
     async def async_backfill_call_target_names(self) -> None:
         """Name the Call targets rung in the last 30 days, from the system log.
@@ -261,10 +305,29 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             self._handle_device_update(event)
         elif isinstance(event, LocationUpdate):
             self._handle_location_update(event)
+        elif isinstance(event, SettingUpdate):
+            self._handle_setting_update(event)
         elif isinstance(event, LogAdded) and event.access is not None:
             async_dispatcher_send(
                 self.hass, access_signal(self.config_entry), event.access
             )
+
+    @callback
+    def _handle_setting_update(self, event: SettingUpdate) -> None:
+        if self.emergency is None or (
+            event.evacuation is None and event.lockdown is None
+        ):
+            return
+        self.async_set_emergency(
+            EmergencyStatus(
+                evacuation=self.emergency.evacuation
+                if event.evacuation is None
+                else event.evacuation,
+                lockdown=self.emergency.lockdown
+                if event.lockdown is None
+                else event.lockdown,
+            )
+        )
 
     @callback
     def _handle_location_update(self, event: LocationUpdate) -> None:

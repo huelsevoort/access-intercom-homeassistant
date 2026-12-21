@@ -6,11 +6,13 @@ import logging
 
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.typing import ConfigType
 from unifi_access_intercom import UnifiAccessClient
 
-from .const import CONF_VERIFY_SSL
+from .const import CONF_VERIFY_SSL, DOMAIN
 from .coordinator import (
     UnifiAccessIntercomConfigEntry,
     UnifiAccessIntercomCoordinator,
@@ -18,6 +20,7 @@ from .coordinator import (
 )
 from .entity import async_register_devices, async_sync_call_target_devices
 from .fallback import RingFallback
+from .services import async_setup_services
 from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,7 +31,17 @@ PLATFORMS: list[Platform] = [
     Platform.EVENT,
     Platform.IMAGE,
     Platform.LOCK,
+    Platform.SELECT,
+    Platform.SWITCH,
 ]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa: ARG001
+    """Register the actions."""
+    async_setup_services(hass)
+    return True
 
 
 async def async_setup_entry(
