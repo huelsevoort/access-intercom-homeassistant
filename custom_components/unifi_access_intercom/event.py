@@ -15,7 +15,11 @@ from .coordinator import (
     access_signal,
     call_targets_signal,
 )
-from .entity import UnifiAccessIntercomEntity, access_chain_doors
+from .entity import (
+    UnifiAccessIntercomEntity,
+    access_chain_doors,
+    async_add_tracked_entities,
+)
 from .rings import EVENT_TYPES, RingEvent, ring_signal
 
 PARALLEL_UPDATES = 0
@@ -30,17 +34,13 @@ async def async_setup_entry(
 ) -> None:
     """Add a doorbell per Intercom and per Call target, Call targets as they come."""
     coordinator = entry.runtime_data
-    async_add_entities(
-        [
-            *(
-                IntercomDoorbell(coordinator, intercom.id)
-                for intercom in coordinator.data.intercoms
-            ),
-            *(
-                DoorAccess(coordinator, door)
-                for door in access_chain_doors(coordinator.data)
-            ),
-        ]
+    async_add_tracked_entities(
+        entry,
+        async_add_entities,
+        lambda topology: [
+            *(IntercomDoorbell(coordinator, i.id) for i in topology.intercoms),
+            *(DoorAccess(coordinator, door) for door in access_chain_doors(topology)),
+        ],
     )
     added: set[str] = set()
 

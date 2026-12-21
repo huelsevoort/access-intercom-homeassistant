@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+from functools import partial
+
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from unifi_access_intercom import Device, Door, Topology
 
@@ -50,6 +54,67 @@ def async_register_devices(
             name=door.name,
             via_device_id=intercom_device_ids[intercom.id],
         )
+
+
+def topology_item_ids(topology: Topology) -> set[str]:
+    """Return the ids that get an HA device: Intercoms, Viewers, chain Doors."""
+    return {
+        *(d.id for d in topology.intercoms),
+        *(d.id for d in topology.viewers),
+        *(d.id for d in access_chain_doors(topology)),
+    }
+
+
+@callback
+def async_remove_stale_devices(
+    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry, topology: Topology
+) -> None:
+    """Remove devices of Intercoms, Viewers and Doors the controller dropped.
+
+    A Topology without any Intercom is taken for a hiccup, not a removal:
+    the integration is pointless without one, and removing would throw
+    away the owner's entity settings. Call targets sync on their own.
+    """
+    if not topology.intercoms:
+        return
+    current = topology_item_ids(topology)
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        if device.model == CALL_TARGET_MODEL:
+            continue
+        if not {i for d, i in device.identifiers if d == DOMAIN} & current:
+            registry.async_update_device(
+                device.id, remove_config_entry_id=entry.entry_id
+            )
+
+
+@callback
+def async_add_tracked_entities(
+    entry: UnifiAccessIntercomConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    build: Callable[[Topology], Iterable[UnifiAccessIntercomEntity]],
+) -> None:
+    """Add the entities ``build`` makes now and whenever the Topology grows.
+
+    ``build`` returns entities for every current item; those already added
+    are skipped. A removed entity (its device went stale) is forgotten, so
+    it is added again if its item comes back.
+    """
+    coordinator = entry.runtime_data
+    added: set[str] = set()
+
+    @callback
+    def add() -> None:
+        new = [e for e in build(coordinator.data) if e.unique_id not in added]
+        for entity in new:
+            unique_id = str(entity.unique_id)
+            added.add(unique_id)
+            entity.async_on_remove(partial(added.discard, unique_id))
+        if new:
+            async_add_entities(new)
+
+    add()
+    entry.async_on_unload(coordinator.async_add_listener(add))
 
 
 @callback

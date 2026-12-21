@@ -238,6 +238,7 @@ async def test_entry_checks(
     assert err.value.translation_key == "entry_not_loaded"
 
 
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
 async def test_access_method_sensors(
     hass: HomeAssistant,
     mock_client: MagicMock,
@@ -286,3 +287,19 @@ async def test_access_method_sensors_unavailable_when_unreadable(
     current = hass.states.get(entity_id)
     assert current is not None
     assert current.state == STATE_UNAVAILABLE
+
+
+async def test_qr_code_sensor_disabled_by_default(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    await _setup(hass, config_entry)
+    entity_id = entity_registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, f"{INTERCOM_ID}_qr_code_enabled"
+    )
+    assert entity_id is not None
+    entry = entity_registry.async_get(entity_id)
+    assert entry is not None
+    assert entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION

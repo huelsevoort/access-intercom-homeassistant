@@ -12,7 +12,11 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from unifi_access_intercom import Device, DeviceKind, Door, Topology
 
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .entity import UnifiAccessIntercomEntity, access_chain_doors
+from .entity import (
+    UnifiAccessIntercomEntity,
+    access_chain_doors,
+    async_add_tracked_entities,
+)
 
 PARALLEL_UPDATES = 0
 
@@ -27,14 +31,14 @@ async def async_setup_entry(
 ) -> None:
     """Add a connectivity sensor per Intercom, Intercom Viewer and Door."""
     coordinator = entry.runtime_data
-    topology = coordinator.data
-    items: list[Device | Door] = [
-        *topology.intercoms,
-        *topology.viewers,
-        *access_chain_doors(topology),
-    ]
-    async_add_entities(
-        [
+
+    def build(topology: Topology) -> list[UnifiAccessIntercomEntity]:
+        items: list[Device | Door] = [
+            *topology.intercoms,
+            *topology.viewers,
+            *access_chain_doors(topology),
+        ]
+        return [
             *(ConnectivitySensor(coordinator, item) for item in items),
             *(
                 DoorPositionSensor(coordinator, door)
@@ -46,7 +50,8 @@ async def async_setup_entry(
                 for method in (PIN_CODE, QR_CODE)
             ),
         ]
-    )
+
+    async_add_tracked_entities(entry, async_add_entities, build)
 
 
 def is_connected(topology: Topology, item_id: str) -> bool | None:
@@ -107,6 +112,8 @@ class AccessMethodSensor(UnifiAccessIntercomEntity, BinarySensorEntity):
         self.key = f"{method}_enabled"
         self._attr_translation_key = self.key
         self._method = method
+        # Visitor QR codes are rare (and untested live); PIN is the common one.
+        self._attr_entity_registry_enabled_default = method != QR_CODE
         super().__init__(coordinator, intercom_id)
 
     @property

@@ -12,7 +12,11 @@ from unifi_access_intercom import LockRuleType, UnifiAccessError
 
 from .const import DOMAIN
 from .coordinator import UnifiAccessIntercomConfigEntry
-from .entity import UnifiAccessIntercomEntity, access_chain_doors
+from .entity import (
+    UnifiAccessIntercomEntity,
+    access_chain_doors,
+    async_add_tracked_entities,
+)
 
 PARALLEL_UPDATES = 1
 
@@ -37,9 +41,12 @@ async def async_setup_entry(
 ) -> None:
     """Add a lock rule select per Door an Intercom releases."""
     coordinator = entry.runtime_data
-    async_add_entities(
-        LockRuleSelect(coordinator, door)
-        for door in access_chain_doors(coordinator.data)
+    async_add_tracked_entities(
+        entry,
+        async_add_entities,
+        lambda topology: [
+            LockRuleSelect(coordinator, d) for d in access_chain_doors(topology)
+        ],
     )
 
 

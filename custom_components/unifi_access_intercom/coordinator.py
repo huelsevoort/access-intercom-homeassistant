@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -127,7 +127,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         try:
             topology = await self.client.get_topology()
         except UnifiAccessAuthenticationError as err:
-            raise ConfigEntryError(
+            raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
             ) from err
         except UnifiAccessError as err:
@@ -304,6 +304,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                     self.config_entry.data[CONF_HOST],
                     err,
                 )
+                self.config_entry.async_start_reauth(self.hass)
                 return
             except Exception:
                 self._handle_connection(False)  # noqa: FBT003

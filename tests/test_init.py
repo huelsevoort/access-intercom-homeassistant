@@ -100,6 +100,9 @@ async def test_setup_errors(
     mock_client.get_topology.side_effect = error
     await _setup(hass, config_entry)
     assert config_entry.state is state
+    # A rejected token asks the owner for a new one.
+    reauth = list(config_entry.async_get_active_flows(hass, {"reauth"}))
+    assert bool(reauth) is (state is ConfigEntryState.SETUP_ERROR)
 
 
 async def test_unload(

@@ -14,7 +14,7 @@ from unifi_access_intercom import UnifiAccessError
 
 from .const import DOMAIN
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
-from .entity import UnifiAccessIntercomEntity
+from .entity import UnifiAccessIntercomEntity, async_add_tracked_entities
 
 PARALLEL_UPDATES = 1
 
@@ -26,12 +26,14 @@ async def async_setup_entry(
 ) -> None:
     """Add both switches to the first Intercom (they act on the whole site)."""
     coordinator = entry.runtime_data
-    if not coordinator.data.intercoms:
-        return
-    intercom = coordinator.data.intercoms[0]
-    async_add_entities(
-        EmergencySwitch(coordinator, intercom.id, mode)
-        for mode in ("evacuation", "lockdown")
+    async_add_tracked_entities(
+        entry,
+        async_add_entities,
+        lambda topology: [
+            EmergencySwitch(coordinator, intercom.id, mode)
+            for intercom in topology.intercoms[:1]
+            for mode in ("evacuation", "lockdown")
+        ],
     )
 
 

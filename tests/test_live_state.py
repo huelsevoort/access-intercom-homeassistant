@@ -244,6 +244,7 @@ async def test_rejected_token_on_stream_stops_live_updates(
     assert len(mock_stream) == 1
     assert _state(hass, entity_registry, INTERCOM_ID) == STATE_UNAVAILABLE
     assert "rejected the API token" in caplog.text
+    assert list(config_entry.async_get_active_flows(hass, {"reauth"}))
 
 
 async def test_unexpected_stream_error_restarts_stream(
