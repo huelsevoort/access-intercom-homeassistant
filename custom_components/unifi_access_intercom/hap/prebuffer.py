@@ -6,6 +6,10 @@ cached and put in front of every replay, so a consumer can start at any
 keyframe. A recording starts at the first real keyframe inside the
 prebuffer window, not on a fixed clock: the Intercom's keyframes come
 about every 5 s, irregularly and sometimes in pairs.
+
+All of it runs on Home Assistant's event loop, at some 4500 TS packets a
+second. So blocks are scanned by slicing out every packet's flag byte, and
+only packets that start a unit (about 1 in 50) are looked at in Python.
 """
 
 from __future__ import annotations
@@ -13,20 +17,39 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import itertools
 import logging
 import time
-from collections.abc import Callable
-from typing import Final
+from collections.abc import Callable, Hashable, Iterator
+from typing import Final, NamedTuple
 
-from .ffmpeg import prebuffer_args, stop_process
+from .ffmpeg import prebuffer_args
+from .pull import Pull
 
 _LOGGER = logging.getLogger(__name__)
 
 TS_PACKET: Final = 188
+TS_SYNC: Final = 0x47
+# Flag byte of a packet to 1 where a unit (picture, audio frame, table) starts.
+UNIT_START: Final = bytes(int(bool(flags & 0x40)) for flags in range(256))
 VIDEO_PID: Final = 0x100
-# Cut a chunk at the latest after this many packets, so time stamps stay fine.
-MAX_CHUNK_PACKETS: Final = 64
-MAX_RESTART_DELAY: Final = 30.0
+# A consumer that falls this far behind is ended instead of using up memory
+# (about 40 s of the high channel).
+MAX_BACKLOG: Final = 32 * 1024 * 1024
+# A keyframe older than this is no picture of now (the stream hangs).
+MAX_KEYFRAME_AGE_S: Final = 12.0
+
+
+class LostSyncError(Exception):
+    """The bytes are not MPEG-TS packets any more."""
+
+
+class Chunk(NamedTuple):
+    """Whole TS packets that arrived together."""
+
+    arrived: float
+    data: bytes
+    key: bool  # starts with a keyframe
 
 
 class Replay:
@@ -37,132 +60,154 @@ class Replay:
         self.head = head
         self.reach_s = reach_s
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.backlog = 0
+
+    async def next(self) -> bytes | None:
+        """Return the next live chunk, None at the end."""
+        data = await self.queue.get()
+        if data is not None:
+            self.backlog -= len(data)
+        return data
+
+    def put(self, data: bytes) -> bool:
+        """Queue a live chunk; False once the consumer is too far behind."""
+        if self.backlog + len(data) > MAX_BACKLOG:
+            self.queue.put_nowait(None)
+            return False
+        self.backlog += len(data)
+        self.queue.put_nowait(data)
+        return True
+
+
+def unit_starts(data: bytes) -> Iterator[tuple[int, int]]:
+    """Yield (offset, PID) of every TS packet that starts a unit."""
+    starts = data[1::TS_PACKET].translate(UNIT_START)
+    index = starts.find(1)
+    while index >= 0:
+        offset = index * TS_PACKET
+        yield offset, ((data[offset + 1] & 0x1F) << 8) | data[offset + 2]
+        index = starts.find(1, index + 1)
+
+
+def is_keyframe(data: bytes, offset: int) -> bool:
+    """Whether the packet has the random access flag in its adaptation field."""
+    return bool(
+        data[offset + 3] & 0x20 and data[offset + 4] > 0 and data[offset + 5] & 0x40
+    )
 
 
 class TsPrebuffer:
-    """Pull a source into a keyframe-indexed ring while started."""
+    """Pull a source into a keyframe-indexed ring while someone needs it.
 
-    def __init__(
+    Several HomeKit doorbells show the same Intercom, so they share one: it
+    runs from the first ``start`` to the last ``stop``.
+    """
+
+    def __init__(  # noqa: PLR0913
         self,
         source: str,
         keep_s: float,
         *,
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
+        note: Callable[[str], None] = lambda _text: None,
+        on_outage: Callable[[str | None], None] = lambda _reason: None,
     ) -> None:
         """Keep ``keep_s`` seconds; nothing runs until ``start``."""
-        self._source = source
         self._keep_s = keep_s
-        self._ffmpeg = ffmpeg
         self._clock = clock
-        self._ring: collections.deque[tuple[float, bytes, bool]] = collections.deque()
+        self._ring: collections.deque[Chunk] = collections.deque()
+        self._rest = b""
         self._pat = b""
         self._pmt = b""
         self._pmt_pid = -1
         self._replays: list[Replay] = []
-        self._task: asyncio.Task[None] | None = None
-        self._chunk = bytearray()
-        self._chunk_key = False
-        self._chunk_start = 0.0
+        self._users: set[Hashable] = set()
+        self.pull = Pull(
+            "Video buffer",
+            lambda: prebuffer_args(source),
+            self.feed,
+            on_open=self._opened,
+            on_outage=on_outage,
+            note=note,
+            ffmpeg=ffmpeg,
+            clock=clock,
+        )
 
     @property
     def running(self) -> bool:
         """Whether the pull is on."""
-        return self._task is not None and not self._task.done()
+        return self.pull.running
 
-    def start(self) -> None:
-        """Start pulling (idempotent)."""
-        if not self.running:
-            self._task = asyncio.get_running_loop().create_task(
-                self._run(), name="unifi_access_intercom prebuffer"
-            )
+    @property
+    def size(self) -> int:
+        """Bytes in the ring (diagnostics)."""
+        return sum(len(chunk.data) for chunk in self._ring)
 
-    async def stop(self) -> None:
-        """Stop pulling and forget the ring; open replays end."""
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-        self._task = None
+    def start(self, user: Hashable = None) -> None:
+        """Start pulling for ``user`` (idempotent)."""
+        self._users.add(user)
+        self.pull.start()
+
+    async def stop(self, user: Hashable = None) -> None:
+        """``user`` is done; the last one stops the pull and ends open replays."""
+        self._users.discard(user)
+        if self._users:
+            return
+        await self.pull.stop()
         self._ring.clear()
-        self._chunk.clear()
         for replay in self._replays:
             replay.queue.put_nowait(None)
         self._replays.clear()
 
-    async def _run(self) -> None:
-        delay = 1.0
-        while True:
-            proc = await asyncio.create_subprocess_exec(
-                self._ffmpeg,
-                *prebuffer_args(self._source),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            _LOGGER.debug("Prebuffer: pulling the stream, keeping %.0f s", self._keep_s)
-            started = self._clock()
-            try:
-                assert proc.stdout is not None  # noqa: S101 - PIPE above
-                await self._read(proc.stdout)
-            finally:
-                await stop_process(proc)
-            if self._clock() - started > MAX_RESTART_DELAY:
-                delay = 1.0
-            _LOGGER.debug("Prebuffer: stream ended, reopening in %.0f s", delay)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, MAX_RESTART_DELAY)
+    def _opened(self) -> None:
+        """Expect a packet boundary: a new ffmpeg starts at one."""
+        self._rest = b""
 
-    async def _read(self, reader: asyncio.StreamReader) -> None:
-        while True:
-            try:
-                packet = await reader.readexactly(TS_PACKET)
-            except asyncio.IncompleteReadError:
-                return
-            self.feed(packet)
-
-    def feed(self, packet: bytes) -> None:
-        """Take one TS packet (public for tests)."""
-        pid = ((packet[1] & 0x1F) << 8) | packet[2]
-        start = bool(packet[1] & 0x40)
-        if pid == 0:
-            self._pat = packet
-            # PAT: pointer field, table header, first program's PMT PID.
-            off = 5 + packet[4]
-            self._pmt_pid = ((packet[off + 10] & 0x1F) << 8) | packet[off + 11]
+    def feed(self, data: bytes) -> None:
+        """Take a block of the stream; it may end in the middle of a packet."""
+        if self._rest:
+            data = self._rest + data
+        whole = len(data) - len(data) % TS_PACKET
+        self._rest = data[whole:]
+        if not whole:
             return
-        if pid == self._pmt_pid:
-            self._pmt = packet
-            return
-        key = (
-            pid == VIDEO_PID
-            and start
-            and bool(packet[3] & 0x20)  # adaptation field present
-            and packet[4] > 0
-            and bool(packet[5] & 0x40)  # random_access_indicator
-        )
-        if key or (
-            pid == VIDEO_PID
-            and start
-            and len(self._chunk) >= MAX_CHUNK_PACKETS * TS_PACKET
-        ):
-            self._push(bytes(self._chunk), self._chunk_key, self._chunk_start)
-            self._chunk = bytearray()
-            self._chunk_key = key
-        if not self._chunk:
-            self._chunk_start = self._clock()
-        self._chunk += packet
+        if data[0] != TS_SYNC:
+            msg = "the stream is not MPEG-TS"
+            raise LostSyncError(msg)
+        if self._rest:
+            data = data[:whole]
+        cut = 0
+        key = False
+        for offset, pid in unit_starts(data):
+            if pid == VIDEO_PID:
+                if is_keyframe(data, offset):
+                    self._push(data[cut:offset], key=key)
+                    cut, key = offset, True
+            elif pid == 0:
+                self._pat = data[offset : offset + TS_PACKET]
+                # PAT: pointer field, table header, first program's PMT PID.
+                at = 5 + self._pat[4] + 10
+                self._pmt_pid = ((self._pat[at] & 0x1F) << 8) | self._pat[at + 1]
+            elif pid == self._pmt_pid:
+                self._pmt = data[offset : offset + TS_PACKET]
+        self._push(data[cut:], key=key)
 
-    def _push(self, data: bytes, key: bool, started: float) -> None:  # noqa: FBT001
-        """Add a chunk, stamped with when its first packet arrived."""
+    def _push(self, data: bytes, *, key: bool) -> None:
+        """Add a chunk to the ring and to the open replays."""
         if not data:
             return
-        now = self._clock()
-        self._ring.append((started, data, key))
-        while self._ring and now - self._ring[0][0] > self._keep_s:
+        self._ring.append(Chunk(self._clock(), data, key))
+        self._forget_old()
+        for replay in list(self._replays):
+            if not replay.put(data):
+                _LOGGER.warning("A recording fell too far behind the stream, ending it")
+                self._replays.remove(replay)
+
+    def _forget_old(self) -> None:
+        oldest = self._clock() - self._keep_s
+        while self._ring and self._ring[0].arrived < oldest:
             self._ring.popleft()
-        for replay in self._replays:
-            replay.queue.put_nowait(data)
 
     def subscribe(self, back_s: float) -> Replay:
         """Replay from the first keyframe after ``now - back_s``, then follow live.
@@ -171,21 +216,22 @@ class TsPrebuffer:
         ``back_s`` (a 5.9 s first fragment made the hub drop a clip); with
         no keyframe inside the window, the newest one is used.
         """
+        self._forget_old()
         now = self._clock()
         start = None
-        for i, (stamp, _data, key) in enumerate(self._ring):
-            if key:
+        for i, chunk in enumerate(self._ring):
+            if chunk.key:
                 start = i
-                if stamp >= now - back_s:
+                if chunk.arrived >= now - back_s:
                     break
-        head = bytearray(self._pat + self._pmt)
+        head = self._pat + self._pmt
         reach = 0.0
         if start is not None:
-            items = list(self._ring)[start:]
-            reach = now - items[0][0]
-            for _stamp, data, _key in items:
-                head += data
-        replay = Replay(bytes(head), reach)
+            reach = now - self._ring[start].arrived
+            head += b"".join(
+                chunk.data for chunk in itertools.islice(self._ring, start, None)
+            )
+        replay = Replay(head, reach)
         self._replays.append(replay)
         return replay
 
@@ -194,19 +240,29 @@ class TsPrebuffer:
         with contextlib.suppress(ValueError):
             self._replays.remove(replay)
 
-    def last_keyframe(self, settle_s: float = 0.5) -> bytes | None:
-        """Return PAT, PMT and the stream from the newest whole keyframe.
+    def last_keyframe(self) -> bytes | None:
+        """Return PAT, PMT and exactly the newest complete keyframe.
 
-        For a snapshot. A keyframe spans many chunks; one younger than
-        ``settle_s`` may still be arriving, so the one before it is used then.
+        For a snapshot. A keyframe is complete once the next picture starts;
+        while one is still arriving, the one before it is used.
         """
-        now = self._clock()
-        items = list(self._ring)
-        if self._chunk:
-            items.append((self._chunk_start, bytes(self._chunk), self._chunk_key))
-        keys = [i for i, (_stamp, _data, key) in enumerate(items) if key]
-        if keys and now - items[keys[-1]][0] < settle_s and len(keys) > 1:
-            keys.pop()
-        if not keys:
-            return None
-        return self._pat + self._pmt + b"".join(d for _s, d, _k in items[keys[-1] :])
+        oldest = self._clock() - MAX_KEYFRAME_AGE_S
+        for i in range(len(self._ring) - 1, -1, -1):
+            chunk = self._ring[i]
+            if chunk.arrived < oldest:
+                return None
+            if chunk.key and (picture := self._picture(i)) is not None:
+                return self._pat + self._pmt + picture
+        return None
+
+    def _picture(self, index: int) -> bytes | None:
+        """Return the picture that starts at chunk ``index``, None if unfinished."""
+        parts: list[bytes] = []
+        for chunk in itertools.islice(self._ring, index, None):
+            first = not parts
+            for offset, pid in unit_starts(chunk.data):
+                if pid == VIDEO_PID and not (first and offset == 0):
+                    parts.append(chunk.data[:offset])
+                    return b"".join(parts)
+            parts.append(chunk.data)
+        return None

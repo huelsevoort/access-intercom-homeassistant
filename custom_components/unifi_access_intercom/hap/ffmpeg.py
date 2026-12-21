@@ -9,12 +9,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
+import re
 from dataclasses import dataclass
 from typing import Final
 
 SRTP_SUITE: Final = "AES_CM_128_HMAC_SHA1_80"
 # RTSPS from Protect: certificate names only unifi.local, TCP for reliability.
-RTSP_INPUT: Final = ("-rtsp_transport", "tcp", "-tls_verify", "0")
+# Without a timeout ffmpeg waits for ever on a console that stopped answering.
+RTSP_TIMEOUT_US: Final = 10_000_000
+RTSP_INPUT: Final = (
+    "-rtsp_transport",
+    "tcp",
+    "-tls_verify",
+    "0",
+    "-timeout",
+    str(RTSP_TIMEOUT_US),
+)
+# What a snapshot is made of when it does not come from the stream itself.
+TS_INPUT: Final = ("-f", "mpegts", "-i", "pipe:0")
+JPEG_INPUT: Final = ("-f", "mjpeg", "-i", "pipe:0")
+# An RTP stream that goes on after a restart starts this much further, so the
+# controller does not drop its packets as replayed ones (16-bit counter).
+RTP_SEQ_STEP: Final = 16384
+# ffmpeg's last words, kept for the log.
+ERROR_TAIL: Final = 400
 # Notification previews / Watch ask for 60 ms Opus frames: room for them.
 AUDIO_PKT_SIZE: Final = 512
 DEFAULT_MTU: Final = 1378
@@ -30,6 +49,14 @@ RECORDING_SAMPLE_RATES: Final = {
     4: 44100,
     5: 48000,
 }
+
+
+_URL = re.compile(r"\b(rtsps?|srtp)://[^\s'\"]+")
+
+
+def redact(text: str) -> str:
+    """Take stream URLs out of a text: they hold the key to the video."""
+    return _URL.sub(r"\1://...", text)
 
 
 def tlv_int(value: object, default: int) -> int:
@@ -78,6 +105,10 @@ class Sources:
             return self.medium
         return self.high
 
+    def rank(self, source: str) -> int:
+        """Order the channels by size: low, medium, high."""
+        return 2 if source == self.high else int(source == self.medium)
+
 
 def input_args(url: str) -> list[str]:
     """Input arguments for an RTSPS URL, or a looped file for tests."""
@@ -86,10 +117,24 @@ def input_args(url: str) -> list[str]:
     return ["-re", "-stream_loop", "-1", "-i", url]
 
 
-def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list[str]:
+def url_host(address: str) -> str:
+    """Return an IP address as the host of a URL; anything else is refused."""
+    ip = ipaddress.ip_address(address)
+    return f"[{ip}]" if ip.version == 6 else str(ip)  # noqa: PLR2004
+
+
+def live_args(
+    source: str, config: dict[str, object], *, gain_db: float, restarts: int = 0
+) -> list[str]:
     """Copy H.264 to SRTP and encode the microphone as Opus.
 
-    ``config`` is HAP-python's negotiated stream configuration.
+    ``config`` is HAP-python's negotiated stream configuration. ``restarts``
+    counts the ffmpegs that already sent in this session: a new one goes on
+    with higher RTP sequence numbers, or the controller takes its packets for
+    replayed ones and shows nothing until they have caught up.
+
+    The controller's RTCP goes to our own socket on the video port (see
+    ``live.py``), so ffmpeg does not bind it.
 
     HomeKit wants the Opus RTP timestamps in the negotiated sample rate, not
     in the 48 kHz of RFC 7587 that ffmpeg writes: uncorrected they run two or
@@ -98,7 +143,8 @@ def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list
     reports would still use 48 kHz, so they are left out for audio, as HA
     core does.
     """
-    address = config["address"]
+    address = url_host(str(config["address"]))
+    seq = str(restarts * RTP_SEQ_STEP)
     sample_rate = tlv_int(config.get("a_sample_rate"), 24) * 1000
     v_port = config["v_port"]
     a_port = config["a_port"]
@@ -118,16 +164,15 @@ def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list
         str(tlv_int(config.get("v_payload_type"), 99)),
         "-ssrc",
         str(tlv_int(config.get("v_ssrc"), 1)),
+        "-seq",
+        seq,
         "-f",
         "rtp",
         "-srtp_out_suite",
         SRTP_SUITE,
         "-srtp_out_params",
         str(config["v_srtp_key"]),
-        (
-            f"srtp://{address}:{v_port}?rtcpport={v_port}"
-            f"&localrtcpport={v_port}&pkt_size={mtu}"
-        ),
+        f"srtp://{address}:{v_port}?rtcpport={v_port}&pkt_size={mtu}",
         "-map",
         "0:a:0",
         "-af",
@@ -152,16 +197,15 @@ def live_args(source: str, config: dict[str, object], *, gain_db: float) -> list
         str(tlv_int(config.get("a_payload_type"), 110)),
         "-ssrc",
         str(tlv_int(config.get("a_ssrc"), 2)),
+        "-seq",
+        seq,
         "-f",
         "rtp",
         "-srtp_out_suite",
         SRTP_SUITE,
         "-srtp_out_params",
         str(config["a_srtp_key"]),
-        (
-            f"srtp://{address}:{a_port}?rtcpport={a_port}"
-            f"&localrtcpport={a_port}&pkt_size={AUDIO_PKT_SIZE}"
-        ),
+        f"srtp://{address}:{a_port}?rtcpport={a_port}&pkt_size={AUDIO_PKT_SIZE}",
     ]
 
 
@@ -230,16 +274,32 @@ def snapshot_args(input_: list[str], height: int) -> list[str]:
     ]
 
 
-def motion_args(source: str, *, width: int, height: int, fps: int) -> list[str]:
-    """Small grey frames for the motion detector, video only."""
+def motion_args(
+    source: str, *, width: int, height: int, fps: int, threshold: int
+) -> list[str]:
+    """Which pixels changed since the last small grey frame, video only.
+
+    One byte per pixel, 1 where the grey level moved by more than
+    ``threshold``. One decoder thread and no deblocking: a third less CPU,
+    and the difference does not matter at this size.
+    """
     return [
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        "1",
+        "-skip_loop_filter",
+        "all",
         *input_args(source),
         "-an",
+        "-filter_threads",
+        "1",
         "-vf",
-        f"fps={fps},scale={width}:{height},format=gray",
+        (
+            f"fps={fps},scale={width}:{height},format=gray,"
+            f"tblend=all_mode=difference,lut=c0='gt(val,{threshold})'"
+        ),
         "-f",
         "rawvideo",
         "-",
@@ -265,6 +325,18 @@ def prebuffer_args(source: str) -> list[str]:
         "0.5",
         "-",
     ]
+
+
+async def read_errors(stream: asyncio.StreamReader) -> str:
+    """Read ffmpeg's stderr to its end; return the redacted last line or two.
+
+    Always read it: a full pipe would block ffmpeg.
+    """
+    tail = b""
+    while data := await stream.read(4096):
+        tail = (tail + data)[-ERROR_TAIL * 4 :]
+    text = redact(tail.decode(errors="replace"))
+    return " | ".join(text.split("\n")[-3:]).strip(" |")[-ERROR_TAIL:]
 
 
 async def stop_process(proc: asyncio.subprocess.Process, grace: float = 3) -> None:

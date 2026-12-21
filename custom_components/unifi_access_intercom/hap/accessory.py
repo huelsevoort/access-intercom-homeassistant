@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, override
 
@@ -26,7 +26,19 @@ from pyhap.camera import (
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
-from .ffmpeg import Sources, input_args, live_args, snapshot_args, stop_process, tlv_int
+from .ffmpeg import (
+    JPEG_INPUT,
+    TS_INPUT,
+    Sources,
+    input_args,
+    live_args,
+    read_errors,
+    snapshot_args,
+    stop_process,
+    tlv_int,
+)
+from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
+from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
 from .talkback import SessionOpener, TalkbackForwarder
 
@@ -34,6 +46,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from pyhap.accessory_driver import AccessoryDriver
+    from pyhap.camera_talkback import TalkbackReceiverProtocol
     from pyhap.context import CharReadContext, CharWriteContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,8 +57,17 @@ EVENT_MOTION_S: Final = 30.0
 # (hubs connect on demand; #21 lost a Ring right after a restart).
 RING_REDELIVER_S: Final = 20.0
 RING_REDELIVER_STEP: Final = 0.25
+# The Home app gives up on a picture after 5 s; answer before that, with the
+# last one if need be. The new one may take longer and is there next time.
+SNAPSHOT_ANSWER_S: Final = 4.5
 SNAPSHOT_TIMEOUT: Final = 15.0
-LIVE_CHECK_DELAY: Final = 5.0
+SNAPSHOT_FRESH_S: Final = 2.0
+SNAPSHOT_STALE_S: Final = 90.0
+# Picture heights remembered (the Home app asks for two or three).
+SNAPSHOT_HEIGHTS: Final = 4
+# ffmpeg is restarted for a bigger channel at most this often per live view:
+# the RTP sequence numbers must not wrap (see ``live_args``).
+MAX_LIVE_RESTARTS: Final = 2
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -83,8 +105,12 @@ class DoorbellHooks:
     open_talkback: SessionOpener | None = None
     # Gain for the Intercom's microphone, live and recorded.
     gain_db: Callable[[], float] = lambda: 12.0
+    # A current JPEG of the Intercom from Protect; faster than the stream.
+    fetch_image: Callable[[], Awaitable[bytes]] | None = None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
+    # Something worth keeping for debugging happened (no personal data).
+    note: Callable[[str], None] = lambda _text: None
 
 
 @dataclass(slots=True)
@@ -94,13 +120,24 @@ class DoorbellStatus:
     last_controller_at: float | None = None
     last_controller_address: str | None = None
     live_sessions: int = 0
+    # Live views that ended by themselves: ffmpeg failed, controller gone.
+    live_failed: int = 0
+    live_abandoned: int = 0
     talkback_packets: int = 0
+    snapshots: int = 0
+    snapshots_failed: int = 0
+    # Answered with an older picture because the new one took too long.
+    snapshots_stale: int = 0
     rings: int = 0
     # Rings sent again because no controller listened at that moment, and
     # those that still found nobody.
     rings_redelivered: int = 0
     rings_undelivered: int = 0
     motion_sources: set[str] = field(default_factory=set)
+
+
+class SnapshotError(Exception):
+    """No picture could be made."""
 
 
 class _LockTarget(CharacteristicDelegate):
@@ -165,14 +202,22 @@ class IntercomDoorbell(Camera):
         hooks: DoorbellHooks,
         lock: bool,
         ffmpeg: str = "ffmpeg",
+        prebuffer: TsPrebuffer | None = None,
     ) -> None:
-        """Build the services; ``lock`` adds a LockMechanism for the Door."""
+        """Build the services; ``lock`` adds a LockMechanism for the Door.
+
+        ``prebuffer`` is shared by the doorbells of one Intercom.
+        """
         self.sources = sources
         self.hooks = hooks
         self.status = DoorbellStatus()
         self._ffmpeg = ffmpeg
         self.recorder = IntercomRecorder(
-            sources.high, gain_db=self._gain_db, ffmpeg=ffmpeg
+            sources.high,
+            gain_db=self._gain_db,
+            ffmpeg=ffmpeg,
+            prebuffer=prebuffer,
+            note=hooks.note,
         )
         super().__init__(doorbell_options(address, self.recorder), driver, name)
         bell = self.add_preload_service("Doorbell")
@@ -194,9 +239,19 @@ class IntercomDoorbell(Camera):
         self._motion_timers: dict[str, asyncio.TimerHandle] = {}
         self._talkback: dict[Any, TalkbackForwarder] = {}
         self._redeliver: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._images: dict[int, tuple[float, bytes]] = {}
+        self._imaging: dict[int, asyncio.Task[bytes]] = {}
 
     def _gain_db(self) -> float:
         return self.hooks.gain_db()
+
+    def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        """Run a task of this doorbell; it is cancelled when the doorbell stops."""
+        task: asyncio.Task[T] = self.driver.loop.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     # ----------------------------------------------------------- events ---
 
@@ -205,10 +260,13 @@ class IntercomDoorbell(Camera):
         self.status.rings += 1
         self._bell.set_value(0)
         self.pulse_motion("ring")
+        if self._images:
+            # The notification asks for a picture right away.
+            self._start_image(next(reversed(self._images)))
         if not self._bell_listeners():
             if self._redeliver is not None:
                 self._redeliver.cancel()
-            self._redeliver = self.driver.loop.create_task(self._redeliver_ring())
+            self._redeliver = self._spawn(self._redeliver_ring())
 
     def _bell_listeners(self) -> bool:
         aid, iid = self.aid, self.iid_manager.get_iid(self._bell)
@@ -219,6 +277,7 @@ class IntercomDoorbell(Camera):
     async def _redeliver_ring(self) -> None:
         """Send the Ring again as soon as a controller subscribes to it."""
         _LOGGER.info("Ring while no Home hub listens; waiting for one")
+        self.hooks.note("Ring while no Home hub listens")
         loop = self.driver.loop
         deadline = loop.time() + RING_REDELIVER_S
         while loop.time() < deadline:
@@ -227,9 +286,11 @@ class IntercomDoorbell(Camera):
                 self._bell.set_value(0)
                 self.status.rings_redelivered += 1
                 _LOGGER.info("Ring delivered late to a Home hub")
+                self.hooks.note("Ring delivered late to a Home hub")
                 return
         self.status.rings_undelivered += 1
         _LOGGER.warning("Ring reached no Home hub within %.0f s", RING_REDELIVER_S)
+        self.hooks.note("Ring reached no Home hub")
 
     def pulse_motion(self, source: str, seconds: float = EVENT_MOTION_S) -> None:
         """Count an event as motion for a while (HKSV trigger)."""
@@ -307,42 +368,110 @@ class IntercomDoorbell(Camera):
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
         """Copy the channel that fits the requested size; Opus audio."""
-        source = self.sources.for_height(int(stream_config.get("height") or 1600))
-        session_info["source"] = source
-        _LOGGER.debug(
-            "Live view %sx%s@%s from %s channel",
-            stream_config.get("width"),
-            stream_config.get("height"),
-            stream_config.get("fps"),
-            self._channel_name(source),
-        )
-        proc = await asyncio.create_subprocess_exec(
-            self._ffmpeg,
-            *live_args(source, stream_config, gain_db=self.hooks.gain_db()),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        session_info["process"] = proc
+        session_id = session_info["id"]
+        now = self.driver.loop.time()
+        live = LiveView(self._source_for(stream_config), dict(stream_config), now)
+        session_info["live"] = live
+        live.rtcp = self._listen_rtcp(live)
+        receiver = session_info.get("audio_backchannel")
+        if isinstance(receiver, TalkbackReceiver):
+            receiver.on_heard = lambda: self._heard(live)
+        if not await self._start_ffmpeg(session_id, live):
+            await self.stop_stream(session_info)
+            return False
         self.status.live_sessions += 1
-        self.driver.loop.create_task(self._watch_live(proc))
         packet_ms = tlv_int(stream_config.get("a_packet_time"), 20)
-        self._talkback[session_info["id"]] = TalkbackForwarder(
-            self._open_talkback, packet_ms
-        )
+        self._talkback[session_id] = TalkbackForwarder(self._open_talkback, packet_ms)
+        self._check_live_later(session_id, live)
         return True
 
-    async def _watch_live(self, proc: asyncio.subprocess.Process) -> None:
-        """Log ffmpeg's reason when a live view fails (stderr is read here)."""
-        assert proc.stderr is not None  # noqa: S101 - PIPE above
-        err = await proc.stderr.read()
-        code = await proc.wait()
-        if code not in (0, -15, 255) and err:
-            _LOGGER.warning(
-                "Live view ffmpeg ended (%s): %s",
-                code,
-                err.decode(errors="replace")[-500:],
+    def _source_for(self, stream_config: dict[str, Any]) -> str:
+        return self.sources.for_height(int(stream_config.get("height") or 1600))
+
+    async def _start_ffmpeg(self, session_id: UUID, live: LiveView) -> bool:
+        """Start sending; the controller chose address, ports and keys."""
+        config = live.config
+        size = f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
+        channel = self._channel_name(live.source)
+        try:
+            args = live_args(
+                live.source,
+                config,
+                gain_db=self.hooks.gain_db(),
+                restarts=live.restarts,
             )
+            live.process = await asyncio.create_subprocess_exec(
+                self._ffmpeg,
+                *args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Live view could not start: %s", err)
+            self.hooks.note("Live view could not start")
+            return False
+        _LOGGER.debug("Live view %s from the %s channel", size, channel)
+        self.hooks.note(f"Live view {size} from the {channel} channel")
+        self._spawn(self._watch_live(session_id, live, live.process))
+        return True
+
+    def _listen_rtcp(self, live: LiveView) -> UdpListener | None:
+        """Listen where the controller sends its reports about the video."""
+        try:
+            listener = UdpListener(
+                self.driver.loop,
+                str(live.config["address"]),
+                lambda _data: self._heard(live),
+                int(live.config["v_port"]),
+            )
+        except OSError as err:
+            _LOGGER.debug("Live view: cannot listen for reports: %s", err)
+            return None
+        listener.start()
+        return listener
+
+    def _heard(self, live: LiveView) -> None:
+        live.heard = self.driver.loop.time()
+
+    def _check_live_later(self, session_id: UUID, live: LiveView) -> None:
+        live.timer = self.driver.loop.call_later(
+            CHECK_S, self._check_live, session_id, live
+        )
+
+    def _check_live(self, session_id: UUID, live: LiveView) -> None:
+        """End the live view if its controller is gone."""
+        reason = live.silent_since(self.driver.loop.time())
+        if reason is None:
+            self._check_live_later(session_id, live)
+            return
+        live.timer = None
+        self.status.live_abandoned += 1
+        _LOGGER.info("Live view ended, the controller is gone: %s", reason)
+        self.hooks.note(f"Live view ended, the controller is gone: {reason}")
+        self._spawn(self._end_live(session_id))
+
+    async def _watch_live(
+        self, session_id: UUID, live: LiveView, proc: asyncio.subprocess.Process
+    ) -> None:
+        """Free the live view when ffmpeg ends by itself, and say why it did."""
+        assert proc.stderr is not None  # noqa: S101 - PIPE above
+        reason = await read_errors(proc.stderr)
+        code = await proc.wait()
+        if live.process is not proc:
+            return  # stopped by us
+        self.status.live_failed += 1
+        _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
+        self.hooks.note(f"Live view ffmpeg ended ({code}): {reason}")
+        await self._end_live(session_id)
+
+    async def _end_live(self, session_id: UUID) -> None:
+        """End a live view from our side, so the controller can open a new one."""
+        session_info = self.sessions.pop(session_id, None)
+        if session_info is None:
+            return
+        await self.stop_stream(session_info)
+        self.set_streaming_available(session_info["stream_idx"])
 
     async def _open_talkback(self) -> tuple[str, int]:
         if self.hooks.open_talkback is None:
@@ -365,17 +494,28 @@ class IntercomDoorbell(Camera):
 
         iOS upgrades the size ~10 s into a session. HAP-python's default
         starts a second ffmpeg on the same ports (``Address in use``); the
-        old one is stopped first here, and only when the channel changes.
+        old one is stopped first here, and only when the channel grows. The
+        new request holds only what changes, so it goes on top of the first.
         """
-        source = self.sources.for_height(int(stream_config.get("height") or 1600))
-        if source == session_info.get("source"):
+        live: LiveView | None = session_info.get("live")
+        if live is None:
+            return await self.start_stream(session_info, stream_config)
+        source = self._source_for(stream_config)
+        if (
+            self.sources.rank(source) <= self.sources.rank(live.source)
+            or live.restarts >= MAX_LIVE_RESTARTS
+        ):
             return True
-        if (proc := session_info.pop("process", None)) is not None:
+        live.source = source
+        live.config.update(stream_config)
+        live.restarts += 1
+        proc, live.process = live.process, None
+        if proc is not None:
             await stop_process(proc, grace=2)
-        forwarder = self._talkback.pop(session_info["id"], None)
-        if forwarder is not None:
-            forwarder.close()
-        return await self.start_stream(session_info, stream_config)
+        if await self._start_ffmpeg(session_info["id"], live):
+            return True
+        await self.stop_stream(session_info)
+        return False
 
     @override
     async def stop_stream(self, session_info: dict[str, Any]) -> None:
@@ -384,8 +524,31 @@ class IntercomDoorbell(Camera):
         if forwarder is not None:
             self.status.talkback_packets += forwarder.packets
             forwarder.close()
-        if (proc := session_info.pop("process", None)) is not None:
+        if (receiver := session_info.pop("audio_backchannel", None)) is not None:
+            receiver.stop()
+        live: LiveView | None = session_info.pop("live", None)
+        if live is None:
+            return
+        live.close()
+        proc, live.process = live.process, None
+        if proc is not None:
             await stop_process(proc, grace=2)
+
+    @override
+    def create_talkback_receiver(
+        self,
+        session_id: UUID,
+        srtp_key_and_salt: bytes,
+        is_ipv6: bool,
+        controller_address: str,
+    ) -> TalkbackReceiverProtocol:
+        """Receive the controller's voice on the event loop, without a thread."""
+        return TalkbackReceiver(
+            self.driver.loop,
+            srtp_key_and_salt,
+            controller_address,
+            lambda payload: self.talkback_audio_received(session_id, payload),
+        )
 
     @override
     def talkback_audio_received(self, session_id: UUID, payload: bytes) -> None:
@@ -397,28 +560,91 @@ class IntercomDoorbell(Camera):
     # ---------------------------------------------------------- snapshot ---
 
     async def async_get_snapshot(self, image_size: dict[str, Any]) -> bytes:
-        """Return a JPEG from the prebuffer's newest keyframe, else from the stream."""
-        height = int(image_size.get("image-height") or 480)
-        cached = self.recorder.prebuffer.last_keyframe()
-        if cached is not None:
-            args = snapshot_args(["-f", "mpegts", "-i", "pipe:0"], height)
-            stdin = asyncio.subprocess.PIPE
+        """Return a JPEG of now, or the last one if that takes too long.
+
+        Several controllers ask at once after a Ring: they share one picture.
+        """
+        height = max(120, min(1600, int(image_size.get("image-height") or 480)))
+        now = self.driver.loop.time()
+        taken, image = self._images.get(height, (0.0, b""))
+        if image and now - taken < SNAPSHOT_FRESH_S:
+            return image
+        task = self._start_image(height)
+        await asyncio.wait({task}, timeout=SNAPSHOT_ANSWER_S)
+        if not task.done():
+            reason = f"it takes over {SNAPSHOT_ANSWER_S:g} s"
+        elif task.cancelled():
+            reason = "the doorbell stopped"
+        elif (error := task.exception()) is not None:
+            reason = str(error)
+        else:
+            return task.result()
+        if image and now - taken < SNAPSHOT_STALE_S:
+            self.status.snapshots_stale += 1
+            _LOGGER.debug("The Home app gets an older picture: %s", reason)
+            return image
+        self.status.snapshots_failed += 1
+        _LOGGER.warning("No picture for the Home app: %s", reason)
+        self.hooks.note(f"No picture for the Home app: {reason}")
+        raise SnapshotError(reason)
+
+    def _start_image(self, height: int) -> asyncio.Task[bytes]:
+        """Make a picture, or join the one that is being made."""
+        if (task := self._imaging.get(height)) is None:
+            task = self._spawn(self._make_image(height))
+            self._imaging[height] = task
+            task.add_done_callback(lambda done: self._image_done(height, done))
+        return task
+
+    def _image_done(self, height: int, task: asyncio.Task[bytes]) -> None:
+        self._imaging.pop(height, None)
+        if task.cancelled() or task.exception() is not None:
+            return
+        self.status.snapshots += 1
+        self._images.pop(height, None)
+        self._images[height] = (self.driver.loop.time(), task.result())
+        while len(self._images) > SNAPSHOT_HEIGHTS:
+            del self._images[next(iter(self._images))]
+
+    async def _make_image(self, height: int) -> bytes:
+        """From the prebuffer's newest keyframe, else from Protect, else live.
+
+        The stream alone needs up to 5 s until its next keyframe.
+        """
+        data = self.recorder.prebuffer.last_keyframe()
+        input_ = TS_INPUT
+        if data is None and self.hooks.fetch_image is not None:
+            try:
+                data = await self.hooks.fetch_image()
+                input_ = JPEG_INPUT
+            except Exception as err:  # noqa: BLE001 - the stream has one too
+                _LOGGER.debug("No picture from Protect: %s", err)
+        if data is not None:
+            args = snapshot_args(list(input_), height)
         else:
             args = snapshot_args(input_args(self.sources.for_height(height)), height)
-            stdin = asyncio.subprocess.DEVNULL
-        proc = await asyncio.create_subprocess_exec(
-            self._ffmpeg,
-            *args,
-            stdin=stdin,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._ffmpeg,
+                *args,
+                stdin=asyncio.subprocess.PIPE if data else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as err:
+            msg = f"ffmpeg did not start: {err}"
+            raise SnapshotError(msg) from err
         try:
             async with asyncio.timeout(SNAPSHOT_TIMEOUT):
-                image, _ = await proc.communicate(cached)
-        except TimeoutError:
+                image, _ = await proc.communicate(data)
+        except TimeoutError as err:
+            msg = f"ffmpeg took over {SNAPSHOT_TIMEOUT:g} s"
+            raise SnapshotError(msg) from err
+        finally:
             await stop_process(proc, grace=1)
-            raise
+        if not image:
+            msg = f"ffmpeg made none ({proc.returncode})"
+            raise SnapshotError(msg)
         return image
 
     # --------------------------------------------------------------- stop ---
@@ -429,10 +655,11 @@ class IntercomDoorbell(Camera):
         for timer in self._motion_timers.values():
             timer.cancel()
         self._motion_timers.clear()
-        if self._redeliver is not None:
-            self._redeliver.cancel()
-        for forwarder in self._talkback.values():
-            forwarder.close()
-        self._talkback.clear()
-        await self.recorder.close()
+        # Ends the live views (``stop_stream``) and the recorder.
         await super().stop()
+        await self.recorder.close()
+        self.sessions.clear()
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

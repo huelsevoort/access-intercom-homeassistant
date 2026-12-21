@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stand-in for ffmpeg in tests: logs its arguments, emits canned output.
 
-The output format decides what it writes: fragmented MP4 (HKSV), raw grey
-frames (motion), MPEG-TS (prebuffer), a JPEG (snapshot); RTP (live view)
+The output format decides what it writes: fragmented MP4 (HKSV), changed
+pixels (motion), MPEG-TS (prebuffer), a JPEG (snapshot); RTP (live view)
 just waits to be stopped.
 """
 
@@ -44,6 +44,8 @@ def wait() -> None:
 
 
 kind = fmt()
+if kind in os.environ.get("FAKE_FFMPEG_HANG", "none"):
+    wait()
 if "pipe:0" in args:
     sys.stdin.buffer.read(1)
 if os.environ.get("FAKE_FFMPEG_FAIL") and kind in os.environ["FAKE_FFMPEG_FAIL"]:
@@ -57,10 +59,11 @@ if kind == "mp4":
         time.sleep(float(os.environ.get("FAKE_FFMPEG_FRAGMENT_S", "0")))
 elif kind == "rawvideo":
     still = bytes(60 * 80)
-    moving = bytes([255]) * (60 * 80)
-    for frame in (still, still, moving, still, still):
-        out.write(frame)
-        out.flush()
+    moving = bytes([1]) * (60 * 80)
+    out.write(still + still + moving[:100])  # frames may come in pieces
+    out.flush()
+    out.write(moving[100:] + still + still)
+    out.flush()
 elif kind == "mpegts":
     # PAT pointing at PMT PID 0x1000, then a PMT, then video and audio.
     pat_payload = bytes([0, 0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00])
@@ -74,6 +77,7 @@ elif kind == "mpegts":
     out.flush()
     wait()
 elif kind in ("image2", "mjpeg"):
+    time.sleep(float(os.environ.get("FAKE_FFMPEG_IMAGE_S", "0")))
     out.write(b"\xff\xd8fake-jpeg\xff\xd9")
 elif kind == "rtp":
     sys.stderr.write("live view running\n")

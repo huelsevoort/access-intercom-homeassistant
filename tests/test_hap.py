@@ -10,6 +10,8 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,27 +19,42 @@ from typing import Any
 
 import pytest
 
-from custom_components.unifi_access_intercom.hap import ffmpeg, motion, talkback
+from custom_components.unifi_access_intercom.hap import (
+    ffmpeg,
+    motion,
+    prebuffer,
+    pull,
+    talkback,
+)
+from custom_components.unifi_access_intercom.hap import recorder as recorder_module
 from custom_components.unifi_access_intercom.hap.ffmpeg import (
     Sources,
     audio_filter,
     input_args,
     live_args,
+    motion_args,
     recording_args,
+    redact,
+    snapshot_args,
     tlv_int,
+    url_host,
 )
 from custom_components.unifi_access_intercom.hap.motion import (
     MotionDetector,
     area_for_sensitivity,
-    changed_share,
 )
-from custom_components.unifi_access_intercom.hap.prebuffer import TsPrebuffer
+from custom_components.unifi_access_intercom.hap.prebuffer import (
+    LostSyncError,
+    TsPrebuffer,
+)
+from custom_components.unifi_access_intercom.hap.pull import Pull
 from custom_components.unifi_access_intercom.hap.recorder import IntercomRecorder
 from custom_components.unifi_access_intercom.hap.talkback import (
     TalkbackForwarder,
     rtp_header,
 )
 
+REAL_SLEEP = asyncio.sleep
 FAKE = Path(__file__).parent / "fake_ffmpeg"
 HIGH = "rtsps://192.0.2.1:7441/high"
 MEDIUM = "rtsps://192.0.2.1:7441/medium"
@@ -57,6 +74,15 @@ def calls(log: Path) -> list[list[str]]:
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+async def until(condition: Callable[[], object]) -> None:
+    """Wait up to 10 s for something another process causes."""
+    for _ in range(500):
+        if condition():
+            return
+        await REAL_SLEEP(0.02)
+    pytest.fail("it did not happen")
 
 
 class Clock:
@@ -90,6 +116,8 @@ def test_tlv_int_reads_little_endian_bytes() -> None:
 def test_input_args_rtsps_or_looped_file() -> None:
     assert input_args(HIGH)[-2:] == ["-i", HIGH]
     assert "-tls_verify" in input_args(HIGH)
+    # Without it ffmpeg waits for ever on a console that hangs.
+    assert input_args(HIGH)[input_args(HIGH).index("-timeout") + 1] == "10000000"
     assert input_args("fake.mp4")[:4] == ["-re", "-stream_loop", "-1", "-i"]
 
 
@@ -117,6 +145,25 @@ def test_live_args_copy_video_and_gain_on_opus() -> None:
     assert "pkt_size=1378" in args[args.index("vkey") + 1]
     assert "pkt_size=512" in args[-1]
     assert args[args.index("-payload_type") + 1] == "99"
+    # Our own socket hears the controller's reports, not ffmpeg.
+    assert "localrtcpport" not in " ".join(args)
+    # A restarted ffmpeg goes on with higher sequence numbers.
+    seqs = [args[i + 1] for i, a in enumerate(args) if a == "-seq"]
+    assert seqs == ["0", "0"]
+    again = live_args(LOW, config, gain_db=12, restarts=2)
+    assert [again[i + 1] for i, a in enumerate(again) if a == "-seq"] == ["32768"] * 2
+
+
+def test_controller_address_must_be_an_ip() -> None:
+    assert url_host("192.0.2.5") == "192.0.2.5"
+    assert url_host("2001:db8::1") == "[2001:db8::1]"
+    with pytest.raises(ValueError, match="does not appear to be"):
+        url_host("192.0.2.5:1?localaddr=x")
+
+
+def test_redact_hides_stream_keys() -> None:
+    text = f"Error opening input file {HIGH}?enableSrtp: srtp://192.0.2.5:1 failed"
+    assert redact(text) == "Error opening input file rtsps://... srtp://... failed"
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
@@ -166,37 +213,60 @@ def test_recording_args_with_and_without_audio() -> None:
     assert "-c:a" not in without
 
 
-def test_motion_area_and_share() -> None:
+def test_motion_area() -> None:
     assert area_for_sensitivity(1) == pytest.approx(motion.MAX_AREA)
     assert area_for_sensitivity(100) == pytest.approx(motion.MIN_AREA)
     assert area_for_sensitivity(500) == area_for_sensitivity(100)
-    assert changed_share(bytes(4), bytes([255, 0, 30, 10])) == 0.5
 
 
 def test_motion_holds_then_clears() -> None:
     clock = Clock()
     seen: list[bool] = []
-    detector = MotionDetector(LOW, seen.append, sensitivity=100, clock=clock)
-    still = bytes(100)
-    moved = bytes([200]) * 100
-    detector.feed(still)
-    detector.feed(still)
+    detector = MotionDetector(lambda: LOW, seen.append, sensitivity=100, clock=clock)
+    still = bytes(motion.FRAME)
+    moved = bytes([1]) * 10 + bytes(motion.FRAME - 10)
+    detector.feed(still + still)
     assert seen == []
-    detector.feed(moved)
+    detector.feed(moved[:5])
+    assert seen == []
+    detector.feed(moved[5:])
     assert seen == [True]
     clock.now += 5
-    detector.feed(moved)
+    detector.feed(still)
     assert seen == [True]
     clock.now += motion.HOLD_S
-    detector.feed(moved)
+    detector.feed(still)
     assert seen == [True, False]
     assert detector.frames == 5
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+def test_motion_filter_marks_changed_pixels() -> None:
+    """The top half turns from black to white in the second second."""
+    args = motion_args("x", width=6, height=8, fps=3, threshold=25)
+    video = args[args.index("-an") :]
+    done = subprocess.run(  # noqa: S603
+        [
+            *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"),
+            (
+                "color=black:s=60x80:r=15:d=2,"
+                "drawbox=h=40:color=white:t=fill:enable='gte(t,1)'"
+            ),
+            *video,
+        ],
+        capture_output=True,
+        check=True,
+    )
+    frames = [done.stdout[i : i + 48] for i in range(0, len(done.stdout), 48)]
+    changed = [frame.count(1) for frame in frames]
+    assert sum(changed) == pytest.approx(24, abs=6)
+    assert changed.count(0) == len(changed) - 1
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
 async def test_motion_detector_reads_ffmpeg_frames(fake_ffmpeg: Path) -> None:
     seen: list[bool] = []
-    detector = MotionDetector(LOW, seen.append, sensitivity=50)
+    detector = MotionDetector(lambda: LOW, seen.append, sensitivity=50)
     detector.start()
     detector.start()  # idempotent
     for _ in range(100):
@@ -209,28 +279,155 @@ async def test_motion_detector_reads_ffmpeg_frames(fake_ffmpeg: Path) -> None:
     assert seen == [True, False]
     assert not detector.running
     args = calls(fake_ffmpeg)[0]
-    assert "fps=3,scale=60:80,format=gray" in args
+    assert "fps=3,scale=60:80,format=gray" in args[args.index("-vf") + 1]
     assert LOW in args
 
 
-async def test_motion_detector_restarts_with_backoff(
+class FastSleep:
+    """Skip real waiting; remember the pauses between attempts."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, clock: Clock) -> None:
+        self.pauses: list[float] = []
+        self._clock = clock
+        self.real = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", self)
+
+    async def __call__(self, delay: float) -> None:
+        if delay >= 1:
+            self.pauses.append(delay)
+        self._clock.now += delay
+        await self.real(0.001)
+
+
+async def test_pull_tries_again_with_growing_pauses(
+    fake_ffmpeg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("FAKE_FFMPEG_FAIL", "mpegts")
+    monkeypatch.setattr(pull, "OUTAGE_S", 5.0)
+    clock = Clock()
+    notes: list[str] = []
+    outages: list[str | None] = []
+    sleep = FastSleep(monkeypatch, clock)
+    buffer = TsPrebuffer(
+        HIGH, 10, clock=clock, note=notes.append, on_outage=outages.append
+    )
+    buffer.start()
+    await until(lambda: len(sleep.pauses) >= 7)
+    assert buffer.running
+    assert not buffer.pull.flowing
+    assert sleep.pauses[:7] == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+    assert buffer.pull.last_error == "the stream ended: fake failure"
+    # One warning, one note and one report per outage, however long it lasts.
+    assert caplog.text.count("trying again") == 1
+    assert notes == ["Video buffer lost: the stream ended: fake failure"]
+    assert outages == ["the stream ended: fake failure"]
+    # The stream comes back and stays.
+    monkeypatch.delenv("FAKE_FFMPEG_FAIL")
+    monkeypatch.setattr(pull, "HEALTHY_S", 0.0)
+    monkeypatch.setattr(pull, "STALL_S", 1e9)
+    buffer.pull._stall_s = 1e9
+    seen = len(sleep.pauses)
+    await until(lambda: buffer.pull.flowing)
+    await buffer.stop()
+    assert outages[-1] is None
+    assert len(sleep.pauses) <= seen + 1
+
+
+async def test_pull_starts_over_when_the_stream_hangs(
     fake_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rawvideo")
-    sleeps: list[float] = []
-    real_sleep = asyncio.sleep
-
-    async def fast_sleep(delay: float) -> None:
-        sleeps.append(delay)
-        await real_sleep(0)
-
-    detector = MotionDetector(LOW, lambda _: None)
-    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    monkeypatch.setenv("FAKE_FFMPEG_HANG", "rawvideo")
+    detector = MotionDetector(lambda: LOW, lambda _: None)
+    detector.pull._stall_s = 0.3
     detector.start()
-    while len(sleeps) < 3:
-        await real_sleep(0.02)
+    await until(lambda: len(calls(fake_ffmpeg)) >= 2)
+    assert detector.pull.last_error == "no data for 0 s"
+    assert detector.pull.restarts >= 1
     await detector.stop()
-    assert sleeps[:3] == [1.0, 2.0, 4.0]
+
+
+async def test_pull_survives_a_missing_ffmpeg_and_a_broken_consumer(
+    fake_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = Pull("Test", list, lambda _: None, ffmpeg="/nonexistent/ffmpeg")
+    missing.start()
+    await until(lambda: missing.last_error)
+    assert missing.last_error is not None
+    assert missing.last_error.startswith("ffmpeg did not start")
+    assert missing.running
+    await missing.stop()
+    await missing.stop()
+
+    def broken(_data: bytes) -> None:
+        msg = "bug"
+        raise RuntimeError(msg)
+
+    buggy = Pull("Test", lambda: ["-f", "rawvideo", "-"], broken)
+    buggy.start()
+    await until(lambda: buggy.last_error)
+    assert buggy.last_error == "unexpected RuntimeError"
+    assert buggy.running
+    await buggy.stop()
+
+    def no_pipe() -> None:
+        msg = "too many open files"
+        raise OSError(msg)
+
+    monkeypatch.setattr(os, "pipe", no_pipe)
+    full = Pull("Test", list, lambda _: None)
+    full.start()
+    await until(lambda: full.last_error)
+    assert full.last_error is not None
+    assert "too many open files" in full.last_error
+    await full.stop()
+
+
+async def test_pull_reports_the_end_of_an_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    monkeypatch.setattr(pull, "OUTAGE_S", 0.0)
+    monkeypatch.setattr(pull, "HEALTHY_S", 0.3)
+    online = tmp_path / "online"
+    script = (
+        "import pathlib,sys,time\n"
+        f"if not pathlib.Path({str(online)!r}).exists(): sys.exit('offline')\n"
+        "while True: print('data', flush=True); time.sleep(0.05)\n"
+    )
+    outages: list[str | None] = []
+    notes: list[str] = []
+    stream = Pull(
+        "Test",
+        lambda: ["-c", script],
+        lambda _: None,
+        ffmpeg=sys.executable,
+        on_outage=outages.append,
+        note=notes.append,
+        max_delay=0.1,
+    )
+    stream.start()
+    await until(lambda: outages)
+    assert outages == ["the stream ended: offline"]
+    online.touch()
+    await until(lambda: len(outages) == 2)
+    assert outages[1] is None
+    assert stream.flowing
+    assert "Test: working again after" in caplog.text
+    assert notes[-1].startswith("Test back after")
+    await stream.stop()
+
+
+def test_pipe_keeps_its_size_where_it_cannot_grow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read, write = os.pipe()
+    assert pull._enlarge(read) == pull.PIPE_SIZE
+    monkeypatch.setattr(pull, "PIPE_SIZE", -1)
+    assert pull._enlarge(read) == pull.DEFAULT_PIPE_SIZE
+    os.close(read)
+    os.close(write)
 
 
 def _ts(pid: int, *, start: bool = False, key: bool = False) -> bytes:
@@ -245,59 +442,129 @@ PAT = PAT.ljust(188, b"\xff")
 PMT = _ts(0x1000, start=True)
 
 
+KEY = _ts(0x100, start=True, key=True)
+NEXT = _ts(0x100, start=True)
+MORE = _ts(0x100)
+SOUND = _ts(0x101, start=True)
+
+
 def test_prebuffer_replays_from_the_first_keyframe_in_the_window() -> None:
     clock = Clock()
     buffer = TsPrebuffer(HIGH, keep_s=12, clock=clock)
-    buffer.feed(PAT)
-    buffer.feed(PMT)
+    buffer.feed(PAT + PMT)
     for _ in range(4):  # a keyframe every 5 s
-        buffer.feed(_ts(0x100, start=True, key=True))
-        buffer.feed(_ts(0x101, start=True))
-        buffer.feed(_ts(0x100, start=True))
+        buffer.feed(KEY + SOUND + NEXT)
         clock.now += 5
-    # The last keyframe chunk is cut once the next video unit starts.
-    buffer.feed(_ts(0x100, start=True, key=True))
+    buffer.feed(NEXT + KEY)
     replay = buffer.subscribe(4)
-    assert replay.head.startswith(PAT + PMT)
-    assert 0 < replay.reach_s <= 5
+    assert replay.head == PAT + PMT + KEY
+    assert replay.reach_s == 0
+    clock.now += 1
+    replay = buffer.subscribe(7)
+    assert replay.head == PAT + PMT + KEY + SOUND + NEXT + NEXT + KEY
+    assert replay.reach_s == 6
     # A wide window starts at the oldest keyframe still kept.
-    wide = buffer.subscribe(60)
-    assert wide.reach_s > replay.reach_s
-    for _ in range(70):  # long enough to be cut and sent on
-        buffer.feed(_ts(0x100, start=True))
-    assert replay.queue.get_nowait()
+    assert buffer.subscribe(60).reach_s == 11
+    buffer.feed(NEXT)
+    assert replay.queue.get_nowait() == NEXT
     buffer.unsubscribe(replay)
     buffer.unsubscribe(replay)
-    assert buffer.last_keyframe() is not None
+    assert buffer.size == 9 * 188
 
 
-def test_prebuffer_cuts_long_chunks_and_has_no_keyframe_yet() -> None:
+def test_prebuffer_takes_blocks_cut_anywhere() -> None:
+    stream = PAT + PMT + KEY + MORE + SOUND + NEXT + KEY + MORE + NEXT
+    whole = TsPrebuffer(HIGH, keep_s=10)
+    whole.feed(stream)
+    pieces = TsPrebuffer(HIGH, keep_s=10)
+    for i in range(0, len(stream), 101):
+        pieces.feed(stream[i : i + 101])
+    expected = PAT + PMT + KEY + MORE
+    assert whole.last_keyframe() == pieces.last_keyframe() == expected
+    assert whole.subscribe(5).head == pieces.subscribe(5).head
+    with pytest.raises(LostSyncError):
+        whole.feed(b"x" * 188)
+
+
+def test_prebuffer_forgets_the_picture_of_a_stream_that_hangs() -> None:
     clock = Clock()
-    buffer = TsPrebuffer(HIGH, keep_s=10, clock=clock)
+    buffer = TsPrebuffer(HIGH, keep_s=30, clock=clock)
     assert buffer.last_keyframe() is None
-    for _ in range(70):
-        buffer.feed(_ts(0x100, start=True))
-    replay = buffer.subscribe(4)
-    assert replay.reach_s == 0.0
+    buffer.feed(PAT + PMT + NEXT)
     assert buffer.last_keyframe() is None
+    assert buffer.subscribe(4).reach_s == 0.0
+    buffer.feed(KEY + NEXT)
+    assert buffer.last_keyframe() is not None
+    clock.now += prebuffer.MAX_KEYFRAME_AGE_S + 1
+    assert buffer.last_keyframe() is None
+    clock.now += 30
+    assert buffer.subscribe(4).head == PAT + PMT
 
 
 def test_prebuffer_snapshot_skips_a_keyframe_still_arriving() -> None:
-    clock = Clock()
-    buffer = TsPrebuffer(HIGH, keep_s=30, clock=clock)
-    buffer.feed(PAT)
-    buffer.feed(PMT)
-    buffer.feed(_ts(0x100, start=True, key=True))
-    buffer.feed(_ts(0x100, start=True))
-    clock.now += 5
-    buffer.feed(_ts(0x100, start=True, key=True))
-    buffer.feed(_ts(0x100, start=True))
-    older = buffer.last_keyframe()
-    assert older is not None
-    clock.now += 1
-    newer = buffer.last_keyframe()
-    assert newer is not None
-    assert len(older) > len(newer)
+    buffer = TsPrebuffer(HIGH, keep_s=30)
+    buffer.feed(PAT + PMT + KEY + MORE + SOUND + NEXT)
+    buffer.feed(KEY)
+    buffer.feed(MORE + MORE)
+    assert buffer.last_keyframe() == PAT + PMT + KEY + MORE + SOUND
+    buffer.feed(NEXT)
+    assert buffer.last_keyframe() == PAT + PMT + KEY + MORE + MORE
+
+
+def test_prebuffer_ends_a_replay_nobody_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(prebuffer, "MAX_BACKLOG", 3 * 188)
+    buffer = TsPrebuffer(HIGH, keep_s=30)
+    replay = buffer.subscribe(4)
+    for _ in range(5):
+        buffer.feed(NEXT)
+    chunks = [replay.queue.get_nowait() for _ in range(replay.queue.qsize())]
+    assert chunks == [NEXT, NEXT, NEXT, None]
+
+
+async def test_prebuffer_runs_for_as_long_as_one_doorbell_needs_it(
+    fake_ffmpeg: Path,
+) -> None:
+    buffer = TsPrebuffer(HIGH, keep_s=10)
+    first, second = (
+        IntercomRecorder(HIGH, gain_db=lambda: 0.0, prebuffer=buffer) for _ in range(2)
+    )
+    await first.set_armed(True)
+    await second.set_armed(True)
+    await first.set_armed(False)
+    assert buffer.running
+    await second.close()
+    assert not buffer.running
+    assert len(calls(fake_ffmpeg)) <= 1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+def test_prebuffer_keyframe_makes_a_picture(tmp_path: Path) -> None:
+    """A real stream: exactly one keyframe is enough for the snapshot."""
+    stream = tmp_path / "stream.ts"
+    subprocess.run(  # noqa: S603
+        [
+            *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"),
+            "testsrc2=s=240x320:r=30:d=3",
+            *("-f", "lavfi", "-i", "sine=d=3", "-g", "45", "-bf", "0"),
+            *("-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"),
+            *("-f", "mpegts", str(stream)),
+        ],
+        check=True,
+    )
+    data = stream.read_bytes()
+    buffer = TsPrebuffer(HIGH, keep_s=30)
+    for i in range(0, len(data), 10_000):
+        buffer.feed(data[i : i + 10_000])
+    picture = buffer.last_keyframe()
+    assert picture is not None
+    assert len(picture) < len(data) / 4
+    done = subprocess.run(  # noqa: S603
+        [*("ffmpeg",), *snapshot_args(list(ffmpeg.TS_INPUT), 160)],
+        input=picture,
+        capture_output=True,
+        check=True,
+    )
+    assert done.stdout.startswith(b"\xff\xd8")
 
 
 async def test_prebuffer_pulls_through_ffmpeg(fake_ffmpeg: Path) -> None:
@@ -359,6 +626,34 @@ async def test_recorder_replays_the_prebuffer_when_armed(fake_ffmpeg: Path) -> N
     await recorder.set_armed(False)
     assert not recorder.prebuffer.running
     await recorder.close()
+
+
+@pytest.mark.parametrize("ends", [True, False])
+async def test_recorder_feeds_ffmpeg_until_the_stream_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    ends: bool,  # noqa: FBT001
+) -> None:
+    """The buffer ends the replay, or nothing comes any more."""
+    monkeypatch.setattr(recorder_module, "STALL_S", 0.2)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    replay = prebuffer.Replay(b"head", 1.0)
+    assert replay.put(b" one")
+    assert replay.put(b" two")
+    if ends:
+        replay.queue.put_nowait(None)
+    await recorder_module._feed(proc, replay)
+    assert proc.stdout is not None
+    assert await proc.stdout.read() == b"head one two"
+    assert replay.backlog == 0
+    # ffmpeg is gone: nothing to do.
+    await proc.wait()
+    await recorder_module._feed(proc, prebuffer.Replay(b"x" * 100_000, 1.0))
 
 
 async def test_recorder_ends_at_the_cap(
