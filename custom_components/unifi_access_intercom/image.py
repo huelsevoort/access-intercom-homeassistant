@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import override
 
 from homeassistant.components.image import Image, ImageEntity
@@ -59,12 +60,19 @@ class DoorThumbnail(UnifiAccessIntercomEntity, ImageEntity):
         self._attr_device_info = {"identifiers": {(DOMAIN, intercom_id)}}
         self._attr_translation_placeholders = {"door": door.name}
         self._path: str | None = None
+        self._version: tuple[str | None, datetime | None] | None = None
         self._take(door)
 
     def _take(self, door: Door) -> None:
-        """Adopt the Door's thumbnail if it is a new one."""
-        if door.thumbnail_path == self._path:
+        """Adopt the Door's thumbnail if it is a new one.
+
+        A new path or a newer timestamp both mean a new picture, in case the
+        controller rewrites the file in place.
+        """
+        version = (door.thumbnail_path, door.thumbnail_updated_at)
+        if version == self._version:
             return
+        self._version = version
         self._path = door.thumbnail_path
         self._cached_image = None
         self._attr_image_last_updated = (
@@ -81,18 +89,20 @@ class DoorThumbnail(UnifiAccessIntercomEntity, ImageEntity):
 
     @override
     async def async_image(self) -> bytes | None:
-        """Download the thumbnail once per path."""
+        """Download each new thumbnail once."""
         if self._cached_image is not None:
             return self._cached_image.content
-        if self._path is None:
+        if (version := self._version) is None or (path := self._path) is None:
             return None
         try:
-            content = await self.coordinator.client.get_static(self._path)
+            content = await self.coordinator.client.get_static(path)
         except UnifiAccessError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="thumbnail_failed",
                 translation_placeholders={"error": str(err)},
             ) from err
-        self._cached_image = Image(self.content_type, content)
+        # A newer thumbnail may have arrived while this one downloaded.
+        if version == self._version:
+            self._cached_image = Image(self.content_type, content)
         return content

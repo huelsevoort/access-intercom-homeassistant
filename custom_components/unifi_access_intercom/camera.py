@@ -26,20 +26,20 @@ async def async_setup_entry(
 ) -> None:
     """Add the camera when the owner gave a stream URL.
 
-    One URL per entry, so it belongs to the (first) Intercom. Once the URL is
-    removed, the camera goes too instead of lingering as unavailable.
+    One URL per entry, so it belongs to the Intercom with the lowest id (stable
+    whatever order the API lists them in). Once the URL is removed, the camera
+    goes too instead of lingering as unavailable.
     """
     url: str | None = entry.data.get(CONF_RTSPS_URL)
-    intercoms = entry.runtime_data.data.intercoms
-    if not intercoms:
-        return
-    if url:
+    intercoms = sorted(entry.runtime_data.data.intercoms, key=lambda d: d.id)
+    if url and intercoms:
         async_add_entities([IntercomCamera(entry.runtime_data, intercoms[0], url)])
         return
     registry = er.async_get(hass)
-    unique_id = f"{intercoms[0].id}_{IntercomCamera.key}"
-    if entity_id := registry.async_get_entity_id(CAMERA_DOMAIN, DOMAIN, unique_id):
-        registry.async_remove(entity_id)
+    for intercom in intercoms:
+        unique_id = f"{intercom.id}_{IntercomCamera.key}"
+        if entity_id := registry.async_get_entity_id(CAMERA_DOMAIN, DOMAIN, unique_id):
+            registry.async_remove(entity_id)
 
 
 class IntercomCamera(UnifiAccessIntercomEntity, Camera):

@@ -23,7 +23,7 @@ async def test_diagnostics_redact_secrets(
 ) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN,
-        title="Front Door",
+        title=HOST,
         unique_id=HOST,
         data={**USER_INPUT, CONF_RTSPS_URL: RTSPS_URL},
     )

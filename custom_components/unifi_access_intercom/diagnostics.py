@@ -14,8 +14,9 @@ from homeassistant.core import HomeAssistant
 from .const import CONF_RTSPS_URL
 from .coordinator import UnifiAccessIntercomConfigEntry
 
-# The unique id is the host, and the RTSPS URL carries the stream key.
-TO_REDACT = {CONF_API_TOKEN, CONF_HOST, CONF_RTSPS_URL, "unique_id"}
+# The unique id is the host, so is the title without an Intercom, and the
+# RTSPS URL carries the stream key.
+TO_REDACT = {CONF_API_TOKEN, CONF_HOST, CONF_RTSPS_URL, "title", "unique_id"}
 
 
 async def async_get_config_entry_diagnostics(

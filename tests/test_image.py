@@ -153,3 +153,43 @@ async def test_thumbnail_keeps_last_picture_when_door_vanishes(
     after = hass.states.get(IMAGE)
     assert after is not None
     assert after.state == before.state
+
+
+async def test_thumbnail_rewritten_in_place(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    await _setup(hass, config_entry)
+    await async_get_image(hass, IMAGE)
+    mock_client.get_topology.return_value = _topology(RECORDED_PATH, 1766300900)
+    freezer.tick(UPDATE_INTERVAL + timedelta(seconds=1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    state = hass.states.get(IMAGE)
+    assert state is not None
+    assert state.state == datetime.fromtimestamp(1766300900, UTC).isoformat()
+    await async_get_image(hass, IMAGE)
+    assert mock_client.get_static.await_count == 2
+
+
+async def test_thumbnail_changing_during_download_is_not_cached_stale(
+    hass: HomeAssistant, mock_client: MagicMock, config_entry: MockConfigEntry
+) -> None:
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    new_path = "/preview/reader_000000000000_door000000000000000947d_1766300600.jpg"
+    fresh = b"\xff\xd8\xff\xe0fresh"
+
+    async def download(path: str) -> bytes:
+        if path == RECORDED_PATH:
+            coordinator.async_set_updated_data(_topology(new_path, 1766300600))
+            return THUMBNAIL
+        return fresh
+
+    mock_client.get_static.side_effect = download
+    assert (await async_get_image(hass, IMAGE)).content == THUMBNAIL
+    assert (await async_get_image(hass, IMAGE)).content == fresh
+    mock_client.get_static.assert_awaited_with(new_path)

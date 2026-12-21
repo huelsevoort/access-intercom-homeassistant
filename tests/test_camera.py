@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,10 +20,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from unifi_access_intercom import Topology
 
 from custom_components.unifi_access_intercom.const import CONF_RTSPS_URL, DOMAIN
 
-from .conftest import INTERCOM_ID, RTSPS_URL, USER_INPUT
+from .conftest import INTERCOM_ID, RTSPS_URL, USER_INPUT, load
 
 CAMERA = "camera.front_door"
 
@@ -250,3 +252,45 @@ async def test_snapshot_comes_from_the_stream(
         image = await async_get_image(hass, CAMERA)
     assert image.content == frame
     from_stream.assert_awaited_once()
+
+
+async def test_camera_on_lowest_intercom_id_and_removed_from_all(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    camera_entry: MockConfigEntry,
+    mock_stream_probe: AsyncMock,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    devices = copy.deepcopy(load("devices.json"))
+    second = copy.deepcopy(
+        next(d for location in devices for d in location if d["id"] == INTERCOM_ID)
+    )
+    second["id"] = "intercom0000000000000aaaa"
+    devices.append([second])
+    mock_client.get_topology.return_value = Topology.from_api(
+        devices, load("doors.json")
+    )
+    await _setup(hass, camera_entry)
+    cameras = [
+        e
+        for e in er.async_entries_for_config_entry(
+            entity_registry, camera_entry.entry_id
+        )
+        if e.domain == "camera"
+    ]
+    assert [e.unique_id for e in cameras] == ["intercom0000000000000aaaa_camera"]
+    # A camera left on the other Intercom from an earlier order goes too.
+    entity_registry.async_get_or_create(
+        "camera", DOMAIN, f"{INTERCOM_ID}_camera", config_entry=camera_entry
+    )
+
+    result = await camera_entry.start_reconfigure_flow(hass)
+    await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    await hass.async_block_till_done()
+    assert not [
+        e
+        for e in er.async_entries_for_config_entry(
+            entity_registry, camera_entry.entry_id
+        )
+        if e.domain == "camera"
+    ]
