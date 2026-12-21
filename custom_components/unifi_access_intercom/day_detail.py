@@ -1,0 +1,99 @@
+"""Teach the night picture what the camera sees by day and in an empty night.
+
+Every few minutes this looks whether another picture is wanted, takes one the
+way a preview is taken, and keeps what was learned in ``.storage`` (it stays
+private to this Home Assistant and goes with the config entry).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+from functools import partial
+from pathlib import Path
+from typing import Final
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import STORAGE_DIR
+from homeassistant.util import dt as dt_util
+
+from .const import DOMAIN
+from .hap.accessory import SnapshotError
+from .hap.scene import HEIGHT, Scene
+
+_LOGGER = logging.getLogger(__name__)
+
+INTERVAL: Final = timedelta(minutes=10)
+# Bright enough to learn from once the sun is this high (degrees).
+DAY_SUN_ELEVATION: Final = 5.0
+
+
+def scene_file(hass: HomeAssistant, entry_id: str) -> Path:
+    """Path of what was learned about an entry's camera."""
+    return Path(hass.config.path(STORAGE_DIR, f"{DOMAIN}.{entry_id}.homekit.scene.npz"))
+
+
+class DayDetail:
+    """Learn the scene over days without anyone's help."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry_id: str,
+        sun_elevation: Callable[[], float],
+        take: Callable[[int], Awaitable[tuple[bytes, bool]]],
+    ) -> None:
+        """``take`` returns a picture and whether it is a filtered night one."""
+        self._hass = hass
+        self._path = scene_file(hass, entry_id)
+        self._sun_elevation = sun_elevation
+        self._take = take
+        self._busy = False
+        self._unsub: Callable[[], None] | None = None
+        self.scene = Scene()
+
+    async def async_start(self) -> None:
+        """Load what is known and go on learning."""
+        self.scene = await self._hass.async_add_executor_job(Scene.load, self._path)
+        self._unsub = async_track_time_interval(
+            self._hass, self.async_learn, INTERVAL, cancel_on_shutdown=True
+        )
+
+    def async_stop(self) -> None:
+        """Stop learning (idempotent); what is known is stored already."""
+        if self._unsub is not None:
+            self._unsub()
+            self._unsub = None
+
+    async def async_forget(self) -> None:
+        """Start over: the camera or the yard has changed."""
+        self.scene.forget()
+        await self._hass.async_add_executor_job(self._path.unlink, True)  # noqa: FBT003
+
+    async def async_learn(self, _now: datetime | None = None) -> None:
+        """Take a picture if one is wanted at this time of day."""
+        now = dt_util.now()
+        stamp = now.timestamp()
+        # Evening and morning belong to the same night.
+        night = (now - timedelta(hours=12)).toordinal()
+        day = self._sun_elevation() > DAY_SUN_ELEVATION
+        due = self.scene.day_due(stamp) if day else self.scene.night_due(stamp, night)
+        if self._busy or not due:
+            return
+        self._busy = True
+        try:
+            image, filtered = await self._take(HEIGHT)
+            if day and not filtered:
+                learn = partial(self.scene.learn_day, image, stamp)
+            elif filtered and not day:
+                learn = partial(self.scene.learn_night, image, stamp, night)
+            else:  # twilight, or the night filter failed
+                return
+            if await self._hass.async_add_executor_job(learn):
+                await self._hass.async_add_executor_job(self.scene.save, self._path)
+        except (SnapshotError, OSError) as err:
+            _LOGGER.debug("Learned nothing from the camera this time: %s", err)
+        finally:
+            self._busy = False

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Stand-in for ffmpeg in tests: logs its arguments, emits canned output.
+
+The output format decides what it writes: fragmented MP4 (HKSV), changed
+pixels (motion), MPEG-TS (prebuffer), a JPEG (snapshot); RTP (live view)
+just waits to be stopped.
+"""
+
+import json
+import os
+import struct
+import sys
+import time
+
+args = sys.argv[1:]
+if log := os.environ.get("FAKE_FFMPEG_LOG"):
+    with open(log, "a") as f:
+        f.write(json.dumps(args) + "\n")
+out = sys.stdout.buffer
+
+
+def box(kind: bytes, body: bytes = b"") -> bytes:
+    return struct.pack(">I", 8 + len(body)) + kind + body
+
+
+def fmt() -> str:
+    formats = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-f"]
+    return formats[-1] if formats else ""
+
+
+def ts(pid: int, *, start: bool = False, key: bool = False, payload: bytes = b"") -> bytes:
+    flags = 0x40 if start else 0
+    head = bytes([0x47, flags | (pid >> 8), pid & 0xFF])
+    if key:
+        head += bytes([0x30, 1, 0x40])  # adaptation field with RAI
+    else:
+        head += bytes([0x10])
+    return (head + payload).ljust(188, b"\xff")
+
+
+def wait() -> None:
+    while True:
+        time.sleep(1)
+
+
+kind = fmt()
+if kind in os.environ.get("FAKE_FFMPEG_HANG", "none"):
+    wait()
+if "pipe:0" in args:
+    sys.stdin.buffer.read(1)
+if "-vf" in args and kind == "rtp" and os.environ.get("FAKE_FFMPEG_NIGHT_FAIL"):
+    sys.stderr.write("fake night failure\n")
+    sys.exit(1)
+if os.environ.get("FAKE_FFMPEG_FAIL") and kind in os.environ["FAKE_FFMPEG_FAIL"].split(","):
+    sys.stderr.write("fake failure\n")
+    sys.exit(1)
+if kind == "mp4":
+    out.write(box(b"ftyp", b"isom") + box(b"moov", b"m"))
+    for i in range(int(os.environ.get("FAKE_FFMPEG_FRAGMENTS", "3"))):
+        out.write(box(b"moof", bytes([i])) + box(b"mdat", b"x" * 100))
+        out.flush()
+        time.sleep(float(os.environ.get("FAKE_FFMPEG_FRAGMENT_S", "0")))
+elif kind == "rawvideo":
+    still = bytes(60 * 80)
+    moving = bytes([1]) * (60 * 80)
+    out.write(still + still + moving[:100])  # frames may come in pieces
+    out.flush()
+    out.write(moving[100:] + still + still)
+    out.flush()
+elif kind == "mpegts":
+    # PAT pointing at PMT PID 0x1000, then a PMT, then video and audio.
+    pat_payload = bytes([0, 0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00])
+    out.write(ts(0, start=True, payload=pat_payload))
+    out.write(ts(0x1000, start=True, payload=b"pmt"))
+    for _ in range(2):
+        out.write(ts(0x100, start=True, key=True, payload=b"I"))
+        out.write(ts(0x100, payload=b"i"))
+        out.write(ts(0x101, start=True, payload=b"a"))
+        out.write(ts(0x100, start=True, payload=b"P"))
+    out.flush()
+    wait()
+elif kind in ("image2", "image2pipe", "mjpeg"):
+    time.sleep(float(os.environ.get("FAKE_FFMPEG_IMAGE_S", "0")))
+    if kind == "image2pipe":
+        out.write(b"\xff\xd8noisy\xff\xd9")
+    out.write(b"\xff\xd8fake-jpeg\xff\xd9")
+elif kind == "h264":
+    if os.environ.get("FAKE_FFMPEG_V4L2"):
+        out.write(b"\x00\x00\x00\x01\x67")
+elif kind == "rtp":
+    sys.stderr.write("live view running\n")
+    sys.stderr.flush()
+    wait()

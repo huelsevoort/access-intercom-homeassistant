@@ -1,5 +1,5 @@
 {
   "name": "UniFi Access Intercom",
-  "homeassistant": "2026.10.0",
+  "homeassistant": "2027.1.0.dev0",
   "render_readme": true
 }

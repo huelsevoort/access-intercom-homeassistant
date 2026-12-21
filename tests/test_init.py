@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STOP,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -18,8 +25,18 @@ from unifi_access_intercom import (
 )
 
 from custom_components.unifi_access_intercom.const import DOMAIN
+from custom_components.unifi_access_intercom.coordinator import (
+    REJECTIONS_BEFORE_REAUTH,
+)
 
-from .conftest import DOOR_ID, INTERCOM_ID, VIEWER_IDS, load
+from .conftest import (
+    CALL_TARGET_IDS,
+    DOOR_ID,
+    INTERCOM_ID,
+    VIEWER_IDS,
+    load,
+    pass_time,
+)
 
 
 async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
@@ -80,29 +97,77 @@ async def test_connectivity_sensors(
     assert state_of(DOOR_ID) == STATE_ON
 
 
-@pytest.mark.parametrize(
-    ("error", "state"),
-    [
-        (UnifiAccessConnectionError("down"), ConfigEntryState.SETUP_RETRY),
-        (
-            UnifiAccessAuthenticationError("CODE_AUTH_FAILED"),
-            ConfigEntryState.SETUP_ERROR,
-        ),
-    ],
-)
-async def test_setup_errors(
-    hass: HomeAssistant,
-    mock_client: MagicMock,
-    config_entry: MockConfigEntry,
-    error: Exception,
-    state: ConfigEntryState,
+async def test_setup_retries_an_unreachable_controller(
+    hass: HomeAssistant, mock_client: MagicMock, config_entry: MockConfigEntry
 ) -> None:
-    mock_client.get_topology.side_effect = error
+    mock_client.get_topology.side_effect = UnifiAccessConnectionError("down")
     await _setup(hass, config_entry)
-    assert config_entry.state is state
-    # A rejected token asks the owner for a new one.
-    reauth = list(config_entry.async_get_active_flows(hass, {"reauth"}))
-    assert bool(reauth) is (state is ConfigEntryState.SETUP_ERROR)
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_setup_believes_a_rejected_token_only_after_a_while(
+    hass: HomeAssistant, mock_client: MagicMock, config_entry: MockConfigEntry
+) -> None:
+    """After a power cut the controller refuses valid tokens while it starts."""
+    mock_client.get_topology.side_effect = UnifiAccessAuthenticationError("401")
+
+    async def retry() -> ConfigEntryState:
+        """Let the next setup attempt start and finish (in the background)."""
+        await pass_time(hass, 200)
+        for _ in range(100):
+            if config_entry.state is not ConfigEntryState.SETUP_IN_PROGRESS:
+                break
+            await asyncio.sleep(0.01)
+        return config_entry.state
+
+    await _setup(hass, config_entry)
+    for _ in range(REJECTIONS_BEFORE_REAUTH - 2):
+        assert await retry() is ConfigEntryState.SETUP_RETRY
+        assert not list(config_entry.async_get_active_flows(hass, {"reauth"}))
+    assert await retry() is ConfigEntryState.SETUP_ERROR
+    # Now it asks the owner for a new one, which starts with a clean slate.
+    assert list(config_entry.async_get_active_flows(hass, {"reauth"}))
+    assert await hass.config_entries.async_reload(config_entry.entry_id) is False
+    mock_client.get_topology.side_effect = None
+    assert await retry() is ConfigEntryState.LOADED
+    assert config_entry.runtime_data.token_rejections == 0
+
+
+async def test_rejected_token_on_a_later_read_is_checked_too(
+    hass: HomeAssistant, mock_client: MagicMock, config_entry: MockConfigEntry
+) -> None:
+    await _setup(hass, config_entry)
+    mock_client.get_topology.side_effect = UnifiAccessAuthenticationError("401")
+    coordinator = config_entry.runtime_data
+    for _ in range(REJECTIONS_BEFORE_REAUTH - 1):
+        await coordinator.async_refresh()
+        assert not list(config_entry.async_get_active_flows(hass, {"reauth"}))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert list(config_entry.async_get_active_flows(hass, {"reauth"}))
+
+
+async def test_slow_log_does_not_hold_up_setup(
+    hass: HomeAssistant, mock_client: MagicMock, config_entry: MockConfigEntry
+) -> None:
+    """Names and firmware from the log are extras, they may come later."""
+    release = asyncio.Event()
+
+    async def slow_names(**_: object) -> dict[str, str]:
+        await release.wait()
+        return {CALL_TARGET_IDS[0]: "Entry A"}
+
+    mock_client.get_call_target_names.side_effect = slow_names
+    with patch(
+        "custom_components.unifi_access_intercom.coordinator.BACKFILL_LIMIT_S", 0.01
+    ):
+        await _setup(hass, config_entry)
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert not config_entry.runtime_data.call_targets
+    release.set()
+    await pass_time(hass, 0)
+    known = config_entry.runtime_data.call_targets[CALL_TARGET_IDS[0]]
+    assert known.name == "Entry A"
 
 
 async def test_unload(
@@ -224,3 +289,30 @@ async def test_door_connectivity_follows_devices_at_door(
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.state == expected
+
+
+async def test_homekit_failure_does_not_cost_the_rest(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with patch(
+        "custom_components.unifi_access_intercom.HomeKitDoorbells.async_start",
+        side_effect=RuntimeError("boom"),
+    ):
+        await _setup(hass, config_entry)
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert "HomeKit doorbells could not start" in caplog.text
+
+
+async def test_homekit_stops_with_home_assistant(
+    hass: HomeAssistant, mock_client: MagicMock, config_entry: MockConfigEntry
+) -> None:
+    await _setup(hass, config_entry)
+    with patch.object(
+        config_entry.runtime_data.homekit, "async_stop", AsyncMock()
+    ) as stop:
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+        stop.assert_awaited_once()

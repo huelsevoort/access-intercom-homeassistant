@@ -2,7 +2,7 @@
 
 A Home Assistant custom integration (domain `unifi_access_intercom`) for the UniFi Access Intercom G3 and its **Access chain**: the Intercom, its Intercom Viewers and the Doors it releases. It talks to the official UniFi Access developer API through its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), and runs side by side with core `unifi_access`, `hass-unifi-access` and `unifiprotect`.
 
-Status: feature complete for the Access side (spec [#23](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)); a native HomeKit doorbell with talkback is planned. The integration follows the Home Assistant quality scale up to Platinum (see [`quality_scale.yaml`](custom_components/unifi_access_intercom/quality_scale.yaml)).
+Status: feature complete for the Access side (spec [#23](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)), plus a native HomeKit video doorbell with HKSV and Talkback ([#35](https://github.com/huelsevoort/access-intercom-homeassistant/issues/35)). The integration follows the Home Assistant quality scale up to Platinum (see [`quality_scale.yaml`](custom_components/unifi_access_intercom/quality_scale.yaml)).
 
 ## Supported devices
 
@@ -11,13 +11,13 @@ Status: feature complete for the Access side (spec [#23](https://github.com/huel
 | UniFi Access Intercom G3 (`UA-G3-Intercom`) | Device with connectivity, doorbell event, camera (with an RTSPS URL), Door thumbnail, PIN entry and QR code sensors, evacuation and lockdown switches |
 | Intercom Viewer (`UA-Int-Viewer`) | Device with connectivity |
 | Door an Intercom releases | Device with lock, door position, access event, lock rule select, connectivity |
-| Call target (directory entry) | Device with doorbell event |
+| Call target (directory entry) | Device with doorbell event; optionally a **HomeKit doorbell** |
 
 Doors without an Intercom, readers, hubs and other Access devices are left to core `unifi_access`. Tested with UniFi Access 4.3 on a UDM SE; the developer API needs Access 2.2 or newer.
 
 ## Installation (HACS)
 
-Add this repository as a custom repository of type *Integration* in HACS, install **UniFi Access Intercom**, restart Home Assistant, then add the integration under Settings > Devices & services. Requires Home Assistant 2026.10 or newer.
+Add this repository as a custom repository of type *Integration* in HACS, install **UniFi Access Intercom**, restart Home Assistant, then add the integration under Settings > Devices & services. Requires Home Assistant 2027.1 or newer (HAP-python 6, the version core's HomeKit Bridge ships from 2027.1; ADR 0005).
 
 ## Setup
 
@@ -29,6 +29,33 @@ The flow tells you whether the console is unreachable, the token is invalid, or 
 3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration. Reconfigure also changes host, port and certificate verification (a console that got a new IP address is usually followed automatically); devices, entities and automations stay.
 
 Without a URL you still get an image entity with the latest Door thumbnail. It refreshes as soon as the controller pushes a new picture for the Door over the WebSocket.
+
+4. Optionally enter a UniFi OS API key (UniFi OS > Settings > Control Plane > Integrations). It is only needed for the HomeKit doorbell: Talkback, and the Intercom's medium and low RTSPS channels for small live views and motion detection. The key is checked by listing Protect's cameras.
+
+## HomeKit doorbell
+
+Each Call target can become its own HomeKit video doorbell, served by the integration itself (no HomeKit Bridge, Scrypted or Homebridge). On the integration, choose **Add HomeKit doorbell**, pick the Call target and whether the Door's lock appears next to it. A notification shows the setup code and QR code until a Home is paired; add it in the Home app like any accessory.
+
+What you get in Apple Home:
+
+- **Rings** of that Call target ring the doorbell on iPhone, Watch, HomePod and Apple TV. A Ring while no Home hub is connected is sent again as soon as one connects (hubs connect on demand).
+- **Live video** copied from the Intercom (1200x1600, no re-encode) with the microphone boosted (gain in the integration's options). Small views (notifications, Watch) come from the low or medium channel when a UniFi OS API key is set.
+- **Previews** (tile and notification pictures) can show just a part of the portrait picture, see [Preview crop](#preview-crop).
+- **Night picture** (option, off by default): once civil twilight ends, live view and the preview pictures are denoised over time and brightened, live at 960x1280 (768x1024 without a UniFi OS API key) and 15 fps. Live view costs about two CPU cores of a Raspberry Pi 4 while a view is open (less if its video encoder is usable), so only one view at a time gets it. Recordings stay unchanged. Preview pictures also get the fine edges of the day (roofs, fences, paving): the integration takes a picture now and then by day and at night, keeps them privately in `.storage`, and adds the day's detail only where the yard is still as empty as it learned, not on a person, a car or an animal. It is ready after about an hour of daylight and 20 minutes of night. These edges are not proof of what was there at night. After moving the Intercom, press **Relearn view**.
+- **HomeKit Secure Video** with a 4 s prebuffer that starts at a real keyframe of the Intercom's stream. Recordings are capped at 3 minutes. The hub only keeps clips in which it sees motion itself, so a Ring with nobody in the picture leaves no clip.
+- **Motion** for HKSV comes from Rings, Door events (unlock attempts, the Door opening) and, if turned on in the options, the integration's own motion detection on the Intercom's low channel. That also adds a motion sensor to Home Assistant.
+- **Talkback** (with a UniFi OS API key): your voice goes to Protect's talkback session as Opus, unchanged. The Intercom mutes its own microphone while it plays, so in practice it is half duplex.
+- **Unlock** from the lock tile in the doorbell notification; the Door relocks by itself.
+
+Each doorbell is its own accessory with its own port (from 21100) and pairing; with recording on it counts as one HKSV camera in your iCloud+ plan. Home Assistant must reach the Intercom on UDP 8181 for Talkback. Each doorbell's device in Home Assistant shows when a Home hub last connected.
+
+If you also use the **HomeKit Bridge**, exclude this integration's entities there, or the Door shows up twice. The Bridge path has no Talkback, records only on motion of the camera entity and has no prebuffer.
+
+Changing a doorbell (for example the lock tile) changes the accessory in Apple Home: turn recording off and on again in the Home app afterwards.
+
+## Preview crop
+
+The Intercom's picture is portrait, most previews are landscape. In the integration's options, choose **Preview crop** and follow the link: on the current camera picture you drag a frame (16:9, 4:3 or 1:1) around the part that previews should show, or go back to the whole picture. It applies to the still pictures in Apple Home and, unless you turn that off, to the camera entity's still pictures in Home Assistant, including `camera.snapshot`. Live view and HKSV recordings always show the whole picture. Saving restarts the integration, which interrupts a running live view or recording.
 
 ## Call targets
 
@@ -139,7 +166,8 @@ Entity ids depend on your device names; look them up under Settings > Devices & 
 
 ## Known limitations
 
-- Talkback (speaking through the Intercom) is not supported yet; it comes with the native HomeKit doorbell.
+- Talkback only works through the HomeKit doorbell, not from a Home Assistant dashboard.
+- The HomeKit doorbell uses Apple's classic camera stack (H.264); the HEVC-only HKSV stack of iOS 27 is out of scope while the Intercom streams H.264 only.
 - The Ring webhook's signature scheme (HMAC-SHA256 over timestamp and body) is not yet confirmed against a live controller. If deliveries are refused, a repair issue says so and Rings keep coming from the system log, a few seconds late.
 - Touch Pass (iPhone, Apple Watch) and PIN access are confirmed against a live controller; NFC card, QR and face access are recognised by assumed provider strings, and unknown ones show as `other`.
 - The PIN entry and QR code sensors only show whether the Intercom accepts them; the integration never turns access methods on or off. The QR code sensor is disabled by default.
@@ -152,6 +180,8 @@ Entity ids depend on your device names; look them up under Settings > Devices & 
 - **Cannot connect**: check that the console is reachable from Home Assistant on port 12445 and that *Verify SSL certificate* is off for its self-signed certificate.
 - **Missing permission**: the flow names the missing ones; edit the token in the Access app and add them.
 - **Repair issue "Rings arrive late"**: the controller cannot reach Home Assistant's internal URL. Set it under Settings > System > Network to an address the console can reach (not `localhost`), then reload.
+- **HomeKit doorbell looks offline**: check the *Last Home hub connection* sensor of the doorbell. If it is recent, the hub reaches Home Assistant and the problem is on the Apple side (for example a HomePod update). Make sure the doorbell's port (21100 and up) is reachable from the hubs.
+- **HKSV records nothing**: turn recording off and on again in the Home app; the hub has to select a recording configuration once.
 - **Camera fails**: copy the RTSPS URL again in Protect (the key changes when RTSPS is toggled) and enter it via *Reconfigure*.
 - **Entities unavailable**: the WebSocket is down; the log shows when it drops and comes back. If the token was refused, Home Assistant asks for a new one.
 - Download the diagnostics from the integration's menu when you open an issue. They leave out the token, host, stream key, webhook id and every name, and replace device ids (which can be MACs) with pseudonyms that differ on every download.

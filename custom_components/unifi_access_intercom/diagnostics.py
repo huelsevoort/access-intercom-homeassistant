@@ -20,7 +20,12 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_RTSPS_URL, CONF_WEBHOOK_ID
+from .const import (
+    CONF_PROTECT_API_KEY,
+    CONF_RTSPS_URL,
+    CONF_WEBHOOK_CONFIRMED,
+    CONF_WEBHOOK_ID,
+)
 from .coordinator import UnifiAccessIntercomConfigEntry
 
 if TYPE_CHECKING:
@@ -30,7 +35,9 @@ REDACTED = "**REDACTED**"
 TO_REDACT = {
     CONF_API_TOKEN,
     CONF_HOST,
+    CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
+    CONF_WEBHOOK_CONFIRMED,
     CONF_WEBHOOK_ID,
     "alias",
     "name",
@@ -115,6 +122,9 @@ async def async_get_config_entry_diagnostics(
         ],
         "call_targets_authoritative": coordinator.call_targets_authoritative,
         "connected": coordinator.connected,
+        "connection_losses": coordinator.connection_losses,
+        "token_rejections": coordinator.token_rejections,
+        "last_update_success": coordinator.last_update_success,
         "rings": {
             # Library errors can quote the controller's address.
             "webhook_error": (
@@ -123,7 +133,12 @@ async def async_get_config_entry_diagnostics(
                 else None
             ),
             "webhook_confirmed": bool(fallback and fallback.confirmed),
+            "webhook_deliveries": webhook.deliveries if webhook else 0,
+            "webhook_rejected": webhook.rejected if webhook else 0,
+            "webhook_last_delivery": _plain(webhook.last_delivery if webhook else None),
             "log_fallback_polling": bool(fallback and fallback.active),
+            "log_reads": fallback.polls if fallback else 0,
+            "log_read_failures": fallback.failures if fallback else 0,
         },
         "lock_rules": {
             pseudo(door_id): _record(rule)
@@ -136,6 +151,11 @@ async def async_get_config_entry_diagnostics(
             pseudo(device_id): dict(methods.enabled)
             for device_id, methods in coordinator.access_methods.items()
         },
+        "homekit": (
+            coordinator.homekit.as_diagnostics() if coordinator.homekit else None
+        ),
+        # What happened lately; holds no names, ids or addresses.
+        "journal": coordinator.journal.as_diagnostics(),
     }
     return {
         "entry": async_redact_data(entry.as_dict(), TO_REDACT),

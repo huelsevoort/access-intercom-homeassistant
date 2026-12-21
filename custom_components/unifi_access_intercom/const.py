@@ -12,5 +12,27 @@ MANUFACTURER: Final = "Ubiquiti"
 CONF_VERIFY_SSL: Final = "verify_ssl"
 CONF_RTSPS_URL: Final = "rtsps_url"
 CONF_WEBHOOK_ID: Final = "webhook_id"
+# The webhook URL a delivery arrived on, so a restart need not prove it again.
+CONF_WEBHOOK_CONFIRMED: Final = "webhook_confirmed_url"
 DEFAULT_PORT: Final = LIBRARY_DEFAULT_PORT
 DEFAULT_VERIFY_SSL: Final = False
+
+# Optional UniFi OS API key for the Protect Integration API (Talkback, channels).
+CONF_PROTECT_API_KEY: Final = "protect_api_key"
+# Options of the entry: the Intercom's microphone gain, motion detection, night picture.
+CONF_AUDIO_GAIN: Final = "audio_gain_db"
+CONF_MOTION_DETECTION: Final = "motion_detection"
+CONF_MOTION_SENSITIVITY: Final = "motion_sensitivity"
+# The part of the picture previews show, as fractions; missing for all of it.
+CONF_PREVIEW_CROP: Final = "preview_crop"
+CONF_PREVIEW_CROP_CAMERA: Final = "preview_crop_camera"
+CONF_NIGHT_PICTURE: Final = "night_picture"
+DEFAULT_AUDIO_GAIN: Final = 12.0
+DEFAULT_MOTION_SENSITIVITY: Final = 50
+
+# A HomeKit doorbell is a config subentry: one per synced Call target.
+SUBENTRY_HOMEKIT: Final = "homekit_doorbell"
+CONF_CALL_TARGET: Final = "call_target_id"
+CONF_HOMEKIT_LOCK: Final = "lock"
+CONF_HOMEKIT_PORT: Final = "port"
+HOMEKIT_PORT_START: Final = 21100

@@ -30,7 +30,7 @@ from unifi_access_intercom import (
 
 from custom_components.unifi_access_intercom.const import DOMAIN
 
-from .conftest import DOOR_ID, INTERCOM_ID, StreamList, load
+from .conftest import DOOR_ID, INTERCOM_ID, StreamList, load, pass_time
 
 
 async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
@@ -176,6 +176,44 @@ async def test_unreadable_settings_make_entities_unavailable(
     # A failed re-read after a change keeps the state unavailable too.
     await config_entry.runtime_data.async_refresh_lock_rule(DOOR_ID)
     assert DOOR_ID not in config_entry.runtime_data.lock_rules
+
+
+async def test_rule_set_elsewhere_is_read_once_the_door_reports_it(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    await _setup(hass, config_entry)
+    select = _id(entity_registry, "select", f"{DOOR_ID}_lock_rule")
+
+    async def push(**state: Any) -> None:
+        event = parse_event(
+            json.dumps(
+                {
+                    "event": "access.data.v2.location.update",
+                    "data": {"id": DOOR_ID, "state": state},
+                }
+            )
+        )
+        assert event is not None
+        mock_stream[0].push(event)
+        await pass_time(hass, 0)
+
+    await push(lock="locked")
+    reads = mock_client.get_lock_rule.await_count
+    # The same again, or a frame that says nothing about the lock: no read.
+    await push(lock="locked")
+    await push(dps="open")
+    assert mock_client.get_lock_rule.await_count == reads
+
+    mock_client.get_lock_rule.return_value = LockRule(
+        LockRuleType.KEEP_UNLOCK, None, "keep_unlock"
+    )
+    await push(lock="unlocked", remain_unlock={"type": "keep_unlock", "until": 0})
+    assert mock_client.get_lock_rule.await_count == reads + 1
+    assert _state(hass, select).state == "keep_unlock"
 
 
 async def test_emergency_switches(

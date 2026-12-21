@@ -34,10 +34,12 @@
         "title": "Intercom camera (optional)",
         "description": "To get a camera, paste the Intercom's RTSPS URL. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy its URL. Leave the field empty to skip; you can add it later by reconfiguring.",
         "data": {
-          "rtsps_url": "RTSPS URL"
+          "rtsps_url": "RTSPS URL",
+          "protect_api_key": "UniFi OS API key (optional)"
         },
         "data_description": {
-          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it."
+          "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
+          "protect_api_key": "For Talkback on the HomeKit doorbell and its smaller video channels. Create it in UniFi OS under Settings > Control Plane > Integrations. Leave empty to skip."
         }
       },
       "reconfigure": {
@@ -47,13 +49,15 @@
           "rtsps_url": "RTSPS URL",
           "host": "Host",
           "port": "Port",
-          "verify_ssl": "Verify SSL certificate"
+          "verify_ssl": "Verify SSL certificate",
+          "protect_api_key": "UniFi OS API key (optional)"
         },
         "data_description": {
           "rtsps_url": "Starts with rtsps://, usually on port 7441. Home Assistant opens it once to check it.",
           "host": "IP address or host name of the console running UniFi Access.",
           "port": "Port of the Access developer API, usually 12445.",
-          "verify_ssl": "Leave off for the console's self-signed certificate."
+          "verify_ssl": "Leave off for the console's self-signed certificate.",
+          "protect_api_key": "For Talkback on the HomeKit doorbell and its smaller video channels. Create it in UniFi OS under Settings > Control Plane > Integrations. Leave empty to skip."
         }
       },
       "reauth_confirm": {
@@ -75,7 +79,9 @@
       "invalid_stream_url": "Enter an RTSPS URL from UniFi Protect, starting with rtsps://.",
       "stream_unauthorized": "The stream refused access. Copy the URL again from UniFi Protect; the stream key may have changed.",
       "stream_not_found": "No stream at this URL. Check that RTSPS is turned on for this channel in UniFi Protect.",
-      "stream_failed": "Could not open the stream. Check the URL and that Home Assistant can reach the console."
+      "stream_failed": "Could not open the stream. Check the URL and that Home Assistant can reach the console.",
+      "protect_invalid_auth": "UniFi Protect rejected the API key.",
+      "protect_cannot_connect": "Could not reach UniFi Protect on the console with this key."
     },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
@@ -89,6 +95,11 @@
     }
   },
   "entity": {
+    "button": {
+      "relearn_view": {
+        "name": "Relearn view"
+      }
+    },
     "image": {
       "door_thumbnail": {
         "name": "{door} thumbnail"
@@ -164,6 +175,11 @@
       "qr_code_enabled": {
         "name": "QR code"
       }
+    },
+    "sensor": {
+      "homekit_last_connected": {
+        "name": "Last Home hub connection"
+      }
     }
   },
   "exceptions": {
@@ -219,7 +235,7 @@
   "issues": {
     "webhook_failed": {
       "title": "Rings arrive late: webhook not registered",
-      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit), then reload the integration."
+      "description": "The integration could not register its webhook on the UniFi Access controller {host} ({error}). Rings still arrive, but from the controller's system log, a few seconds late.\n\nMake sure Home Assistant has an internal URL the controller can reach (Settings > System > Network) and that the API token has Webhooks (edit). The integration keeps trying, and this notice goes away by itself once it worked."
     },
     "webhook_unreachable": {
       "title": "Rings arrive late: controller cannot reach Home Assistant",
@@ -227,7 +243,23 @@
     },
     "webhook_signature": {
       "title": "Rings arrive late: webhook signature rejected",
-      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nReload the integration to register the webhook again. If this notice comes back, please open an issue: the controller may sign deliveries differently than expected."
+      "description": "The controller {host} sends webhook deliveries, but their signature did not match, so they were refused and Rings came from the system log a few seconds late instead.\n\nThe integration has registered the webhook again to get a fresh key, and this notice goes away by itself once a delivery is accepted. If it comes back with the next Ring, please open an issue: the controller may sign deliveries differently than expected."
+    },
+    "homekit_no_camera": {
+      "title": "HomeKit doorbells need the Intercom's camera",
+      "description": "HomeKit doorbells are set up, but the integration has no RTSPS URL for the Intercom, so they are not started. Reconfigure the integration and paste the URL from UniFi Protect."
+    },
+    "stream_lost": {
+      "title": "The Intercom's video stream does not answer",
+      "description": "For more than 10 minutes the integration could not read the Intercom's video stream ({reason}). HomeKit recording and motion detection pause until it is back; the integration keeps trying.\n\nCheck that the Intercom is online in UniFi Protect and that RTSPS is still on for it. If Protect shows another RTSPS URL than before, reconfigure the integration and paste the new one. This notice goes away by itself once the stream is back."
+    },
+    "protect_key": {
+      "title": "UniFi Protect rejects the UniFi OS API key",
+      "description": "UniFi Protect refused the API key several times. Talkback and the small video channels are off until it works again; Rings, unlocking and the camera are not affected.\n\nCreate a new UniFi OS API key and enter it by reconfiguring the integration. This notice goes away by itself once Protect accepts the key."
+    },
+    "homekit_port": {
+      "title": "HomeKit doorbell {name} is not running: port in use",
+      "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or give the doorbell another port in its settings."
     }
   },
   "selector": {
@@ -317,6 +349,82 @@
           "name": "Visitor ID",
           "description": "The ID returned by Create visitor."
         }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "What do you want to change?",
+        "menu_options": {
+          "settings": "Microphone, motion and night picture",
+          "crop": "Preview crop"
+        }
+      },
+      "settings": {
+        "title": "Microphone, motion and night picture",
+        "data": {
+          "audio_gain_db": "Microphone gain",
+          "motion_detection": "Motion detection",
+          "motion_sensitivity": "Motion sensitivity",
+          "night_picture": "Night picture"
+        },
+        "data_description": {
+          "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
+          "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
+          "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
+          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
+        }
+      },
+      "crop": {
+        "title": "Choose the preview",
+        "description": "The Intercom's picture is portrait, most previews are landscape. On the next page you drag a frame around the part of the current camera picture that previews should show.\n\nThis changes the still pictures in Apple Home (tile and doorbell notification). Live view and recordings always show the whole picture.",
+        "data": {
+          "preview_crop_camera": "Also crop still pictures in Home Assistant"
+        },
+        "data_description": {
+          "preview_crop_camera": "Applies to the camera entity's still pictures, including `camera.snapshot`. Turn off to keep the whole picture there."
+        }
+      }
+    },
+    "abort": {
+      "not_loaded": "The integration is not running. Please try again once it is loaded."
+    },
+    "progress": {
+      "crop_page": "{link}Choose the part of the picture{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself."
+    }
+  },
+  "config_subentries": {
+    "homekit_doorbell": {
+      "initiate_flow": {
+        "user": "Add HomeKit doorbell"
+      },
+      "entry_type": "HomeKit doorbell",
+      "step": {
+        "user": {
+          "title": "Sync a Call target to Apple Home",
+          "description": "The Call target becomes its own HomeKit video doorbell: Rings, live video, HKSV and Talkback. After adding it, a notification shows the setup code. If you also use the HomeKit Bridge, exclude this integration's entities there so the door does not show up twice.",
+          "data": {
+            "call_target_id": "Call target",
+            "lock": "Door lock on the doorbell"
+          },
+          "data_description": {
+            "lock": "Shows the Door as a lock tile next to the doorbell, so you can open it from the notification."
+          }
+        },
+        "reconfigure": {
+          "title": "Change the HomeKit doorbell",
+          "description": "Changing this changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
+          "data": {
+            "lock": "Door lock on the doorbell"
+          }
+        }
+      },
+      "abort": {
+        "not_loaded": "The integration is not running. Fix its connection first.",
+        "no_camera": "Add the Intercom's RTSPS URL first (reconfigure the integration).",
+        "no_call_targets": "Every known Call target is already synced. New ones appear after their first Ring.",
+        "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
       }
     }
   }

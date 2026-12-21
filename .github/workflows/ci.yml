@@ -17,16 +17,31 @@ jobs:
         with:
           python-version: "3.14"
       - run: uv sync --locked
+      # Some tests check what a real ffmpeg writes; without it they are skipped.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest
 
   hassfest:
+    # The published hassfest image validates against the latest stable
+    # release, which pins HAP-python 5. The HomeKit doorbell needs
+    # HAP-python 6 (Home Assistant 2027.1), so validate against the dev
+    # branch until 2027.1 is stable, then go back to
+    # home-assistant/actions/hassfest@master.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: home-assistant/actions/hassfest@master
+      - uses: actions/checkout@v5
+        with:
+          repository: home-assistant/core
+          ref: dev
+          path: ha-core
+          fetch-depth: 1
+      - run: docker build -t hassfest-dev -f ha-core/script/hassfest/docker/Dockerfile ha-core
+      - run: rm -rf ha-core
+      - run: docker run --rm -v "$GITHUB_WORKSPACE:/github/workspace" hassfest-dev
 
   hacs:
     runs-on: ubuntu-latest

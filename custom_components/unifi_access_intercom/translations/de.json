@@ -34,10 +34,12 @@
         "title": "Intercom-Kamera (optional)",
         "description": "Für eine Kamera füge die RTSPS-URL des Intercoms ein. Öffne in UniFi Protect die Einstellungen des Intercoms, schalte RTSPS für den Kanal „Hoch“ ein und kopiere die URL. Lass das Feld leer, um den Schritt zu überspringen; du kannst die URL später über „Neu konfigurieren“ ergänzen.",
         "data": {
-          "rtsps_url": "RTSPS-URL"
+          "rtsps_url": "RTSPS-URL",
+          "protect_api_key": "UniFi-OS-API-Schlüssel (optional)"
         },
         "data_description": {
-          "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung."
+          "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung.",
+          "protect_api_key": "Für Talkback an der HomeKit-Klingel und ihre kleineren Videokanäle. Erstelle ihn in UniFi OS unter Einstellungen > Control Plane > Integrationen. Leer lassen zum Überspringen."
         }
       },
       "reconfigure": {
@@ -47,13 +49,15 @@
           "rtsps_url": "RTSPS-URL",
           "host": "Host",
           "port": "Port",
-          "verify_ssl": "SSL-Zertifikat überprüfen"
+          "verify_ssl": "SSL-Zertifikat überprüfen",
+          "protect_api_key": "UniFi-OS-API-Schlüssel (optional)"
         },
         "data_description": {
           "rtsps_url": "Beginnt mit rtsps://, meist auf Port 7441. Home Assistant öffnet den Stream einmal zur Prüfung.",
           "host": "IP-Adresse oder Hostname der Konsole, auf der UniFi Access läuft.",
           "port": "Port der Access-Developer-API, meist 12445.",
-          "verify_ssl": "Für das selbstsignierte Zertifikat der Konsole ausgeschaltet lassen."
+          "verify_ssl": "Für das selbstsignierte Zertifikat der Konsole ausgeschaltet lassen.",
+          "protect_api_key": "Für Talkback an der HomeKit-Klingel und ihre kleineren Videokanäle. Erstelle ihn in UniFi OS unter Einstellungen > Control Plane > Integrationen. Leer lassen zum Überspringen."
         }
       },
       "reauth_confirm": {
@@ -75,7 +79,9 @@
       "invalid_stream_url": "Gib eine RTSPS-URL aus UniFi Protect ein, die mit rtsps:// beginnt.",
       "stream_unauthorized": "Der Stream hat den Zugriff verweigert. Kopiere die URL erneut aus UniFi Protect; der Stream-Schlüssel hat sich vielleicht geändert.",
       "stream_not_found": "Unter dieser URL gibt es keinen Stream. Prüfe, ob RTSPS für diesen Kanal in UniFi Protect eingeschaltet ist.",
-      "stream_failed": "Der Stream ließ sich nicht öffnen. Prüfe die URL und ob Home Assistant die Konsole erreicht."
+      "stream_failed": "Der Stream ließ sich nicht öffnen. Prüfe die URL und ob Home Assistant die Konsole erreicht.",
+      "protect_invalid_auth": "UniFi Protect hat den API-Schlüssel abgelehnt.",
+      "protect_cannot_connect": "UniFi Protect auf der Konsole war mit diesem Schlüssel nicht erreichbar."
     },
     "abort": {
       "already_configured": "Gerät ist bereits konfiguriert",
@@ -89,6 +95,11 @@
     }
   },
   "entity": {
+    "button": {
+      "relearn_view": {
+        "name": "Ansicht neu lernen"
+      }
+    },
     "image": {
       "door_thumbnail": {
         "name": "{door} Vorschaubild"
@@ -164,6 +175,11 @@
       "qr_code_enabled": {
         "name": "QR-Code"
       }
+    },
+    "sensor": {
+      "homekit_last_connected": {
+        "name": "Letzte Verbindung eines Home-Hubs"
+      }
     }
   },
   "exceptions": {
@@ -219,7 +235,7 @@
   "issues": {
     "webhook_failed": {
       "title": "Klingeln kommt verspätet: Webhook nicht registriert",
-      "description": "Die Integration konnte ihren Webhook auf dem UniFi-Access-Controller {host} nicht registrieren ({error}). Klingeln kommt trotzdem an, aber aus dem Systemprotokoll des Controllers, einige Sekunden später.\n\nPrüfe, ob Home Assistant eine interne URL hat, die der Controller erreicht (Einstellungen > System > Netzwerk), und ob das API-Token Webhooks (bearbeiten) darf. Lade die Integration danach neu."
+      "description": "Die Integration konnte ihren Webhook auf dem UniFi-Access-Controller {host} nicht registrieren ({error}). Klingeln kommt trotzdem an, aber aus dem Systemprotokoll des Controllers, einige Sekunden später.\n\nPrüfe, ob Home Assistant eine interne URL hat, die der Controller erreicht (Einstellungen > System > Netzwerk), und ob das API-Token Webhooks (bearbeiten) darf. Die Integration versucht es weiter, und der Hinweis verschwindet von selbst, sobald es klappt."
     },
     "webhook_unreachable": {
       "title": "Klingeln kommt verspätet: Controller erreicht Home Assistant nicht",
@@ -227,7 +243,23 @@
     },
     "webhook_signature": {
       "title": "Klingeln kommt verspätet: Webhook-Signatur abgelehnt",
-      "description": "Der Controller {host} stellt Webhooks zu, aber ihre Signatur stimmte nicht. Sie wurden abgelehnt, und Klingeln kam stattdessen einige Sekunden später aus dem Systemprotokoll.\n\nLade die Integration neu, um den Webhook neu zu registrieren. Kommt der Hinweis wieder, eröffne bitte ein Issue: Der Controller signiert dann vermutlich anders als erwartet."
+      "description": "Der Controller {host} stellt Webhooks zu, aber ihre Signatur stimmte nicht. Sie wurden abgelehnt, und Klingeln kam stattdessen einige Sekunden später aus dem Systemprotokoll.\n\nDie Integration hat den Webhook neu registriert, um einen frischen Schlüssel zu bekommen. Der Hinweis verschwindet von selbst, sobald eine Zustellung angenommen wird. Kommt er beim nächsten Klingeln wieder, eröffne bitte ein Issue: Der Controller signiert dann vermutlich anders als erwartet."
+    },
+    "homekit_no_camera": {
+      "title": "HomeKit-Klingeln brauchen die Kamera der Intercom",
+      "description": "Es sind HomeKit-Klingeln eingerichtet, aber die Integration hat keine RTSPS-URL der Intercom, daher starten sie nicht. Konfiguriere die Integration neu und füge die URL aus UniFi Protect ein."
+    },
+    "stream_lost": {
+      "title": "Der Videostream der Intercom antwortet nicht",
+      "description": "Seit mehr als 10 Minuten kann die Integration den Videostream der Intercom nicht lesen ({reason}). HomeKit-Aufnahme und Bewegungserkennung pausieren, bis er wieder da ist; die Integration versucht es weiter.\n\nPrüfe, ob die Intercom in UniFi Protect online ist und RTSPS für sie noch eingeschaltet ist. Zeigt Protect eine andere RTSPS-URL als vorher, konfiguriere die Integration neu und füge die neue ein. Dieser Hinweis verschwindet von selbst, sobald der Stream wieder da ist."
+    },
+    "protect_key": {
+      "title": "UniFi Protect lehnt den UniFi-OS-API-Schlüssel ab",
+      "description": "UniFi Protect hat den API-Schlüssel mehrmals abgelehnt. Gegensprechen und die kleinen Videokanäle sind aus, bis er wieder gilt; Klingeln, Entriegeln und die Kamera sind nicht betroffen.\n\nErstelle einen neuen UniFi-OS-API-Schlüssel und trage ihn ein, indem du die Integration neu konfigurierst. Dieser Hinweis verschwindet von selbst, sobald Protect den Schlüssel annimmt."
+    },
+    "homekit_port": {
+      "title": "HomeKit-Türklingel {name} läuft nicht: Port belegt",
+      "description": "Ein anderes Programm auf diesem Gerät benutzt Port {port}, deshalb kann die HomeKit-Türklingel {name} nicht starten. Die Integration versucht es von selbst erneut.\n\nBeende das andere Programm oder gib der Türklingel in ihren Einstellungen einen anderen Port."
     }
   },
   "selector": {
@@ -317,6 +349,82 @@
           "name": "Besucher-ID",
           "description": "Die ID aus „Besucher anlegen“."
         }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Was möchtest du ändern?",
+        "menu_options": {
+          "settings": "Mikrofon, Bewegung und Nachtbild",
+          "crop": "Bildausschnitt der Vorschau"
+        }
+      },
+      "settings": {
+        "title": "Mikrofon, Bewegung und Nachtbild",
+        "data": {
+          "audio_gain_db": "Mikrofon-Verstärkung",
+          "motion_detection": "Bewegungserkennung",
+          "motion_sensitivity": "Empfindlichkeit der Bewegungserkennung",
+          "night_picture": "Nachtbild"
+        },
+        "data_description": {
+          "audio_gain_db": "Das Mikrofon der Intercom ist leise. Die Verstärkung gilt für die HomeKit-Live-Ansicht und HKSV-Aufnahmen.",
+          "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
+          "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
+          "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Die Live-Ansicht kostet auf einem Raspberry Pi 4 etwa zwei CPU-Kerne, solange sie offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert. Nach ein bis zwei Tagen zeigen Vorschaubilder nachts auch feine Kanten von Dächern, Zäunen und Pflaster, die tagsüber gelernt wurden, außer dort, wo etwas davor ist. Diese Kanten sind kein Beweis dafür, was nachts dort war."
+        }
+      },
+      "crop": {
+        "title": "Vorschau wählen",
+        "description": "Das Bild der Intercom ist hochkant, die meisten Vorschauen sind quer. Auf der nächsten Seite ziehst du im aktuellen Kamerabild einen Rahmen um den Teil, den Vorschaubilder zeigen sollen.\n\nDas ändert die Standbilder in Apple Home (Kachel und Klingel-Mitteilung). Live-Ansicht und Aufnahmen zeigen immer das ganze Bild.",
+        "data": {
+          "preview_crop_camera": "Auch Standbilder in Home Assistant zuschneiden"
+        },
+        "data_description": {
+          "preview_crop_camera": "Gilt für die Standbilder der Kamera-Entität, auch bei `camera.snapshot`. Ausschalten, um dort das ganze Bild zu behalten."
+        }
+      }
+    },
+    "abort": {
+      "not_loaded": "Die Integration läuft gerade nicht. Bitte versuch es noch einmal, sobald sie geladen ist."
+    },
+    "progress": {
+      "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter."
+    }
+  },
+  "config_subentries": {
+    "homekit_doorbell": {
+      "initiate_flow": {
+        "user": "HomeKit-Klingel hinzufügen"
+      },
+      "entry_type": "HomeKit-Klingel",
+      "step": {
+        "user": {
+          "title": "Ruf-Ziel mit Apple Home verbinden",
+          "description": "Das Ruf-Ziel wird zu einer eigenen HomeKit-Video-Türklingel: Klingeln, Live-Video, HKSV und Talkback. Danach zeigt eine Mitteilung den Setup-Code. Falls du auch die HomeKit Bridge nutzt, schließe dort die Entitäten dieser Integration aus, damit die Tür nicht doppelt erscheint.",
+          "data": {
+            "call_target_id": "Ruf-Ziel",
+            "lock": "Türschloss an der Klingel"
+          },
+          "data_description": {
+            "lock": "Zeigt die Tür als Schloss-Kachel neben der Klingel, damit du sie aus der Mitteilung öffnen kannst."
+          }
+        },
+        "reconfigure": {
+          "title": "HomeKit-Klingel ändern",
+          "description": "Eine Änderung ändert das Gerät in Apple Home: Schalte danach die Aufnahme in der Home-App einmal aus und wieder ein.",
+          "data": {
+            "lock": "Türschloss an der Klingel"
+          }
+        }
+      },
+      "abort": {
+        "not_loaded": "Die Integration läuft nicht. Behebe zuerst die Verbindung.",
+        "no_camera": "Trage zuerst die RTSPS-URL der Intercom ein (Integration neu konfigurieren).",
+        "no_call_targets": "Alle bekannten Ruf-Ziele sind schon verbunden. Neue erscheinen nach ihrem ersten Klingeln.",
+        "reconfigure_successful": "Die Neukonfiguration war erfolgreich"
       }
     }
   }

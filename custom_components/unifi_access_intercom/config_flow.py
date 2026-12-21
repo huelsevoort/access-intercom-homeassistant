@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, override
 
 import probatio
 from homeassistant.components.stream import (
@@ -17,9 +17,17 @@ from homeassistant.components.stream import (
     StreamOpenClientError,
     async_check_stream_client_error,
 )
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+    ConfigFlowResult,
+    ConfigSubentryFlow,
+    SubentryFlowResult,
+)
+from homeassistant.config_entries import OptionsFlow as BaseOptionsFlow
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
@@ -46,12 +54,26 @@ from unifi_access_intercom import (
 from yarl import URL
 
 from .const import (
+    CONF_AUDIO_GAIN,
+    CONF_CALL_TARGET,
+    CONF_HOMEKIT_LOCK,
+    CONF_HOMEKIT_PORT,
+    CONF_MOTION_DETECTION,
+    CONF_MOTION_SENSITIVITY,
+    CONF_NIGHT_PICTURE,
+    CONF_PREVIEW_CROP_CAMERA,
+    CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     CONF_VERIFY_SSL,
+    DEFAULT_AUDIO_GAIN,
+    DEFAULT_MOTION_SENSITIVITY,
     DEFAULT_PORT,
     DEFAULT_VERIFY_SSL,
     DOMAIN,
+    HOMEKIT_PORT_START,
+    SUBENTRY_HOMEKIT,
 )
+from .crop import CropSession, async_close_session, async_open_session
 from .discovery import (
     Console,
     async_console_at,
@@ -60,6 +82,7 @@ from .discovery import (
     async_identify,
     async_scan,
 )
+from .protect import ProtectAuthError, ProtectClient, ProtectError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -125,6 +148,9 @@ def reconfigure_schema(data: Mapping[str, Any]) -> probatio.Schema:
             probatio.Optional(CONF_RTSPS_URL): TextSelector(
                 TextSelectorConfig(type=TextSelectorType.PASSWORD)
             ),
+            probatio.Optional(CONF_PROTECT_API_KEY): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
         }
     )
 
@@ -135,8 +161,29 @@ STEP_CAMERA_SCHEMA = probatio.Schema(
         probatio.Optional(CONF_RTSPS_URL): TextSelector(
             TextSelectorConfig(type=TextSelectorType.PASSWORD)
         ),
+        probatio.Optional(CONF_PROTECT_API_KEY): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
     }
 )
+
+
+async def async_validate_protect_key(
+    hass: HomeAssistant, host: str, key: str, *, verify_ssl: bool
+) -> None:
+    """Check the UniFi OS API key by listing Protect's cameras."""
+    client = ProtectClient(
+        async_get_clientsession(hass, verify_ssl=verify_ssl), host, key
+    )
+    try:
+        await client.find_camera("000000000000")
+    except ProtectAuthError as err:
+        error = "protect_invalid_auth"
+        raise InvalidStreamError(error) from err
+    except ProtectError as err:
+        error = "protect_cannot_connect"
+        raise InvalidStreamError(error) from err
+
 
 _STREAM_SCHEMES = frozenset({"rtsps", "rtsp"})
 _STREAM_ERRORS = {
@@ -432,11 +479,21 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 camera = await self._camera_data(user_input)
+                protect = await self._protect_data(
+                    user_input,
+                    self._data[CONF_HOST],
+                    verify_ssl=self._data[CONF_VERIFY_SSL],
+                )
             except InvalidStreamError as err:
-                errors[CONF_RTSPS_URL] = err.error
+                field = (
+                    CONF_PROTECT_API_KEY
+                    if err.error.startswith("protect_")
+                    else CONF_RTSPS_URL
+                )
+                errors[field] = err.error
             else:
                 return self.async_create_entry(
-                    title=self._title, data={**self._data, **camera}
+                    title=self._title, data={**self._data, **camera, **protect}
                 )
         return self.async_show_form(
             step_id="camera",
@@ -510,10 +567,22 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                     self._abort_if_unique_id_configured()
                 try:
                     camera = await self._camera_data(user_input)
+                    protect = await self._protect_data(
+                        user_input, host, verify_ssl=user_input[CONF_VERIFY_SSL]
+                    )
                 except InvalidStreamError as err:
-                    errors[CONF_RTSPS_URL] = err.error
+                    field = (
+                        CONF_PROTECT_API_KEY
+                        if err.error.startswith("protect_")
+                        else CONF_RTSPS_URL
+                    )
+                    errors[field] = err.error
                 else:
-                    data = {k: v for k, v in entry.data.items() if k != CONF_RTSPS_URL}
+                    data = {
+                        k: v
+                        for k, v in entry.data.items()
+                        if k not in {CONF_RTSPS_URL, CONF_PROTECT_API_KEY}
+                    }
                     return self.async_update_reload_and_abort(
                         entry,
                         unique_id=unique_id,
@@ -523,6 +592,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_PORT: user_input[CONF_PORT],
                             CONF_VERIFY_SSL: user_input[CONF_VERIFY_SSL],
                             **camera,
+                            **protect,
                         },
                     )
         return self.async_show_form(
@@ -535,8 +605,251 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders=placeholders or None,
         )
 
+    async def _protect_data(
+        self, user_input: dict[str, Any], host: str, *, verify_ssl: bool
+    ) -> dict[str, str]:
+        """Validate the UniFi OS API key; an empty field means none."""
+        if not (key := (user_input.get(CONF_PROTECT_API_KEY) or "").strip()):
+            return {}
+        await async_validate_protect_key(self.hass, host, key, verify_ssl=verify_ssl)
+        return {CONF_PROTECT_API_KEY: key}
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:  # noqa: ARG004
+        """Microphone, motion, night picture and the preview's crop."""
+        return OptionsFlow()
+
+    @classmethod
+    @callback
+    def async_get_supported_subentry_types(
+        cls,
+        config_entry: ConfigEntry,  # noqa: ARG003
+    ) -> dict[str, type[ConfigSubentryFlow]]:
+        """Offer a HomeKit doorbell per Call target."""
+        return {SUBENTRY_HOMEKIT: HomeKitDoorbellFlow}
+
     async def _camera_data(self, user_input: dict[str, Any]) -> dict[str, str]:
         """Validate the entered URL; an empty field means no camera."""
         if not (raw := (user_input.get(CONF_RTSPS_URL) or "").strip()):
             return {}
         return {CONF_RTSPS_URL: await async_validate_stream(self.hass, raw)}
+
+
+OPTIONS_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_AUDIO_GAIN, default=DEFAULT_AUDIO_GAIN): probatio.All(
+            NumberSelector(
+                NumberSelectorConfig(
+                    min=0,
+                    max=24,
+                    step=1,
+                    unit_of_measurement="dB",
+                    mode=NumberSelectorMode.SLIDER,
+                )
+            ),
+            probatio.Coerce(float),
+        ),
+        probatio.Required(CONF_MOTION_DETECTION, default=False): bool,
+        probatio.Required(
+            CONF_MOTION_SENSITIVITY, default=DEFAULT_MOTION_SENSITIVITY
+        ): probatio.All(
+            NumberSelector(
+                NumberSelectorConfig(
+                    min=1, max=100, step=1, mode=NumberSelectorMode.SLIDER
+                )
+            ),
+            probatio.Coerce(int),
+        ),
+        probatio.Required(CONF_NIGHT_PICTURE, default=False): bool,
+    }
+)
+
+CROP_SCHEMA = probatio.Schema(
+    {probatio.Required(CONF_PREVIEW_CROP_CAMERA, default=True): bool}
+)
+
+
+class OptionsFlow(BaseOptionsFlow):
+    """Microphone gain and motion detection; which part previews show."""
+
+    def __init__(self) -> None:
+        """Nothing waits until the crop page is opened."""
+        self._crop_session: CropSession | None = None
+        self._crop_task: asyncio.Task[bool] | None = None
+
+    async def async_step_init(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Offer the topics; without a camera there is only one."""
+        if not self.config_entry.data.get(CONF_RTSPS_URL):
+            return await self.async_step_settings()
+        return self.async_show_menu(step_id="init", menu_options=["settings", "crop"])
+
+    async def async_step_crop(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Explain the page that comes next, and ask where the crop applies."""
+        if self.config_entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
+        if user_input is not None:
+            self._crop_session = async_open_session(
+                self.hass,
+                self.config_entry,
+                for_camera=user_input[CONF_PREVIEW_CROP_CAMERA],
+            )
+            self._crop_task = self.hass.async_create_background_task(
+                self._crop_session.saved.wait(), "unifi_access_intercom crop page"
+            )
+            return await self.async_step_crop_page()
+        return self.async_show_form(
+            step_id="crop",
+            data_schema=self.add_suggested_values_to_schema(
+                CROP_SCHEMA, self.config_entry.options
+            ),
+            last_step=False,
+        )
+
+    async def async_step_crop_page(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Link to the page with the picture and wait until it saved."""
+        session, task = self._crop_session, self._crop_task
+        assert session is not None  # noqa: S101 - set by the crop step
+        assert task is not None  # noqa: S101
+        if task.done():
+            return self.async_show_progress_done(next_step_id="crop_saved")
+        return self.async_show_progress(
+            step_id="crop_page",
+            progress_action="crop_page",
+            # Translations may not hold HTML, and a plain link would open
+            # inside Home Assistant's own window, which has no such page.
+            description_placeholders={
+                "link": f'<a href="{session.url}" target="_blank" rel="noreferrer">',
+                "link_end": "</a>",
+            },
+            progress_task=task,
+        )
+
+    async def async_step_crop_saved(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Finish; the page has saved the options already."""
+        return self.async_create_entry(data=dict(self.config_entry.options))
+
+    @callback
+    @override
+    def async_remove(self) -> None:
+        """Shut the page when the dialog is closed or done."""
+        if self._crop_session is not None:
+            async_close_session(self.hass, self._crop_session)
+        if self._crop_task is not None:
+            self._crop_task.cancel()
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Microphone gain and motion detection."""
+        if user_input is not None:
+            return self.async_create_entry(
+                data={**self.config_entry.options, **user_input}
+            )
+        return self.async_show_form(
+            step_id="settings",
+            data_schema=self.add_suggested_values_to_schema(
+                OPTIONS_SCHEMA, self.config_entry.options
+            ),
+        )
+
+
+def next_homekit_port(hass: HomeAssistant) -> int:
+    """Return the lowest port from 21100 no HomeKit doorbell of ours uses yet."""
+    used = {
+        int(sub.data[CONF_HOMEKIT_PORT])
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        for sub in entry.subentries.values()
+        if sub.subentry_type == SUBENTRY_HOMEKIT
+    }
+    port = HOMEKIT_PORT_START
+    while port in used:
+        port += 1
+    return port
+
+
+class HomeKitDoorbellFlow(ConfigSubentryFlow):
+    """Sync one Call target to Apple Home as a HomeKit doorbell."""
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Pick a Call target not synced yet; choose whether to add the lock."""
+        entry = self._get_entry()
+        if entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
+        if not entry.data.get(CONF_RTSPS_URL):
+            return self.async_abort(reason="no_camera")
+        coordinator = entry.runtime_data
+        synced = {
+            sub.data[CONF_CALL_TARGET]
+            for sub in entry.subentries.values()
+            if sub.subentry_type == SUBENTRY_HOMEKIT
+        }
+        targets = {
+            target_id: known.name
+            for target_id, known in coordinator.call_targets.items()
+            if target_id not in synced
+        }
+        if not targets:
+            return self.async_abort(reason="no_call_targets")
+        if user_input is not None:
+            target_id = user_input[CONF_CALL_TARGET]
+            return self.async_create_entry(
+                title=targets.get(target_id, target_id),
+                data={
+                    CONF_CALL_TARGET: target_id,
+                    CONF_HOMEKIT_LOCK: user_input[CONF_HOMEKIT_LOCK],
+                    CONF_HOMEKIT_PORT: next_homekit_port(self.hass),
+                },
+                unique_id=target_id,
+            )
+        schema = probatio.Schema(
+            {
+                probatio.Required(CONF_CALL_TARGET): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[
+                            SelectOptionDict(value=k, label=v)
+                            for k, v in sorted(targets.items(), key=lambda i: i[1])
+                        ]
+                    )
+                ),
+                probatio.Required(CONF_HOMEKIT_LOCK, default=True): bool,
+            }
+        )
+        return self.async_show_form(step_id="user", data_schema=schema)
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Add or drop the lock tile."""
+        subentry = self._get_reconfigure_subentry()
+        if user_input is not None:
+            return self.async_update_and_abort(
+                self._get_entry(),
+                subentry,
+                data={
+                    **subentry.data,
+                    CONF_HOMEKIT_LOCK: user_input[CONF_HOMEKIT_LOCK],
+                },
+            )
+        schema = probatio.Schema(
+            {
+                probatio.Required(
+                    CONF_HOMEKIT_LOCK,
+                    default=subentry.data.get(CONF_HOMEKIT_LOCK, True),
+                ): bool,
+            }
+        )
+        return self.async_show_form(step_id="reconfigure", data_schema=schema)

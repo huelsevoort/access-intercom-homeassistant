@@ -7,16 +7,20 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from unifi_access_intercom import Device, DeviceKind, Door, Topology
 
+from .const import CONF_MOTION_DETECTION
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
 from .entity import (
     UnifiAccessIntercomEntity,
     access_chain_doors,
     async_add_tracked_entities,
+    site_intercom,
 )
+from .homekit import motion_signal
 
 PARALLEL_UPDATES = 0
 
@@ -52,6 +56,13 @@ async def async_setup_entry(
         ]
 
     async_add_tracked_entities(entry, async_add_entities, build)
+    if entry.options.get(CONF_MOTION_DETECTION):
+
+        def build_motion(_: Topology) -> list[UnifiAccessIntercomEntity]:
+            intercom = site_intercom(coordinator)
+            return [MotionSensor(coordinator, intercom)] if intercom else []
+
+        async_add_tracked_entities(entry, async_add_entities, build_motion)
 
 
 def is_connected(topology: Topology, item_id: str) -> bool | None:
@@ -126,3 +137,31 @@ class AccessMethodSensor(UnifiAccessIntercomEntity, BinarySensorEntity):
         """Return the method's setting from the Intercom."""
         methods = self.coordinator.access_methods.get(self._item_id)
         return None if methods is None else methods.enabled.get(self._method)
+
+
+class MotionSensor(UnifiAccessIntercomEntity, BinarySensorEntity):
+    """Motion in front of the Intercom, from the integration's own detection.
+
+    Only there while motion detection is on (integration options); it also
+    triggers HKSV recordings of the HomeKit doorbells.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.MOTION
+    _attr_is_on = False
+    key = "motion"
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the motion detector."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                motion_signal(self.coordinator.config_entry),
+                self._handle_motion,
+            )
+        )
+
+    @callback
+    def _handle_motion(self, motion: bool) -> None:  # noqa: FBT001
+        self._attr_is_on = motion
+        self.async_write_ha_state()
