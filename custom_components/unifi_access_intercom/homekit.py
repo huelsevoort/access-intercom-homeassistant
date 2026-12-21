@@ -89,6 +89,8 @@ QR_URL: Final = "/api/unifi_access_intercom/homekit_qr/{subentry_id}"
 # Dark enough for the night picture once the sun is this low (degrees): the
 # end of civil twilight. Brightening a dusk picture would wash it out.
 DARK_SUN_ELEVATION: Final = -6.0
+# After a Ring the yard is probably empty again, the floodlight still on.
+EMPTY_AFTER_S: Final = 45.0
 # Protect may be down when Home Assistant starts (console update, power cut):
 # do not hold up the start for long, ask again later with growing pauses.
 PROTECT_START_S: Final = 8.0
@@ -584,6 +586,7 @@ class HomeKitDoorbells:
     def _handle_ring(self, event: RingEvent) -> None:
         if event.type is not RingEventType.RING:
             return
+        self._look_afterwards(EMPTY_AFTER_S)
         for doorbell in self.doorbells.values():
             if doorbell.call_target_id == event.call_target_id:
                 doorbell.server.accessory.ring()
@@ -615,6 +618,13 @@ class HomeKitDoorbells:
         for doorbell in self.doorbells.values():
             doorbell.server.accessory.set_motion("detector", motion)
         async_dispatcher_send(self.hass, motion_signal(self.entry), motion)
+        if not motion:
+            self._look_afterwards(0)
+
+    @callback
+    def _look_afterwards(self, delay: float) -> None:
+        if self.day_detail is not None:
+            self.day_detail.async_look_afterwards(delay)
 
     @callback
     def _handle_controller(self, subentry_id: str, address: str) -> None:
@@ -695,6 +705,7 @@ class HomeKitDoorbells:
         return {
             "days": scene.days,
             "nights": scene.nights,
+            "lights": scene.lights,
             "ready": scene.ready,
             "pictures": scene.pictures,
         }

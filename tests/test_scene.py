@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from PIL import Image
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.unifi_access_intercom.day_detail import DayDetail, scene_file
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
@@ -131,10 +133,31 @@ def test_a_car_parked_for_one_night_is_not_the_empty_yard(scene: Scene) -> None:
     parked = night()
     parked[BLOCK] = 0.35
     for i in range(3):
-        scene.learn_night(jpeg(parked), i, 2)
+        scene.learn_night(jpeg(parked), i * 4 * 3600, 2)
     inside = (slice(430, 610), slice(270, 450))
     assert grain(scene.enhance(jpeg(parked)), inside) < 1
     assert grain(scene.enhance(jpeg(night())), FAR) > 3
+
+
+def test_the_floodlight_has_its_own_empty_yard(scene: Scene) -> None:
+    other = night(0.1)
+    # In a light that is not known yet, nothing is added.
+    assert scene.lights == 1
+    assert scene.enhance(jpeg(other)) == jpeg(other)
+    assert scene.learn_night(jpeg(other), 2, 1)
+    assert scene.enhance(jpeg(other)) == jpeg(other)
+    assert scene.learn_night(jpeg(other), 3, 1)
+    assert scene.lights == 2
+    assert grain(scene.enhance(jpeg(other)), BLOCK) > 1.5
+    assert grain(scene.enhance(jpeg(night())), BLOCK) > 3
+    # Known well enough for some hours, in either light.
+    assert not scene.learn_night(jpeg(other), 4, 1)
+    assert not scene.learn_night(jpeg(night()), 4, 1)
+    someone = other.copy()
+    someone[BLOCK] = 0.3
+    better = scene.enhance(jpeg(someone))
+    assert grain(better, (slice(430, 610), slice(270, 450))) < 1
+    assert grain(better, FAR) > 1.5
 
 
 def test_a_moved_camera_is_learned_again(scene: Scene) -> None:
@@ -159,8 +182,10 @@ def test_pictures_are_spread_and_limited() -> None:
     assert scene.day_due(0)  # the clock was set back
     for number in range(NIGHTS_KEEP + 1):
         for i in range(NIGHT_KEEP + 1):
-            assert scene.night_due(i, number) is (i < 2)
-            scene.learn_night(jpeg(night()), i, number)
+            now = i * 4 * 3600.0
+            assert scene.night_due(now, number)
+            assert scene.learn_night(jpeg(night()), now, number)
+            assert scene.night_due(now + 1, number) is (i < 1)
     assert scene.nights == NIGHTS_KEEP * NIGHT_KEEP
     assert not scene.learn_day(jpeg(night(), (480, 480)), 0)
     assert not scene.learn_night(jpeg(night(), (480, 480)), 0, 9)
@@ -250,3 +275,37 @@ async def test_only_one_picture_at_a_time(hass: HomeAssistant, storage: Path) ->
     await detail.async_learn()
     assert mock.await_count == 1
     assert detail.scene.days == 1
+
+
+async def test_a_look_after_something_moved(
+    hass: HomeAssistant, storage: Path, freezer: FrozenDateTimeFactory
+) -> None:
+    sun = 20.0
+    take = AsyncMock(return_value=(jpeg(night(0.5)), True))
+    detail = learner(hass, take, lambda: sun)
+    detail.async_look_afterwards(0)  # not started yet
+
+    async def moved() -> None:
+        detail.async_look_afterwards(45)
+        detail.async_look_afterwards(45)  # counts from the last movement
+        freezer.tick(46)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    await detail.async_start()
+    await moved()  # by day nothing special
+    assert take.await_count == 0
+    sun = -20
+    await moved()
+    assert take.await_count == 1
+    await moved()  # too soon
+    assert take.await_count == 1
+    freezer.tick(120)
+    await moved()
+    assert detail.scene.nights == 2
+    freezer.tick(120)
+    await moved()  # not due, but the light could be another one
+    assert take.await_count == 3
+    assert detail.scene.nights == 2
+    detail.async_look_afterwards(45)
+    detail.async_stop()
