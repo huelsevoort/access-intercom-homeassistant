@@ -30,6 +30,9 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     async_register_devices(hass, entry, coordinator.data)
+    entry.async_create_background_task(
+        hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
+    )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

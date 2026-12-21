@@ -10,7 +10,8 @@ dev = [
     "mypy>=1.18",
     "pytest-homeassistant-custom-component==0.13.375",
     "ruff>=0.14",
-    "unifi-access-intercom",
+    # Keep in step with manifest.json.
+    "unifi-access-intercom==0.2.0",
 ]
 
 [tool.uv]
@@ -18,9 +19,6 @@ package = false
 # Match homeassistant's package_constraints.txt where the test plugin needs it.
 constraint-dependencies = ["habluetooth==7.1.2", "bleak==3.0.2"]
 
-[tool.uv.sources]
-# Until the first PyPI release; keep in step with manifest.json.
-unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "01ccf8786c43672c6fccae3945d052ccc3521cbc" }
 
 [tool.ruff.lint]
 select = ["ALL"]
