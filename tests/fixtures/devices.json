@@ -1,0 +1,64 @@
+{
+  "code": "SUCCESS",
+  "msg": "success",
+  "data": [
+    [
+      {
+        "id": "viewer000000000000005a13",
+        "name": "UA Intercom Viewer 5a13",
+        "alias": "Viewer A",
+        "type": "UA-Int-Viewer",
+        "location_id": "location-viewers-ee34",
+        "connected_uah_id": "",
+        "is_adopted": true,
+        "is_connected": true,
+        "is_managed": true,
+        "is_online": true,
+        "capabilities": ["remote_view"]
+      }
+    ],
+    [
+      {
+        "id": "viewer0000000000000059dc",
+        "name": "UA Intercom Viewer 59dc",
+        "alias": "Viewer B",
+        "type": "UA-Int-Viewer",
+        "location_id": "location-viewers-ee34",
+        "connected_uah_id": "viewer0000000000000059dc",
+        "is_adopted": true,
+        "is_connected": false,
+        "is_managed": true,
+        "is_online": false,
+        "capabilities": ["remote_view"]
+      }
+    ],
+    [
+      {
+        "id": "intercom0000000000000ccf2",
+        "name": "UA G3 Intercom ccf2",
+        "alias": "Front Door",
+        "type": "UA-G3-Intercom",
+        "location_id": "door000000000000000947d",
+        "connected_uah_id": "hub00000000000000004bd9",
+        "is_adopted": true,
+        "is_connected": true,
+        "is_managed": true,
+        "is_online": true,
+        "capabilities": ["pin_code", "qr_code", "nfc", "doorbell"]
+      },
+      {
+        "id": "hub00000000000000004bd9",
+        "name": "UA Hub Door Mini 4bd9",
+        "alias": "Front Door",
+        "type": "UA-Hub-Door-Mini",
+        "location_id": "door000000000000000947d",
+        "connected_uah_id": "",
+        "is_adopted": true,
+        "is_connected": true,
+        "is_managed": true,
+        "is_online": true,
+        "capabilities": ["is_hub"]
+      }
+    ]
+  ]
+}

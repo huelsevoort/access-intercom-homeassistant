@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to UniFi Access",
+        "description": "Create an API token in the UniFi Access app under Settings > Security > Advanced > API Token. Give it these permissions: Users and groups (view), Visitors (edit), Locations (edit), Device (edit), System log (view), Webhooks (edit), Credentials (view).",
+        "data": {
+          "host": "[%key:common::config_flow::data::host%]",
+          "port": "[%key:common::config_flow::data::port%]",
+          "api_token": "[%key:common::config_flow::data::api_token%]",
+          "verify_ssl": "[%key:common::config_flow::data::verify_ssl%]"
+        },
+        "data_description": {
+          "host": "IP address or host name of the console running UniFi Access.",
+          "port": "Port of the Access developer API, usually 12445.",
+          "api_token": "The Access API token, not a UniFi OS API key.",
+          "verify_ssl": "Leave off for the console's self-signed certificate."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+      "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
+      "missing_permission": "The API token lacks permissions: {missing}. Edit the token in the Access app and try again.",
+      "unknown": "[%key:common::config_flow::error::unknown%]"
+    },
+    "abort": {
+      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+    }
+  },
+  "exceptions": {
+    "cannot_connect": {
+      "message": "Could not reach the UniFi Access controller: {error}"
+    },
+    "invalid_auth": {
+      "message": "The UniFi Access controller rejected the API token."
+    }
+  }
+}

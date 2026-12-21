@@ -1,0 +1,20 @@
+{
+  "code": "SUCCESS",
+  "msg": "success",
+  "data": [
+    {
+      "id": "door000000000000000947d",
+      "name": "Front Door",
+      "full_name": "Site - Front Door",
+      "floor_id": "floor0000000000000001",
+      "type": "door",
+      "is_bind_hub": true,
+      "door_lock_relay_status": "lock",
+      "door_position_status": "open",
+      "extras": {
+        "door_thumbnail": "/preview/reader_000000000000_door000000000000000947d_1766300000.jpg",
+        "door_thumbnail_last_update": 1766300000
+      }
+    }
+  ]
+}

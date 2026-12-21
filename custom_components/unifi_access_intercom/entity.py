@@ -1,0 +1,60 @@
+"""Devices and base entity: one HA device per Intercom, Intercom Viewer and Door."""
+
+from __future__ import annotations
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from unifi_access_intercom import Device, Door, Topology
+
+from .const import DOMAIN, MANUFACTURER
+from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
+
+
+@callback
+def async_register_devices(
+    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry, topology: Topology
+) -> None:
+    """Register the Access chain's devices, Intercoms first so Doors can link.
+
+    Identifiers only, never MAC ``connections``: those would merge our devices
+    with UniFi Protect's and core ``unifi_access``'s.
+    """
+    registry = dr.async_get(hass)
+    intercom_device_ids: dict[str, str] = {}
+    for device in (*topology.intercoms, *topology.viewers):
+        entry_device = registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, device.id)},
+            manufacturer=MANUFACTURER,
+            model=device.model,
+            name=device.display_name,
+        )
+        intercom_device_ids[device.id] = entry_device.id
+    for door in topology.doors:
+        intercom = topology.intercom_of(door)
+        registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, door.id)},
+            manufacturer=MANUFACTURER,
+            model="Door",
+            name=door.name,
+            via_device_id=intercom_device_ids[intercom.id] if intercom else None,
+        )
+
+
+class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator]):
+    """An entity on the HA device of one Access device or Door."""
+
+    _attr_has_entity_name = True
+    key: str
+
+    def __init__(
+        self, coordinator: UnifiAccessIntercomCoordinator, item: Device | Door
+    ) -> None:
+        """Attach the entity to the item's device, keyed on its id."""
+        super().__init__(coordinator)
+        self._item_id = item.id
+        self._attr_unique_id = f"{item.id}_{self.key}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, item.id)})
