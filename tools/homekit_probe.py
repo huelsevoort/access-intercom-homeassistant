@@ -335,16 +335,21 @@ class TsPrebuffer:
     def subscribe(
         self, back_s: float
     ) -> tuple[bytes, asyncio.Queue[bytes | None], float]:
-        """Replay from the keyframe at or before ``now - back_s``, then follow live.
+        """Replay from the first keyframe after ``now - back_s``, then follow live.
 
         Returns the replay (headers + buffered chunks), a queue of live chunks
         and how many seconds the replay actually reaches back.
         """
+        # Start at the first keyframe inside the window, so the first fragment
+        # is never longer than ``back_s`` (a 5.9 s first fragment made the hub
+        # drop the clip); fall back to the newest keyframe.
         now = time.monotonic()
         start = None
         for i, (t, _data, key) in enumerate(self._ring):
-            if key and (t <= now - back_s or start is None):
+            if key:
                 start = i
+                if t >= now - back_s:
+                    break
         replay = bytearray(self._pat + self._pmt)
         reach = 0.0
         if start is not None:
