@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Info cards</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --card: #fff; --text: #1c1c1c;
+    --muted: #5e5e5e; --line: #d5d5d5; --accent: #006fff; --on: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --card: #1c1c1c;
+    --text: #e6e6e6; --muted: #a0a0a0; --line: #3a3a3a; --accent: #4797ff; --on: #04162e; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 16px 32px; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  h2 { font-size: .95rem; margin: 0 0 8px; }
+  p { margin: 0 0 16px; color: var(--muted); }
+  small { display: block; color: var(--muted); font-size: .85rem; }
+  .cols { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+  #left { flex: 2 1 320px; min-width: 0; }
+  aside { flex: 1 1 280px; min-width: 0; }
+  #tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  #stage { position: relative; overflow: hidden; border-radius: 8px; background: #000;
+    touch-action: none; user-select: none; -webkit-user-select: none; margin: 0 auto; }
+  #photo { position: absolute; max-width: none; pointer-events: none; }
+  .item { position: absolute; cursor: move; padding: 0; min-height: 0; border: 0;
+    border-radius: 0; background: none; line-height: 0; }
+  .item img { width: 100%; height: 100%; pointer-events: none; display: block; }
+  .item.on::before { content: ""; position: absolute; inset: -4px; border: 2px solid #fff;
+    border-radius: 6px; box-shadow: 0 0 0 1px rgb(0 0 0 / .6); }
+  .item:focus-visible { outline: none; } /* the frame shows it */
+  .item i { display: none; position: absolute; width: 44px; height: 44px; }
+  .item.on i { display: block; }
+  .item i::after { content: ""; position: absolute; inset: 14px; border-radius: 50%;
+    background: #fff; box-shadow: 0 0 3px #000; }
+  label { display: flex; gap: 12px; align-items: center; min-height: 44px; cursor: pointer; }
+  input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(--accent); margin: 0; }
+  input[type=range] { width: 100%; height: 32px; accent-color: var(--accent); }
+  .box { border: 1px solid var(--line); background: var(--card); border-radius: 8px;
+    padding: 12px 16px; margin-bottom: 16px; }
+  button { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  #tabs button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #save { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  #status:empty { display: none; }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <h1 data-t="title"></h1>
+  <p id="intro" data-t="intro"></p>
+  <p id="status" role="status"></p>
+  <div class="cols" id="editor" hidden>
+    <div id="left">
+      <div id="tabs"><button data-v="preview" data-t="preview"></button><button data-v="live" data-t="live"></button></div>
+      <div id="stage"><img id="photo" alt=""></div>
+    </div>
+    <aside>
+      <div class="box"><h2 data-t="cards"></h2><div id="kinds"></div></div>
+      <div class="box" id="sizebox"><h2 id="sizelabel"></h2>
+        <input id="size" type="range" step="0.05" aria-labelledby="sizelabel"></div>
+      <div class="box" id="daybox"><label><input type="checkbox" id="byday"><span data-t="byday"></span></label>
+        <small id="dayhint"></small></div>
+      <div class="row"><button id="save" data-t="save"></button><button id="reload" data-t="reload"></button></div>
+    </aside>
+  </div>
+  <div class="row"><button id="retry" data-t="reload" hidden></button></div>
+</main>
+<script>
+"use strict";
+const TEXTS = {
+  en: { title: "Info cards in the picture", intro: "Choose what the picture should show, drag each card to its place and pull its dot to change the size. Preview and live view have their own arrangement.",
+    preview: "Preview", live: "Live view", cards: "Cards", learning: "Night picture status", clock: "Time and date", name: "Camera name", video: "Video data",
+    learningHint: "Still learning, already in use, done or a problem.",
+    size: "Size: ", byday: "Show in live view by day too",
+    dayHint: "By day the video then has to be encoded here instead of copied: about 1.3 CPU cores of a Raspberry Pi 4 while a live view is open, in 960 × 1280 at 15 fps instead of 1200 × 1600 at 30 fps.",
+    nightOn: " Without this, live view shows the cards only while the night picture is active.",
+    nightOff: " The night picture is turned off, so without this live view shows no cards.",
+    save: "Save", reload: "New picture", loading: "Getting the current picture …",
+    failed: "The Intercom gave no picture. Please try again.", saving: "Saving …",
+    saved: "Saved. You can close this window and go on in Home Assistant.",
+    gone: "This page has expired. Please open the options in Home Assistant again.",
+    error: "Saving did not work. Please try again.",
+    keys: "Move it with the arrow keys, change its size with plus and minus." },
+  de: { title: "Infoboxen im Bild", intro: "Wähl aus, was im Bild stehen soll. Zieh jede Box an ihren Platz und ändere die Größe am Punkt. Vorschau und Live-Bild haben je eine eigene Anordnung.",
+    preview: "Vorschau", live: "Live-Bild", cards: "Boxen", learning: "Status des Nachtbilds", clock: "Uhrzeit und Datum", name: "Kameraname", video: "Videodaten",
+    learningHint: "Lernt noch, wird schon benutzt, ist fertig oder hat ein Problem.",
+    size: "Größe: ", byday: "Auch tagsüber im Live-Bild zeigen",
+    dayHint: "Tagsüber muss das Video dafür hier neu kodiert statt kopiert werden: etwa 1,3 Prozessorkerne eines Raspberry Pi 4, solange ein Live-Bild offen ist, und 960 × 1280 mit 15 fps statt 1200 × 1600 mit 30 fps.",
+    nightOn: " Ohne diese Option zeigt das Live-Bild die Boxen nur, solange das Nachtbild aktiv ist.",
+    nightOff: " Das Nachtbild ist ausgeschaltet, deshalb zeigt das Live-Bild ohne diese Option keine Boxen.",
+    save: "Speichern", reload: "Neues Bild", loading: "Das aktuelle Bild wird geholt …",
+    failed: "Die Intercom hat kein Bild geliefert. Bitte versuch es noch einmal.", saving: "Wird gespeichert …",
+    saved: "Gespeichert. Du kannst dieses Fenster schließen und in Home Assistant weitermachen.",
+    gone: "Diese Seite ist abgelaufen. Bitte öffne die Optionen in Home Assistant noch einmal.",
+    error: "Das Speichern hat nicht geklappt. Bitte versuch es noch einmal.",
+    keys: "Mit den Pfeiltasten verschieben, mit Plus und Minus die Größe ändern." },
+};
+const lang = navigator.language.toLowerCase().startsWith("de") ? "de" : "en";
+const t = TEXTS[lang];
+const $ = (id) => document.getElementById(id);
+const state = /*STATE*/ null;
+// As in hap/overlay.py: lengths for a picture whose shorter side is 360.
+const UNIT = 360, MARGIN = 10;
+const [MIN, MAX] = state.scale;
+const KINDS = ["learning", "clock", "name", "video"];
+const START = { learning: { x: 0, y: 1 }, clock: { x: 1, y: 0 }, name: { x: 0, y: 0 }, video: { x: 1, y: 1 } };
+const VIEWS = { preview: 1, live: 0.8 }; // and the size cards start with
+const places = {};
+const shown = {};
+for (const [view, scale] of Object.entries(VIEWS)) {
+  const saved = state.layout ? state.layout[view] || {} : { learning: null };
+  places[view] = {};
+  shown[view] = new Set(Object.keys(saved));
+  for (const kind of KINDS) places[view][kind] = { ...START[kind], scale, ...saved[kind] };
+}
+let view = "preview";
+let chosen = "learning";
+const items = { preview: {}, live: {} };
+const photo = $("photo");
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+document.documentElement.lang = lang;
+document.title = t.title;
+for (const el of document.querySelectorAll("[data-t]")) el.textContent = t[el.dataset.t];
+$("dayhint").textContent = t.dayHint + (state.night ? t.nightOn : t.nightOff);
+$("byday").checked = Boolean(state.layout && state.layout.live_by_day);
+Object.assign($("size"), { min: MIN, max: MAX });
+
+for (const kind of KINDS) {
+  const label = document.createElement("label");
+  const box = Object.assign(document.createElement("input"), { type: "checkbox", id: `show-${kind}` });
+  const text = document.createElement("span");
+  text.textContent = t[kind];
+  if (t[`${kind}Hint`]) text.append(Object.assign(document.createElement("small"), { textContent: t[`${kind}Hint`] }));
+  label.append(box, text);
+  $("kinds").append(label);
+  box.addEventListener("change", () => {
+    if (box.checked) { shown[view].add(kind); chosen = kind; } else shown[view].delete(kind);
+    draw();
+  });
+}
+
+// The part of the picture this view shows, in fractions.
+const part = () => (view === "preview" && state.crop) || { x: 0, y: 0, width: 1, height: 1 };
+
+function geometry(kind) {
+  const w = $("stage").clientWidth, h = $("stage").clientHeight;
+  const unit = Math.min(w, h) / UNIT, margin = MARGIN * unit;
+  const img = items[view][kind].firstChild, place = places[view][kind];
+  let cw = (img.naturalWidth / state.unit) * unit * place.scale;
+  let ch = (img.naturalHeight / state.unit) * unit * place.scale;
+  if (cw > w - 2 * margin) { ch *= (w - 2 * margin) / cw; cw = w - 2 * margin; }
+  return { unit, margin, cw, ch, rx: Math.max(0, w - 2 * margin - cw), ry: Math.max(0, h - 2 * margin - ch) };
+}
+
+function draw() {
+  const c = part();
+  const ratio = (c.width * photo.naturalWidth) / (c.height * photo.naturalHeight);
+  const stage = $("stage");
+  const w = Math.min($("left").clientWidth, window.innerHeight * 0.68 * ratio);
+  Object.assign(stage.style, { width: `${w}px`, height: `${w / ratio}px` });
+  Object.assign(photo.style, { width: `${100 / c.width}%`, height: `${100 / c.height}%`,
+    left: `${(-100 * c.x) / c.width}%`, top: `${(-100 * c.y) / c.height}%` });
+  if (!shown[view].has(chosen)) chosen = [...shown[view]][0] || "";
+  for (const v of Object.keys(VIEWS)) for (const kind of KINDS) {
+    const el = items[v][kind];
+    if (!el) continue;
+    el.hidden = v !== view || !shown[v].has(kind);
+    el.classList.toggle("on", kind === chosen);
+    if (el.hidden) continue;
+    const g = geometry(kind), p = places[view][kind];
+    Object.assign(el.style, { width: `${g.cw}px`, height: `${g.ch}px`,
+      left: `${g.margin + p.x * g.rx}px`, top: `${g.margin + p.y * g.ry}px` });
+    // The dot is on the side with room to grow.
+    Object.assign(el.lastChild.style, p.x > 0.5 ? { left: "-24px", right: "auto" } : { right: "-24px", left: "auto" });
+    Object.assign(el.lastChild.style, p.y > 0.5 ? { top: "-24px", bottom: "auto" } : { bottom: "-24px", top: "auto" });
+    el.lastChild.style.cursor = (p.x > 0.5) === (p.y > 0.5) ? "nwse-resize" : "nesw-resize";
+  }
+  for (const kind of KINDS) {
+    $(`show-${kind}`).checked = shown[view].has(kind);
+    $(`show-${kind}`).disabled = !items[view][kind];
+  }
+  for (const b of $("tabs").children) b.setAttribute("aria-pressed", String(b.dataset.v === view));
+  $("daybox").hidden = view !== "live";
+  $("sizebox").hidden = !chosen;
+  if (chosen) {
+    $("size").value = places[view][chosen].scale;
+    $("sizelabel").textContent = t.size + t[chosen];
+  }
+}
+
+// Change the size around the card's outer corner.
+function resize(kind, scale) {
+  const p = places[view][kind], before = geometry(kind);
+  const left = p.x * before.rx, top = p.y * before.ry;
+  p.scale = clamp(scale, MIN, MAX);
+  const g = geometry(kind);
+  const x = p.x > 0.5 ? left + before.cw - g.cw : left, y = p.y > 0.5 ? top + before.ch - g.ch : top;
+  if (g.rx) p.x = clamp(x / g.rx, 0, 1);
+  if (g.ry) p.y = clamp(y / g.ry, 0, 1);
+}
+
+// Edges and the middle attract a card.
+const snap = (v) => { const near = [0, 0.5, 1].find((s) => Math.abs(v - s) < 0.025); return near ?? v; };
+
+function grab(e) {
+  const el = e.currentTarget, kind = el.dataset.kind;
+  e.preventDefault();
+  chosen = kind;
+  draw();
+  el.focus({ preventScroll: true });
+  const p = places[view][kind], start = { ...p }, g = geometry(kind);
+  const grow = e.target.tagName === "I", x0 = e.clientX, y0 = e.clientY;
+  const outward = start.x > 0.5 ? -1 : 1;
+  el.setPointerCapture(e.pointerId);
+  const move = (m) => {
+    if (m.pointerId !== e.pointerId) return;
+    const dx = m.clientX - x0, dy = m.clientY - y0;
+    if (grow) {
+      Object.assign(p, start);
+      resize(kind, start.scale * (1 + (outward * dx) / g.cw));
+    } else {
+      if (g.rx) p.x = snap(clamp(start.x + dx / g.rx, 0, 1));
+      if (g.ry) p.y = snap(clamp(start.y + dy / g.ry, 0, 1));
+    }
+    draw();
+  };
+  const end = (m) => {
+    if (m.pointerId !== e.pointerId) return;
+    el.removeEventListener("pointermove", move);
+    el.removeEventListener("pointerup", end);
+    el.removeEventListener("pointercancel", end);
+  };
+  el.addEventListener("pointermove", move);
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+}
+
+function key(e) {
+  const kind = e.currentTarget.dataset.kind, p = places[view][kind];
+  const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  const zoom = { "+": 1, "=": 1, "-": -1 }[e.key];
+  if (!step && !zoom) return;
+  e.preventDefault();
+  chosen = kind;
+  if (step) {
+    p.x = clamp(p.x + step[0] * 0.02, 0, 1);
+    p.y = clamp(p.y + step[1] * 0.02, 0, 1);
+  } else resize(kind, p.scale + zoom * 0.05);
+  draw();
+}
+
+async function loadCard(v, kind) {
+  const el = document.createElement("button");
+  el.className = "item";
+  el.type = "button";
+  el.dataset.kind = kind;
+  el.setAttribute("aria-label", `${t[kind]}. ${t.keys}`);
+  const img = new Image();
+  img.alt = "";
+  img.src = `${location.pathname}/card/${v}/${kind}`;
+  el.append(img, document.createElement("i"));
+  try { await img.decode(); } catch { shown[v].delete(kind); return; } // has nothing to say
+  el.hidden = true;
+  el.addEventListener("pointerdown", grab);
+  el.addEventListener("keydown", key);
+  items[v][kind] = el;
+  $("stage").append(el);
+}
+
+async function load() {
+  $("reload").disabled = $("retry").disabled = true;
+  $("status").textContent = t.loading;
+  try {
+    const answer = await fetch(`${location.pathname}/image`, { cache: "no-store" });
+    if (answer.status === 404) return finish(t.gone);
+    if (!answer.ok) throw new Error(answer.status);
+    const old = photo.src;
+    photo.src = URL.createObjectURL(await answer.blob());
+    await photo.decode();
+    if (old) URL.revokeObjectURL(old);
+    if (!items.live.learning) {
+      await Promise.all(Object.keys(VIEWS).flatMap((v) => KINDS.map((kind) => loadCard(v, kind))));
+    }
+    $("editor").hidden = false;
+    $("retry").hidden = true;
+    $("status").textContent = "";
+    draw();
+  } catch {
+    $("status").textContent = t.failed;
+    $("retry").hidden = !$("editor").hidden;
+  }
+  $("reload").disabled = $("retry").disabled = false;
+}
+
+function finish(text) {
+  $("status").textContent = text;
+  for (const id of ["editor", "intro", "retry"]) $(id).hidden = true;
+}
+
+$("tabs").addEventListener("click", (e) => {
+  const button = e.target.closest("button");
+  if (button) { view = button.dataset.v; draw(); }
+});
+$("size").addEventListener("input", () => { resize(chosen, Number($("size").value)); draw(); });
+window.addEventListener("resize", () => { if (!$("editor").hidden) draw(); });
+$("reload").addEventListener("click", load);
+$("retry").addEventListener("click", load);
+$("save").addEventListener("click", async () => {
+  $("save").disabled = true;
+  $("status").textContent = t.saving;
+  const overlay = { live_by_day: $("byday").checked };
+  for (const v of Object.keys(VIEWS)) {
+    overlay[v] = Object.fromEntries([...shown[v]].map((kind) => [kind, places[v][kind]]));
+  }
+  try {
+    const answer = await fetch(location.pathname, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ overlay }) });
+    if (answer.status === 404) return finish(t.gone);
+    if (!answer.ok) throw new Error(answer.status);
+    finish(t.saved);
+    window.close(); // works where Home Assistant opened the window itself
+  } catch {
+    $("status").textContent = t.error;
+    $("save").disabled = false;
+  }
+});
+load();
+</script>
+</html>

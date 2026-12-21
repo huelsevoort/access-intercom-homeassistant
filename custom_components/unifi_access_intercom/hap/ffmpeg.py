@@ -2,7 +2,7 @@
 
 Pure functions, so the exact arguments are tested without running ffmpeg.
 The Intercom streams H.264 High without B-frames, so video is copied by
-default (the night picture is not); only audio is re-encoded
+default (not the night picture or info cards); only audio is re-encoded
 (Opus live, AAC-LC for recordings).
 """
 
@@ -121,8 +121,21 @@ NIGHT_WIDTH: Final = 960
 # From the high channel (no Protect API key) a Pi 4 only just keeps up with
 # that (1.1x real time), so the picture gets smaller: 768x1024.
 NIGHT_HIGH_HEIGHT: Final = 1024
+# With info cards on top a Pi 4 falls behind (0.9x real time at 960x1280), so
+# the picture gets a fifth smaller. Widths stay multiples of 32 for its encoder.
+NIGHT_LAYER_HEIGHT: Final = 1152
+NIGHT_HIGH_LAYER_HEIGHT: Final = 896
 # Keyframe every 2 s, so a lost packet does not freeze the picture for long.
-NIGHT_GOP: Final = 2 * NIGHT_FPS
+GOP_S: Final = 2
+# Info cards by day cost a Pi 4 1.3 cores at 15 fps and 1.9 at 30 fps.
+DAY_FPS: Final = 15
+# Info cards for a live view: PNG pictures on stdin, one for every second of
+# the video. Hardly any probing, or ffmpeg reads many of them before it starts.
+LAYER_INPUT: Final = (
+    *("-f", "image2pipe", "-probesize", "32", "-analyzeduration", "0"),
+    *("-framerate", "1", "-c:v", "png", "-i", "pipe:0"),
+)
+LAYERED: Final = "layered"
 # Limits for the bitrate HomeKit negotiates (kbps); the copied stream has 6000.
 NIGHT_MIN_KBPS: Final = 1500
 NIGHT_MAX_KBPS: Final = 4000
@@ -142,13 +155,29 @@ NIGHT_STILL_LOOK: Final = (
 )
 
 
-def night_video_args(
-    config: dict[str, object], *, height: int, hardware: bool
+def encoded_video_args(
+    config: dict[str, object],
+    *,
+    height: int,
+    hardware: bool,
+    night: bool = True,
+    layer_top: int | None = None,
 ) -> list[str]:
-    """Filter and encode a live view at night, ``height`` lines high."""
+    """Filter and encode a live view, ``height`` lines high.
+
+    ``night`` applies the night look. With ``layer_top`` the pictures from
+    ``LAYER_INPUT`` are laid over it, that many lines from the top.
+    """
+    fps = NIGHT_FPS if night else DAY_FPS
+    look = NIGHT_LOOK if night else "format=yuv420p"
+    filters = f"fps={fps},scale=-2:{height},{look}"
     kbps = tlv_int(config.get("v_max_bitrate"), NIGHT_MAX_KBPS)
     kbps = max(NIGHT_MIN_KBPS, min(NIGHT_MAX_KBPS, kbps))
-    args = ["-vf", f"fps={NIGHT_FPS},scale=-2:{height},{NIGHT_LOOK}"]
+    args = ["-vf", filters]
+    if layer_top is not None:
+        # When no more pictures come in, the last one stays.
+        overlay = f"[v][1:v]overlay=0:{layer_top}:format=yuv420"
+        args = ["-filter_complex", f"[0:v:0]{filters}[v];{overlay}[{LAYERED}]"]
     if hardware:
         args += ["-c:v", "h264_v4l2m2m", "-b:v", f"{kbps}k"]
     else:
@@ -156,7 +185,7 @@ def night_video_args(
             *("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"),
             *("-crf", "23", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps}k"),
         ]
-    return [*args, "-g", str(NIGHT_GOP)]
+    return [*args, "-g", str(GOP_S * fps)]
 
 
 def night_snapshot_args(input_: list[str], height: int, *, frames: bool) -> list[str]:
@@ -206,7 +235,8 @@ def live_args(
 ) -> list[str]:
     """Send H.264 as SRTP and encode the microphone as Opus.
 
-    Video is copied unless ``video`` has other arguments (``night_video_args``).
+    Video is copied unless ``video`` has other arguments
+    (``encoded_video_args``); if those lay pictures over it, they come on stdin.
 
     ``config`` is HAP-python's negotiated stream configuration. ``restarts``
     counts the ffmpegs that already sent in this session: a new one goes on
@@ -229,13 +259,15 @@ def live_args(
     v_port = config["v_port"]
     a_port = config["a_port"]
     mtu = tlv_int(config.get("v_max_mtu"), DEFAULT_MTU)
+    layer = video is not None and "-filter_complex" in video
     return [
         "-hide_banner",
         "-loglevel",
         "error",
         *input_args(source),
+        *(LAYER_INPUT if layer else ()),
         "-map",
-        "0:v:0",
+        f"[{LAYERED}]" if layer else "0:v:0",
         *(video or ("-c:v", "copy", "-bsf:v", "dump_extra")),
         "-payload_type",
         str(tlv_int(config.get("v_payload_type"), 99)),

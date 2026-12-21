@@ -83,7 +83,7 @@ const lang = navigator.language.toLowerCase().startsWith("de") ? "de" : "en";
 const t = TEXTS[lang];
 const $ = (id) => document.getElementById(id);
 const MIN = 0.25;
-const saved = /*CROP*/ null;
+const saved = /*STATE*/ null;
 let crop = saved && { ...saved };
 let ratio = 16 / 9; // 0: the whole picture
 let ready = false;

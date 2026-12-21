@@ -57,6 +57,16 @@ Changing a doorbell (for example the lock tile) changes the accessory in Apple H
 
 The Intercom's picture is portrait, most previews are landscape. In the integration's options, choose **Preview crop** and follow the link: on the current camera picture you drag a frame (16:9, 4:3 or 1:1) around the part that previews should show, or go back to the whole picture. It applies to the still pictures in Apple Home and, unless you turn that off, to the camera entity's still pictures in Home Assistant, including `camera.snapshot`. Live view and HKSV recordings always show the whole picture. Saving restarts the integration, which interrupts a running live view or recording.
 
+## Info cards
+
+Small cards in the HomeKit pictures can show how far the night picture has learned (learning, in use and still improving, fully learned, or what is wrong), time and date, the camera's name, and the video's size, frame rate and bitrate. They are off until you choose them: in the integration's options, open **Info cards in the picture** and follow the link. On the current camera picture you drag each card to its place and change its size, separately for previews and live view.
+
+- **Previews** (tile and notification pictures): cards cost next to nothing.
+- **Live view with the night picture**: the video is encoded anyway, so the cards come with it. The picture is then 864x1152 instead of 960x1280 (672x896 without a UniFi OS API key), so a Raspberry Pi 4 keeps up.
+- **Live view otherwise**: the video is copied, and cards appear only if you turn on **Show in live view by day too**. Then one view at a time is encoded, at 960x1280 and 15 fps, which costs about 1.3 CPU cores of a Raspberry Pi 4.
+
+HKSV recordings and Home Assistant's own camera entity never have cards. The state of the learning is also a diagnostic sensor, **Night preview**. "Fully learned" means that new pictures only replace older ones: 15 day pictures and two nights.
+
 ## Call targets
 
 Every entry of the Intercom's directory that a visitor can ring (a **Call target**) becomes its own device, linked to the Intercom, even if nobody has rung it yet. The list comes from the Intercom itself over the WebSocket; names come from the last 30 days of the Access system log, without the directory's order number. A Call target that was never rung is named after the Intercom Viewer it rings until its first Ring. When an entry is deleted on the controller, its device goes away. If the Intercom ever stops sending its directory, the integration falls back to the Call targets it finds in the log.

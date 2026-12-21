@@ -1,4 +1,4 @@
-"""When a Home hub or iPhone last connected to each HomeKit doorbell.
+"""When a Home hub last connected, and how much the night picture has learned.
 
 Home hubs connect on demand, so a doorbell can look offline in Home while
 HA is fine (seen during a HomePod update, #21). This tells the two apart.
@@ -16,11 +16,17 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from unifi_access_intercom import Topology
 
-from .const import DOMAIN, MANUFACTURER
-from .coordinator import UnifiAccessIntercomConfigEntry
-from .entity import site_intercom
-from .homekit import controller_signal, homekit_subentries
+from .const import CONF_NIGHT_PICTURE, DOMAIN, MANUFACTURER
+from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
+from .day_detail import DayDetail, Stage
+from .entity import (
+    UnifiAccessIntercomEntity,
+    async_add_tracked_entities,
+    site_intercom,
+)
+from .homekit import controller_signal, homekit_subentries, learning_signal
 
 PARALLEL_UPDATES = 0
 
@@ -55,7 +61,18 @@ async def async_setup_entry(
     entry: UnifiAccessIntercomConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Add one sensor per HomeKit doorbell, on its own device."""
+    """Add one sensor per HomeKit doorbell, on its own device.
+
+    The night picture's sensor is on the Intercom, whose camera it learns.
+    """
+    if entry.options.get(CONF_NIGHT_PICTURE, False):
+        coordinator = entry.runtime_data
+
+        def build(_: Topology) -> list[NightPreviewSensor]:
+            intercom = site_intercom(coordinator)
+            return [NightPreviewSensor(coordinator, intercom.id)] if intercom else []
+
+        async_add_tracked_entities(entry, async_add_entities, build)
     for subentry in homekit_subentries(entry):
         async_add_entities(
             [
@@ -114,3 +131,48 @@ class HomeKitControllerSensor(SensorEntity):
     def _handle_controller(self, subentry_id: str) -> None:
         if subentry_id == self._subentry_id:
             self.async_write_ha_state()
+
+
+class NightPreviewSensor(UnifiAccessIntercomEntity, SensorEntity):
+    """How far the night previews have learned the camera's view."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_options = [stage.value for stage in Stage]  # noqa: RUF012
+    _attr_translation_key = "night_preview"
+    key = "night_preview"
+
+    def __init__(
+        self, coordinator: UnifiAccessIntercomCoordinator, intercom_id: str
+    ) -> None:
+        """One per site."""
+        super().__init__(coordinator, intercom_id)
+
+    @property
+    def _detail(self) -> DayDetail | None:
+        homekit = self.coordinator.homekit
+        return homekit.day_detail if homekit else None
+
+    @property
+    def native_value(self) -> str | None:
+        """The stage; unknown until a HomeKit doorbell runs."""
+        return self._detail.stage if self._detail else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, int] | None:
+        """How many pictures are known."""
+        if (detail := self._detail) is None:
+            return None
+        scene = detail.scene
+        return {"day_pictures": scene.days, "night_pictures": scene.nights}
+
+    async def async_added_to_hass(self) -> None:
+        """Update when something was learned."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                learning_signal(self.coordinator.config_entry),
+                self.async_write_ha_state,
+            )
+        )

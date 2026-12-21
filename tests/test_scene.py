@@ -17,7 +17,11 @@ from homeassistant.util import dt as dt_util
 from PIL import Image
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.unifi_access_intercom.day_detail import DayDetail, scene_file
+from custom_components.unifi_access_intercom.day_detail import (
+    DayDetail,
+    Stage,
+    scene_file,
+)
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.scene import (
     DAY_KEEP,
@@ -25,6 +29,7 @@ from custom_components.unifi_access_intercom.hap.scene import (
     HEIGHT,
     MOVED_TIMES,
     NIGHT_KEEP,
+    NIGHT_NEEDED,
     NIGHTS_KEEP,
     WIDTH,
     Scene,
@@ -164,8 +169,10 @@ def test_a_moved_camera_is_learned_again(scene: Scene) -> None:
     other = jpeg(paving(seed=3))
     for _ in range(MOVED_TIMES - 1):
         assert not scene.learn_day(other, 0)
+        assert scene.looks_changed
     # One picture like the known one: it was fog, not a new view.
     assert scene.learn_day(jpeg(paving()), 0)
+    assert not scene.looks_changed
     for _ in range(MOVED_TIMES - 1):
         assert not scene.learn_day(other, 0)
     assert scene.learn_day(other, 0)
@@ -187,6 +194,29 @@ def test_pictures_are_spread_and_limited() -> None:
             assert scene.learn_night(jpeg(night()), now, number)
             assert scene.night_due(now + 1, number) is (i < 1)
     assert scene.nights == NIGHTS_KEEP * NIGHT_KEEP
+    assert scene.complete
+    assert scene.share == 1
+
+
+def test_the_way_to_a_complete_scene() -> None:
+    scene = Scene()
+    assert scene.share == 0
+    for i in range(DAY_KEEP):
+        scene.learn_day(jpeg(paving()), i)
+    for i in range(NIGHT_KEEP):
+        scene.learn_night(jpeg(night()), i, 1)
+    assert scene.ready
+    # A car parked for this one night still counts as the yard.
+    assert not scene.complete
+    assert 0.8 < scene.share < 1
+    for i in range(NIGHT_NEEDED):
+        assert not scene.complete
+        scene.learn_night(jpeg(night()), i, 2)
+    assert scene.complete
+
+
+def test_parts_of_the_picture_teach_nothing() -> None:
+    scene = Scene()
     assert not scene.learn_day(jpeg(night(), (480, 480)), 0)
     assert not scene.learn_night(jpeg(night(), (480, 480)), 0, 9)
 
@@ -229,6 +259,7 @@ async def test_learning_by_day_and_night(hass: HomeAssistant, storage: Path) -> 
     try:
         for _ in range(DAY_NEEDED + 1):
             await detail.async_learn()
+        assert detail.stage is Stage.LEARNING
         assert take.await_count == DAY_NEEDED  # the next one is due in hours
         assert detail.scene.days == DAY_NEEDED
 
@@ -249,6 +280,11 @@ async def test_learning_by_day_and_night(hass: HomeAssistant, storage: Path) -> 
         take.side_effect = SnapshotError("no camera")
         with patch.object(detail.scene, "night_due", return_value=True):
             await detail.async_learn()
+            stages = [detail.stage]
+            for _ in range(2):
+                await detail.async_learn()
+            stages.append(detail.stage)
+        assert stages == [Stage.IMPROVING, Stage.NO_PICTURE]
         assert detail.scene.nights == 2
     finally:
         detail.async_stop()

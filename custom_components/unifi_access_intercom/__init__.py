@@ -41,6 +41,7 @@ from .entity import (
 )
 from .fallback import RingFallback
 from .homekit import HomeKitDoorbells, async_register_qr_view
+from .overlay import async_register_overlay_views
 from .services import async_setup_services
 from .webhook import RingWebhook
 
@@ -66,6 +67,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa:
     async_setup_services(hass)
     async_register_qr_view(hass)
     async_register_crop_views(hass)
+    async_register_overlay_views(hass)
     return True
 
 

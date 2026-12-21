@@ -27,6 +27,8 @@ CONF_MOTION_SENSITIVITY: Final = "motion_sensitivity"
 CONF_PREVIEW_CROP: Final = "preview_crop"
 CONF_PREVIEW_CROP_CAMERA: Final = "preview_crop_camera"
 CONF_NIGHT_PICTURE: Final = "night_picture"
+# Info cards in the picture: their places, per kind of picture (``overlay.py``).
+CONF_OVERLAY: Final = "overlay"
 DEFAULT_AUDIO_GAIN: Final = 12.0
 DEFAULT_MOTION_SENSITIVITY: Final = 50
 

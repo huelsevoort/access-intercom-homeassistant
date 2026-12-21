@@ -32,10 +32,10 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     NIGHT_LOOK,
     Sources,
     audio_filter,
+    encoded_video_args,
     input_args,
     live_args,
     motion_args,
-    night_video_args,
     recording_args,
     redact,
     snapshot_args,
@@ -782,11 +782,11 @@ async def test_talkback_close_cancels_an_open_in_flight() -> None:
     assert talkback.OPUS_PAYLOAD_TYPE == 111
 
 
-def test_night_video_args_bound_the_bitrate_and_pick_the_encoder() -> None:
-    software = night_video_args({"v_max_bitrate": 299}, height=1280, hardware=False)
+def test_encoded_video_args_bound_the_bitrate_and_pick_the_encoder() -> None:
+    software = encoded_video_args({"v_max_bitrate": 299}, height=1280, hardware=False)
     assert software[software.index("-c:v") + 1] == "libx264"
     assert software[software.index("-maxrate") + 1] == "1500k"
-    chip = night_video_args({"v_max_bitrate": 9000}, height=1280, hardware=True)
+    chip = encoded_video_args({"v_max_bitrate": 9000}, height=1280, hardware=True)
     assert chip[chip.index("-c:v") + 1] == "h264_v4l2m2m"
     assert chip[chip.index("-b:v") + 1] == "4000k"
     args = live_args(

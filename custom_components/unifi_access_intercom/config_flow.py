@@ -73,7 +73,7 @@ from .const import (
     HOMEKIT_PORT_START,
     SUBENTRY_HOMEKIT,
 )
-from .crop import CropSession, async_close_session, async_open_session
+from .crop import CROP_PAGE
 from .discovery import (
     Console,
     async_console_at,
@@ -82,6 +82,8 @@ from .discovery import (
     async_identify,
     async_scan,
 )
+from .overlay import OVERLAY_PAGE
+from .pages import PageSession, async_close_session, async_open_session
 from .protect import ProtectAuthError, ProtectClient, ProtectError
 
 _LOGGER = logging.getLogger(__name__)
@@ -632,7 +634,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:  # noqa: ARG004
-        """Microphone, motion, night picture and the preview's crop."""
+        """Microphone, motion, night picture, preview crop and info cards."""
         return OptionsFlow()
 
     @classmethod
@@ -686,12 +688,12 @@ CROP_SCHEMA = probatio.Schema(
 
 
 class OptionsFlow(BaseOptionsFlow):
-    """Microphone gain and motion detection; which part previews show."""
+    """Microphone, motion and night picture; preview crop; info cards."""
 
     def __init__(self) -> None:
-        """Nothing waits until the crop page is opened."""
-        self._crop_session: CropSession | None = None
-        self._crop_task: asyncio.Task[bool] | None = None
+        """Nothing waits until a page is opened."""
+        self._session: PageSession | None = None
+        self._saved: asyncio.Task[bool] | None = None
 
     async def async_step_init(
         self,
@@ -700,7 +702,9 @@ class OptionsFlow(BaseOptionsFlow):
         """Offer the topics; without a camera there is only one."""
         if not self.config_entry.data.get(CONF_RTSPS_URL):
             return await self.async_step_settings()
-        return self.async_show_menu(step_id="init", menu_options=["settings", "crop"])
+        return self.async_show_menu(
+            step_id="init", menu_options=["settings", "crop", "overlay"]
+        )
 
     async def async_step_crop(
         self, user_input: dict[str, Any] | None = None
@@ -709,14 +713,7 @@ class OptionsFlow(BaseOptionsFlow):
         if self.config_entry.state is not ConfigEntryState.LOADED:
             return self.async_abort(reason="not_loaded")
         if user_input is not None:
-            self._crop_session = async_open_session(
-                self.hass,
-                self.config_entry,
-                for_camera=user_input[CONF_PREVIEW_CROP_CAMERA],
-            )
-            self._crop_task = self.hass.async_create_background_task(
-                self._crop_session.saved.wait(), "unifi_access_intercom crop page"
-            )
+            self._open_page(CROP_PAGE, user_input)
             return await self.async_step_crop_page()
         return self.async_show_form(
             step_id="crop",
@@ -730,15 +727,44 @@ class OptionsFlow(BaseOptionsFlow):
         self,
         user_input: dict[str, Any] | None = None,  # noqa: ARG002
     ) -> ConfigFlowResult:
-        """Link to the page with the picture and wait until it saved."""
-        session, task = self._crop_session, self._crop_task
-        assert session is not None  # noqa: S101 - set by the crop step
+        """Wait for the page with the frame."""
+        return self._wait_for_page("crop_page")
+
+    async def async_step_overlay(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Open the page where info cards are placed."""
+        if self.config_entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
+        self._open_page(OVERLAY_PAGE, {})
+        return await self.async_step_overlay_page()
+
+    async def async_step_overlay_page(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Wait for the page with the info cards."""
+        return self._wait_for_page("overlay_page")
+
+    def _open_page(self, page: str, options: dict[str, Any]) -> None:
+        """Let a page work; what the dialog asked is saved with its choice."""
+        self._session = PageSession(page, self.config_entry, options)
+        async_open_session(self.hass, self._session)
+        self._saved = self.hass.async_create_background_task(
+            self._session.saved.wait(), f"unifi_access_intercom {page} page"
+        )
+
+    def _wait_for_page(self, step_id: str) -> ConfigFlowResult:
+        """Link to the page and wait until it saved."""
+        session, task = self._session, self._saved
+        assert session is not None  # noqa: S101 - set by _open_page
         assert task is not None  # noqa: S101
         if task.done():
-            return self.async_show_progress_done(next_step_id="crop_saved")
+            return self.async_show_progress_done(next_step_id="page_saved")
         return self.async_show_progress(
-            step_id="crop_page",
-            progress_action="crop_page",
+            step_id=step_id,
+            progress_action=step_id,
             # Translations may not hold HTML, and a plain link would open
             # inside Home Assistant's own window, which has no such page.
             description_placeholders={
@@ -748,7 +774,7 @@ class OptionsFlow(BaseOptionsFlow):
             progress_task=task,
         )
 
-    async def async_step_crop_saved(
+    async def async_step_page_saved(
         self,
         user_input: dict[str, Any] | None = None,  # noqa: ARG002
     ) -> ConfigFlowResult:
@@ -759,10 +785,10 @@ class OptionsFlow(BaseOptionsFlow):
     @override
     def async_remove(self) -> None:
         """Shut the page when the dialog is closed or done."""
-        if self._crop_session is not None:
-            async_close_session(self.hass, self._crop_session)
-        if self._crop_task is not None:
-            self._crop_task.cancel()
+        if self._session is not None:
+            async_close_session(self.hass, self._session)
+        if self._saved is not None:
+            self._saved.cancel()
 
     async def async_step_settings(
         self, user_input: dict[str, Any] | None = None
