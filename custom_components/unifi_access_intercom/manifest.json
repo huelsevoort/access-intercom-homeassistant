@@ -10,7 +10,7 @@
   "issue_tracker": "https://github.com/huelsevoort/access-intercom-homeassistant/issues",
   "loggers": ["unifi_access_intercom"],
   "requirements": [
-    "git+https://github.com/huelsevoort/unifi-access-intercom@342ca9cba554d985ecb327348ff54dad2227df88#unifi-access-intercom==0.3.0"
+    "unifi-access-intercom==0.4.0"
   ],
   "version": "0.1.0"
 }
