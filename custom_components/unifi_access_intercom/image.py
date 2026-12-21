@@ -8,6 +8,7 @@ from typing import override
 from homeassistant.components.image import Image, ImageEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 from unifi_access_intercom import Door, Topology, UnifiAccessError
@@ -64,7 +65,7 @@ class DoorThumbnail(UnifiAccessIntercomEntity, ImageEntity):
         super().__init__(coordinator, door)
         ImageEntity.__init__(self, hass)
         self._door_id = door.id
-        self._attr_device_info = {"identifiers": {(DOMAIN, intercom_id)}}
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, intercom_id)})
         self._attr_translation_placeholders = {"door": door.name}
         self._path: str | None = None
         self._version: tuple[str | None, datetime | None] | None = None

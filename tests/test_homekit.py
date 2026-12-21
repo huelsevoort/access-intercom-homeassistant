@@ -4,9 +4,11 @@ the integration serves and checks Rings, the lock, motion and diagnostics."""
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
 import os
 import socket
+import threading
 from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any
@@ -18,12 +20,14 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigSubentryDataWithId
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyhap.client import HAPClient
 from pyhap.client.identity import ClientIdentity
+from pyhap.loader import get_loader
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -50,7 +54,7 @@ from custom_components.unifi_access_intercom.day_detail import scene_file
 from custom_components.unifi_access_intercom.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.unifi_access_intercom.entity import serial_number
+from custom_components.unifi_access_intercom.entity import STALE_AFTER, serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
@@ -73,6 +77,7 @@ from .conftest import (
     CALL_TARGET_IDS,
     DOOR_ID,
     HOST,
+    INTERCOM_ID,
     RTSPS_URL,
     USER_INPUT,
     StreamList,
@@ -247,6 +252,53 @@ async def test_setup_code_shown_until_paired(
     server.driver.unpair(UUID(identity.uuid))
     await hass.async_block_till_done()
     assert f"{DOMAIN}_homekit_{SUBENTRY_ID}" in shown
+
+
+async def test_start_reads_no_file_on_the_event_loop(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    opened: list[str] = []
+    real_open = builtins.open
+
+    def watched(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if threading.get_ident() == loop_thread:
+            opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    get_loader.cache_clear()
+    monkeypatch.setattr(builtins, "open", watched)
+    homekit = await setup(hass, homekit_entry(port=free_port()))
+    assert SUBENTRY_ID in homekit.doorbells
+    assert [path for path in opened if "pyhap" in path or DOMAIN in path] == []
+
+
+async def test_doorbell_device_is_never_stale(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    device_registry: dr.DeviceRegistry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The controller does not list it, so nothing it says can remove it."""
+    homekit = await setup(hass, homekit_entry(port=free_port()))
+    entry = homekit.coordinator.config_entry
+    identifier = (DOMAIN, f"homekit_{SUBENTRY_ID}")
+    intercom = device_registry.async_get_device_by_identifier(
+        (DOMAIN, INTERCOM_ID), entry.entry_id
+    )
+    device = device_registry.async_get_device_by_identifier(identifier, entry.entry_id)
+    assert intercom is not None
+    assert device is not None
+    assert device.via_device_id == intercom.id
+    for _ in range(2):
+        await homekit.coordinator.async_refresh()
+        await hass.async_block_till_done()
+        freezer.tick(STALE_AFTER)
+    await homekit.coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert device_registry.async_get_device_by_identifier(identifier, entry.entry_id)
 
 
 async def test_ring_reaches_only_its_call_target(

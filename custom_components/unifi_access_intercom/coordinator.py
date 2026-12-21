@@ -6,9 +6,9 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
@@ -155,6 +155,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.call_targets: dict[str, KnownCallTarget] = {}
         self.call_targets_authoritative = False
         self._call_target_names: dict[str, str] = {}
+        # Names by id of the Call targets known before this start.
+        self._remembered_call_targets: dict[str, str] = {}
         self._extensions: dict[str, tuple[CallTarget, ...]] = {}
         self.rings = RingTracker(hass, entry)
         self.lock_rules: dict[str, LockRule] = {}
@@ -378,6 +380,26 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             self.async_update_listeners()
 
     @callback
+    def async_remember_call_targets(self, names: dict[str, str]) -> None:
+        """Go on with the Call targets of the last run.
+
+        The controller lists them only with its next push about the Intercom,
+        and the log names only those rung lately.
+        """
+        self._remembered_call_targets = dict(names)
+        self._rebuild_call_targets()
+
+    @callback
+    def async_forget_call_target(self, target_id: str) -> bool:
+        """Drop a Call target nothing but the last run knows of."""
+        if self.call_targets_authoritative or target_id in self._call_target_names:
+            return False
+        if self._remembered_call_targets.pop(target_id, None) is None:
+            return False
+        self._rebuild_call_targets()
+        return True
+
+    @callback
     def async_set_call_target_names(self, names: dict[str, str]) -> None:
         """Learn Call target names (from the log or a Ring)."""
         self._call_target_names.update(names)
@@ -397,13 +419,14 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         else:
             # Log-only discovery: no receivers known, first Intercom.
             intercom_id = topology.intercoms[0].id
-            for target_id in self._call_target_names:
+            for target_id in (*self._remembered_call_targets, *self._call_target_names):
                 targets[target_id] = (CallTarget(id=target_id), intercom_id)
         known = {}
         for target_id, (target, intercom_id) in targets.items():
             name = self._call_target_names.get(target_id) or next(
                 (viewers[v] for v in target.viewer_ids if v in viewers),
-                f"Call target {target_id[-4:]}",
+                self._remembered_call_targets.get(target_id)
+                or f"Call target {target_id[-4:]}",
             )
             known[target_id] = KnownCallTarget(target, intercom_id, name)
         authoritative = bool(self._extensions)
@@ -473,6 +496,19 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             return True
         self.journal.add("ring", f"rang (log, after {age})")
         return self.rings.async_ring(event, at)
+
+    def traffic(self) -> dict[str, Any]:
+        """Return how requests and the event stream went, for diagnostics."""
+        stream = self._stream
+        return {
+            "client": asdict(self.client.stats),
+            "stream": {
+                "connects": stream.connects,
+                "frames": stream.frames,
+                "unreadable": stream.unreadable,
+                "last_frame_at": stream.last_frame_at,
+            },
+        }
 
     async def async_run_event_stream(self) -> None:
         """Run the WebSocket until unload, whatever happens to it.

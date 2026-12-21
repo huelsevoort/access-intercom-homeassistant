@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any, override
 
 from pyhap.accessory_driver import AccessoryDriver
+from pyhap.loader import Loader
 
 from .accessory import AccessoryInfo, DoorbellHooks, IntercomDoorbell
 from .ffmpeg import Sources
@@ -77,8 +78,13 @@ class DoorbellServer:
         advertise: bool = True,
         ffmpeg: str = "ffmpeg",
         prebuffer: TsPrebuffer | None = None,
+        loader: Loader | None = None,
     ) -> None:
-        """Create the driver and the accessory; nothing listens yet."""
+        """Create the driver and the accessory; nothing listens yet.
+
+        Without ``loader``, HAP-python reads its service definitions from disk
+        right here.
+        """
         self.driver = DoorbellDriver(
             on_pairing_changed=on_pairing_changed,
             loop=loop,
@@ -88,6 +94,7 @@ class DoorbellServer:
             async_zeroconf_instance=async_zeroconf_instance,
             zeroconf_server=zeroconf_server,
             advertise=advertise,
+            loader=loader,
         )
         self.accessory = IntercomDoorbell(
             self.driver,
