@@ -23,6 +23,7 @@ from unifi_access_intercom import (
     DoorbellIncoming,
     EventStream,
     LocationUpdate,
+    LogAdded,
     LogRing,
     Topology,
     UnifiAccessAuthenticationError,
@@ -48,6 +49,11 @@ STREAM_RESTART_DELAY: Final = 60
 NAME_BACKFILL: Final = timedelta(days=30)
 
 type UnifiAccessIntercomConfigEntry = ConfigEntry[UnifiAccessIntercomCoordinator]
+
+
+def access_signal(entry: ConfigEntry) -> str:
+    """Dispatcher signal carrying each Door ``AccessLogEntry``."""
+    return f"{DOMAIN}_{entry.entry_id}_access"
 
 
 def call_targets_signal(entry: ConfigEntry) -> str:
@@ -255,6 +261,10 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             self._handle_device_update(event)
         elif isinstance(event, LocationUpdate):
             self._handle_location_update(event)
+        elif isinstance(event, LogAdded) and event.access is not None:
+            async_dispatcher_send(
+                self.hass, access_signal(self.config_entry), event.access
+            )
 
     @callback
     def _handle_location_update(self, event: LocationUpdate) -> None:

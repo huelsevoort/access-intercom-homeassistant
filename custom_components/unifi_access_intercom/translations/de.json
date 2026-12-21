@@ -71,6 +71,35 @@
             }
           }
         }
+      },
+      "access": {
+        "name": "Zutritt",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "viewer": "Intercom Viewer",
+              "app": "App",
+              "remote": "Fernöffnung",
+              "pin": "PIN",
+              "nfc": "NFC-Karte",
+              "touch_pass": "Touch Pass",
+              "qr": "QR-Code",
+              "face": "Gesicht",
+              "other": "Sonstiges"
+            }
+          },
+          "result": {
+            "name": "Ergebnis",
+            "state": {
+              "granted": "Gewährt",
+              "blocked": "Abgelehnt",
+              "unknown": "Unbekannt"
+            }
+          },
+          "actor_type": {
+            "name": "Art des Auslösers"
+          }
+        }
       }
     }
   },
