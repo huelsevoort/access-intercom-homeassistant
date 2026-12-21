@@ -225,6 +225,18 @@
     "homekit_no_camera": {
       "title": "HomeKit doorbells need the Intercom's camera",
       "description": "HomeKit doorbells are set up, but the integration has no RTSPS URL for the Intercom, so they are not started. Reconfigure the integration and paste the URL from UniFi Protect."
+    },
+    "stream_lost": {
+      "title": "The Intercom's video stream does not answer",
+      "description": "For more than 10 minutes the integration could not read the Intercom's video stream ({reason}). HomeKit recording and motion detection pause until it is back; the integration keeps trying.\n\nCheck that the Intercom is online in UniFi Protect and that RTSPS is still on for it. If Protect shows another RTSPS URL than before, reconfigure the integration and paste the new one. This notice goes away by itself once the stream is back."
+    },
+    "protect_key": {
+      "title": "UniFi Protect rejects the UniFi OS API key",
+      "description": "UniFi Protect refused the API key several times. Talkback and the small video channels are off until it works again; Rings, unlocking and the camera are not affected.\n\nCreate a new UniFi OS API key and enter it by reconfiguring the integration. This notice goes away by itself once Protect accepts the key."
+    },
+    "homekit_port": {
+      "title": "HomeKit doorbell {name} is not running: port in use",
+      "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or give the doorbell another port in its settings."
     }
   },
   "selector": {
@@ -325,13 +337,13 @@
           "audio_gain_db": "Microphone gain",
           "motion_detection": "Motion detection",
           "motion_sensitivity": "Motion sensitivity",
-          "night_picture": "Night picture in live view"
+          "night_picture": "Night picture"
         },
         "data_description": {
           "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
           "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
           "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
-          "night_picture": "In the dark, denoise and brighten the HomeKit live view. Costs one to two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged."
+          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs one to two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged."
         }
       }
     }

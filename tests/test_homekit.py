@@ -14,21 +14,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigSubentryDataWithId
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers import sun
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pyhap.client import HAPClient
 from pyhap.client.identity import ClientIdentity
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
 )
 from unifi_access_intercom import UnifiAccessError
 
+from custom_components.unifi_access_intercom import homekit as homekit_module
 from custom_components.unifi_access_intercom.const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
@@ -44,13 +49,17 @@ from custom_components.unifi_access_intercom.const import (
 from custom_components.unifi_access_intercom.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
-from custom_components.unifi_access_intercom.hap.motion import MotionDetector
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
     homekit_firmware,
     persist_file,
+)
+from custom_components.unifi_access_intercom.protect import (
+    ProtectClient,
+    ProtectError,
 )
 from custom_components.unifi_access_intercom.rings import (
     RingEvent,
@@ -224,8 +233,9 @@ async def test_setup_code_shown_until_paired(
     resp = await client.get(url)
     assert resp.status == 200
     assert (await resp.read()).startswith(b"<?xml")
-    resp = await client.get(url.split("?")[0] + "?wrong")
-    assert resp.status == 403
+    for wrong in ("?wrong", "?%C3%BC", "?\u00fc", ""):
+        resp = await client.get(url.split("?")[0] + wrong)
+        assert resp.status == 403
     identity = ClientIdentity.generate()
     server.driver.pair(identity.uuid.encode(), identity.public_key_bytes, b"\x01")
     await hass.async_block_till_done()
@@ -358,7 +368,7 @@ async def test_door_follows_the_topology_and_counts_as_motion(
     assert not acc.status.motion_sources
 
 
-async def test_live_view_snapshot_and_talkback(
+async def test_live_view_snapshot_and_talkback(  # noqa: PLR0915
     hass: HomeAssistant,
     named_targets: MagicMock,
     mock_stream: StreamList,
@@ -378,6 +388,10 @@ async def test_live_view_snapshot_and_talkback(
             "low": "rtsps://192.0.2.1:7441/low",
             "package": None,
         },
+    )
+    aioclient_mock.get(
+        f"{base}/cameras/{CAMERA_ID}/snapshot?highQuality=true",
+        content=b"\xff\xd8from protect",
     )
     aioclient_mock.post(
         f"{base}/cameras/{CAMERA_ID}/talkback-session",
@@ -408,16 +422,17 @@ async def test_live_view_snapshot_and_talkback(
     }
     session: dict[str, Any] = {"id": "session-1"}
     assert await acc.start_stream(session, config)
-    assert session["source"] == "rtsps://192.0.2.1:7441/low"
+    view = session["live"]
+    assert view.source == "rtsps://192.0.2.1:7441/low"
     # Same channel: keep the running ffmpeg.
-    proc = session["process"]
+    proc = view.process
     assert await acc.reconfigure_stream(session, {**config, "height": 480})
-    assert session["process"] is proc
+    assert view.process is proc
     # Bigger: restart on the medium channel.
     assert await acc.reconfigure_stream(
         session, {**config, "width": 1280, "height": 720}
     )
-    assert session["source"] == "rtsps://192.0.2.1:7441/medium"
+    assert view.source == "rtsps://192.0.2.1:7441/medium"
     acc.talkback_audio_received(SESSION_IDS["session-1"], b"opus")
     await asyncio.sleep(0.05)
     acc.talkback_audio_received(SESSION_IDS["session-1"], b"opus")
@@ -429,18 +444,25 @@ async def test_live_view_snapshot_and_talkback(
     assert "volume=6dB,alimiter=limit=0.9:level=false" in live[0]
     image = await acc.async_get_snapshot({"image-width": 640, "image-height": 480})
     assert image.startswith(b"\xff\xd8")
+    assert "mjpeg" in _calls(fake_ffmpeg_path)[-1]  # made from Protect's picture
     acc.recorder.prebuffer.start()
     for _ in range(100):
         if acc.recorder.prebuffer.last_keyframe():
             break
         await asyncio.sleep(0.05)
-    image = await acc.async_get_snapshot({"image-width": 640, "image-height": 480})
+    image = await acc.async_get_snapshot({"image-width": 640, "image-height": 360})
+    assert "mpegts" in _calls(fake_ffmpeg_path)[-1]
     assert image.startswith(b"\xff\xd8")
     diagnostics = await async_get_config_entry_diagnostics(hass, homekit.entry)
     homekit_diag = diagnostics["homekit"]
     assert homekit_diag["channels"] == {"high": True, "medium": True, "low": True}
     assert homekit_diag["protect_camera_found"]
-    assert homekit_diag["doorbells"][0]["live_sessions"] == 2
+    assert homekit_diag["doorbells"][0]["live_sessions"] == 1
+    assert homekit_diag["doorbells"][0]["snapshots"] == 2
+    assert homekit_diag["video_buffer"]["running"]
+    assert homekit_diag["video_buffer"]["bytes"] > 0
+    assert homekit_diag["motion_stream"] == {"running": False}
+    await acc.recorder.prebuffer.stop()
     assert PROTECT_KEY not in json.dumps(diagnostics)
 
 
@@ -454,7 +476,8 @@ async def test_live_view_failure_is_logged(
     monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rtp")
     homekit = await setup(hass, homekit_entry(port=free_port()))
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
-    session: dict[str, Any] = {"id": "s"}
+    session: dict[str, Any] = {"id": "s", "stream_idx": 0}
+    acc.sessions[SESSION_IDS["s"]] = session
     await acc.start_stream(
         session,
         {
@@ -474,18 +497,104 @@ def _calls(log: Path) -> list[list[str]]:
     return [json.loads(line) for line in log.read_text().splitlines()]
 
 
-async def test_protect_problems_keep_the_doorbell(
+PROTECT = f"https://{HOST}/proxy/protect/integration/v1"
+
+
+async def later(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds: float
+) -> None:
+    freezer.tick(seconds)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+async def test_protect_is_asked_again_until_it_answers(
     hass: HomeAssistant,
     named_targets: MagicMock,
     mock_stream: StreamList,
     aioclient_mock: AiohttpClientMocker,
+    issue_registry: ir.IssueRegistry,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    aioclient_mock.get(
-        f"https://{HOST}/proxy/protect/integration/v1/cameras", status=401
+    """A console that updates answers 401 for a while."""
+    aioclient_mock.get(f"{PROTECT}/cameras", status=401)
+    entry = homekit_entry(
+        port=free_port(), protect=True, options={CONF_MOTION_DETECTION: True}
     )
-    homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
+    homekit = await setup(hass, entry)
     assert homekit.protect_error == "ProtectAuthError"
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc.hooks.open_talkback is not None
+    for hook in (acc.hooks.open_talkback, acc.hooks.fetch_image):
+        assert hook is not None
+        with pytest.raises(ProtectError, match="not answered yet"):
+            await hook()
+    issue_id = f"protect_key_{entry.entry_id}"
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+    await later(hass, freezer, 31)
+    await later(hass, freezer, 61)
+    assert issue_registry.async_get_issue(DOMAIN, issue_id)
+    assert caplog.text.count("Protect API: HTTP 401") == 1
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(
+        f"{PROTECT}/cameras",
+        json=["junk", {"id": CAMERA_ID, "mac": acc_mac(homekit)}],
+    )
+    aioclient_mock.get(
+        f"{PROTECT}/cameras/{CAMERA_ID}/rtsps-stream",
+        json={"low": "rtsps://192.0.2.1:7441/low", "medium": "http://no"},
+    )
+    await later(hass, freezer, 121)
+    assert homekit.protect_error is None
+    assert homekit.camera_id == CAMERA_ID
+    assert acc.sources.low == "rtsps://192.0.2.1:7441/low"
+    assert homekit._motion_source() == acc.sources.low
+    assert homekit.motion is not None
+    assert homekit.motion.running
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+
+def acc_mac(homekit: HomeKitDoorbells) -> str:
+    assert homekit.intercom is not None
+    return serial_number(homekit.intercom) or homekit.intercom.id
+
+
+async def test_slow_protect_does_not_hold_up_the_start(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def hang(*_: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(homekit_module, "PROTECT_START_S", 0.05)
+    monkeypatch.setattr(ProtectClient, "find_camera", hang)
+    homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
+    assert homekit.protect_error == "ProtectError"
     assert SUBENTRY_ID in homekit.doorbells
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"exc": TimeoutError()},
+        {"status": 500},
+        {"text": "<html>"},
+        {"json": {"error": "x"}},
+    ],
+)
+async def test_protect_client_errors(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, answer: dict[str, Any]
+) -> None:
+    client = ProtectClient(async_get_clientsession(hass), HOST, PROTECT_KEY)
+    aioclient_mock.post(f"{PROTECT}/cameras/c/talkback-session", **answer)
+    with pytest.raises(ProtectError):
+        await client.talkback("c")
+    aioclient_mock.get(f"{PROTECT}/cameras/c/snapshot?highQuality=true", **answer)
+    with pytest.raises(ProtectError):
+        await client.snapshot("c")
 
 
 async def test_protect_without_the_intercom(
@@ -494,10 +603,29 @@ async def test_protect_without_the_intercom(
     mock_stream: StreamList,
     aioclient_mock: AiohttpClientMocker,
 ) -> None:
-    aioclient_mock.get(f"https://{HOST}/proxy/protect/integration/v1/cameras", json=[])
+    aioclient_mock.get(f"{PROTECT}/cameras", json=[])
     homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
     assert homekit.protect_error == "intercom_not_found"
-    assert homekit.doorbells[SUBENTRY_ID].server.accessory.hooks.open_talkback is None
+    assert homekit.camera_id is None
+
+
+async def test_lost_stream_raises_one_issue(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    issue_registry: ir.IssueRegistry,
+) -> None:
+    entry = homekit_entry(port=free_port())
+    homekit = await setup(hass, entry)
+    issue_id = f"stream_lost_{entry.entry_id}"
+    homekit._handle_outage("buffer", "no data for 15 s")
+    homekit._handle_outage("motion", "no data for 15 s")
+    homekit._handle_outage("buffer", None)
+    issue = issue_registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_placeholders == {"reason": "no data for 15 s"}
+    homekit._handle_outage("motion", None)
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_motion_detection_drives_sensor_and_doorbell(
@@ -557,18 +685,63 @@ async def test_no_camera_raises_an_issue(
     assert issue_registry.async_get_issue(DOMAIN, f"homekit_no_camera_{entry.entry_id}")
 
 
-async def test_port_in_use_skips_the_doorbell(
+async def test_port_in_use_is_tried_again(
     hass: HomeAssistant,
     named_targets: MagicMock,
     mock_stream: StreamList,
+    issue_registry: ir.IssueRegistry,
+    freezer: FrozenDateTimeFactory,
     caplog: pytest.LogCaptureFixture,
+) -> None:
+    issue_id = f"homekit_port_{SUBENTRY_ID}"
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        homekit = await setup(hass, homekit_entry(port=busy.getsockname()[1]))
+        assert not homekit.doorbells
+        assert issue_registry.async_get_issue(DOMAIN, issue_id)
+        await later(hass, freezer, 31)
+        assert not homekit.doorbells
+    assert caplog.text.count("could not listen") == 1
+    await later(hass, freezer, 61)
+    assert SUBENTRY_ID in homekit.doorbells
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_unload_stops_waiting_for_the_port(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    issue_registry: ir.IssueRegistry,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
         homekit = await setup(hass, homekit_entry(port=busy.getsockname()[1]))
+        assert await hass.config_entries.async_unload(homekit.entry.entry_id)
+    assert not issue_registry.async_get_issue(DOMAIN, f"homekit_port_{SUBENTRY_ID}")
+    await later(hass, freezer, 3600)
     assert not homekit.doorbells
-    assert "could not listen" in caplog.text
+    # A late failure starts no new wait either.
+    homekit._retry("protect", 0, AsyncMock())
+    assert not homekit._retries
+
+
+async def test_doorbell_that_fails_to_stop_is_logged(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    homekit = await setup(hass, homekit_entry(port=free_port()))
+    server = homekit.doorbells[SUBENTRY_ID].server
+    stop = server.async_stop
+    monkeypatch.setattr(server, "async_stop", AsyncMock(side_effect=OSError("x")))
+    await homekit.async_stop()
+    assert "did not stop cleanly" in caplog.text
+    await stop()
 
 
 async def test_state_files_removed_with_doorbell_and_entry(
@@ -627,6 +800,13 @@ LIVE_CONFIG: dict[str, Any] = {
 }
 
 
+def night_time(elevation: float = -20) -> Any:
+    return patch(
+        "custom_components.unifi_access_intercom.homekit.elevation",
+        return_value=elevation,
+    )
+
+
 def _live_calls(log: Path) -> list[list[str]]:
     return [c for c in _calls(log) if "rtp" in c]
 
@@ -646,17 +826,17 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
     homekit.sources = acc.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
     first: dict[str, Any] = {"id": "first"}
     second: dict[str, Any] = {"id": "second"}
-    with patch.object(sun, "is_up", return_value=False):
+    with night_time():
         assert await acc.start_stream(first, LIVE_CONFIG)
         # Night filters the medium channel; a bigger request changes nothing.
-        assert first["source"] == "medium.mp4"
-        proc = first["process"]
+        assert first["live"].source == "medium.mp4"
+        proc = first["live"].process
         assert await acc.reconfigure_stream(first, {**LIVE_CONFIG, "height": 1080})
-        assert first["process"] is proc
+        assert first["live"].process is proc
         await asyncio.sleep(0.5)
         # Only one view at a time; the next one is copied.
         assert await acc.start_stream(second, LIVE_CONFIG)
-        assert second["source"] == RTSPS_URL
+        assert second["live"].source == RTSPS_URL
         diagnostics = homekit.as_diagnostics()
         assert diagnostics["night_picture"] == {
             "dark": True,
@@ -665,14 +845,17 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
             "views": 1,
             "failures": 0,
         }
-        # A small view is filtered on the low channel.
-        assert await acc.reconfigure_stream(first, {**LIVE_CONFIG, "height": 360})
-        assert first["source"] == "low.mp4"
-        await asyncio.sleep(0.5)
         await acc.stop_stream(first)
         assert not homekit.night.active
+        await asyncio.sleep(0.5)
         await acc.stop_stream(second)
-    with patch.object(sun, "is_up", return_value=True):
+        # A small view is filtered on the low channel.
+        assert await acc.start_stream(first, {**LIVE_CONFIG, "height": 360})
+        assert first["live"].source == "low.mp4"
+        await asyncio.sleep(0.5)
+        await acc.stop_stream(first)
+    # Dusk is still bright enough.
+    with night_time(-5):
         assert await acc.start_stream(first, LIVE_CONFIG)
         await asyncio.sleep(0.5)
         await acc.stop_stream(first)
@@ -696,32 +879,54 @@ async def test_night_picture_failure_falls_back_to_the_copy(
     )
     assert homekit.night is not None
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
-    session: dict[str, Any] = {"id": "s"}
-    with patch.object(sun, "is_up", return_value=False):
+    session: dict[str, Any] = {"id": "s", "stream_idx": 0}
+    acc.sessions[SESSION_IDS["s"]] = session
+    with night_time():
         assert await acc.start_stream(session, LIVE_CONFIG)
-        broken = session["process"]
+        broken = session["live"].process
         for _ in range(100):
-            if session["process"] is not broken:
+            if session["live"].process is not broken:
                 break
             await asyncio.sleep(0.05)
-        assert session["process"] is not broken
-        assert session["filtered"] is False
-        assert session["process"].returncode is None
+        assert session["live"].process is not broken
+        assert session["live"].filtered is False
+        assert session["live"].process.returncode is None
         assert homekit.night.failures == 1
-        assert "Night picture failed" in caplog.text
+        # The controller must not take the new packets for replayed ones.
+        assert session["live"].restarts == 1
         await acc.stop_stream(session)
 
 
-async def test_darkness_comes_from_the_picture_when_motion_runs(
-    hass: HomeAssistant, named_targets: MagicMock, mock_stream: StreamList
+async def test_night_snapshots_come_from_seconds_of_video(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    fake_ffmpeg_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     homekit = await setup(
         hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
     )
-    with patch.object(sun, "is_up", return_value=False):
-        homekit.motion = MotionDetector("x", lambda _: None)
-        assert homekit._is_dark()
-        homekit.motion.feed(bytes([120]) * 4800)
-        assert not homekit._is_dark()
-        homekit.motion.feed(bytes([24]) * 4800)
-        assert homekit._is_dark()
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    acc.hooks.fetch_image = AsyncMock(return_value=b"\xff\xd8from protect")
+
+    async def snapshot(height: int) -> list[str]:
+        image = await acc.async_get_snapshot({"image-height": height})
+        assert image == b"\xff\xd8fake-jpeg\xff\xd9"
+        return _calls(fake_ffmpeg_path)[-1]
+
+    with night_time():
+        # Without the video buffer: Protect's picture, smoothed in itself.
+        assert any("nlmeans" in arg for arg in await snapshot(480))
+        prebuffer = acc.recorder.prebuffer
+        with patch.object(prebuffer, "recent", return_value=b"ts"):
+            args = await snapshot(481)
+            assert "mpegts" in args
+            assert "image2pipe" in args
+            # A filter that fails still leaves a picture.
+            monkeypatch.setenv("FAKE_FFMPEG_FAIL", "image2pipe")
+            acc.hooks.fetch_image = AsyncMock(side_effect=ProtectError("down"))
+            assert "image2" in await snapshot(482)
+    with night_time(10):
+        monkeypatch.delenv("FAKE_FFMPEG_FAIL")
+        assert "image2" in await snapshot(483)

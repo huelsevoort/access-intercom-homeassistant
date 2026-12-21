@@ -42,6 +42,7 @@ from .firmware import (
     firmware_from_device,
     firmware_from_upgrade_logs,
 )
+from .journal import async_get_journal
 from .rings import RingEvent, RingEventType, RingTracker
 
 if TYPE_CHECKING:
@@ -109,6 +110,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=None
         )
         self.client = client
+        self.journal = async_get_journal(hass, entry.entry_id)
         # The first refresh proves the controller is reachable.
         self.connected = True
         # Online changes pushed while a Topology read is in flight.

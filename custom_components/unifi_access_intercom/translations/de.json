@@ -225,6 +225,18 @@
     "homekit_no_camera": {
       "title": "HomeKit-Klingeln brauchen die Kamera der Intercom",
       "description": "Es sind HomeKit-Klingeln eingerichtet, aber die Integration hat keine RTSPS-URL der Intercom, daher starten sie nicht. Konfiguriere die Integration neu und füge die URL aus UniFi Protect ein."
+    },
+    "stream_lost": {
+      "title": "Der Videostream der Intercom antwortet nicht",
+      "description": "Seit mehr als 10 Minuten kann die Integration den Videostream der Intercom nicht lesen ({reason}). HomeKit-Aufnahme und Bewegungserkennung pausieren, bis er wieder da ist; die Integration versucht es weiter.\n\nPrüfe, ob die Intercom in UniFi Protect online ist und RTSPS für sie noch eingeschaltet ist. Zeigt Protect eine andere RTSPS-URL als vorher, konfiguriere die Integration neu und füge die neue ein. Dieser Hinweis verschwindet von selbst, sobald der Stream wieder da ist."
+    },
+    "protect_key": {
+      "title": "UniFi Protect lehnt den UniFi-OS-API-Schlüssel ab",
+      "description": "UniFi Protect hat den API-Schlüssel mehrmals abgelehnt. Gegensprechen und die kleinen Videokanäle sind aus, bis er wieder gilt; Klingeln, Entriegeln und die Kamera sind nicht betroffen.\n\nErstelle einen neuen UniFi-OS-API-Schlüssel und trage ihn ein, indem du die Integration neu konfigurierst. Dieser Hinweis verschwindet von selbst, sobald Protect den Schlüssel annimmt."
+    },
+    "homekit_port": {
+      "title": "HomeKit-Türklingel {name} läuft nicht: Port belegt",
+      "description": "Ein anderes Programm auf diesem Gerät benutzt Port {port}, deshalb kann die HomeKit-Türklingel {name} nicht starten. Die Integration versucht es von selbst erneut.\n\nBeende das andere Programm oder gib der Türklingel in ihren Einstellungen einen anderen Port."
     }
   },
   "selector": {
@@ -325,13 +337,13 @@
           "audio_gain_db": "Mikrofon-Verstärkung",
           "motion_detection": "Bewegungserkennung",
           "motion_sensitivity": "Empfindlichkeit der Bewegungserkennung",
-          "night_picture": "Nachtbild in der Live-Ansicht"
+          "night_picture": "Nachtbild"
         },
         "data_description": {
           "audio_gain_db": "Das Mikrofon der Intercom ist leise. Die Verstärkung gilt für die HomeKit-Live-Ansicht und HKSV-Aufnahmen.",
           "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
           "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
-          "night_picture": "Entrauscht und hellt die HomeKit-Live-Ansicht bei Dunkelheit auf. Kostet auf einem Raspberry Pi 4 ein bis zwei CPU-Kerne, solange eine Live-Ansicht offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert."
+          "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Die Live-Ansicht kostet auf einem Raspberry Pi 4 ein bis zwei CPU-Kerne, solange sie offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert."
         }
       }
     }

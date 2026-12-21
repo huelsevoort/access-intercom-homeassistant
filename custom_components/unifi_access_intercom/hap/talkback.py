@@ -22,6 +22,8 @@ _LOGGER = logging.getLogger(__name__)
 
 OPUS_PAYLOAD_TYPE: Final = 111
 RTP_VERSION: Final = 0x80
+# After a failure the next words try again, but not every packet.
+RETRY_S: Final = 5.0
 
 type SessionOpener = Callable[[], Awaitable[tuple[str, int]]]
 
@@ -56,24 +58,34 @@ class TalkbackForwarder:
         self._sock: socket.socket | None = None
         self._target: tuple[str, int] | None = None
         self._opening: asyncio.Task[None] | None = None
-        self.failed = False
+        self._retry_at: float | None = None
         self.packets = 0
+
+    @property
+    def failed(self) -> bool:
+        """Whether the last attempt failed."""
+        return self._retry_at is not None
+
+    def _fail(self) -> None:
+        self._retry_at = asyncio.get_running_loop().time() + RETRY_S
+        self.close()
 
     def send(self, payload: bytes) -> None:
         """Forward one payload; called on the event loop."""
-        if self.failed:
-            return
         if self._sock is None or self._target is None:
-            if self._opening is None:
-                self._opening = asyncio.get_running_loop().create_task(self._open())
+            loop = asyncio.get_running_loop()
+            if self._opening is None and loop.time() >= (self._retry_at or 0):
+                self._opening = loop.create_task(self._open())
             return
         try:
             self._sock.sendto(
                 rtp_header(self._seq, self._ts, self._ssrc) + payload, self._target
             )
+        except BlockingIOError:
+            pass  # a lost packet, like on any network
         except OSError as err:
             _LOGGER.warning("Talkback: sending to the Intercom failed: %s", err)
-            self.failed = True
+            self._fail()
             return
         self._seq += 1
         self._ts += self._step
@@ -84,12 +96,15 @@ class TalkbackForwarder:
             host, port = await self._open_session()
         except Exception as err:  # noqa: BLE001 - live view goes on without it
             _LOGGER.warning("Talkback: Protect did not open a session: %s", err)
-            self.failed = True
+            self._opening = None
+            self._fail()
             return
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setblocking(False)  # noqa: FBT003
         self._sock = sock
         self._target = (host, port)
+        self._opening = None
+        self._retry_at = None
         _LOGGER.debug("Talkback: forwarding to the Intercom, UDP %s", port)
 
     def close(self) -> None:
@@ -99,3 +114,4 @@ class TalkbackForwarder:
         if self._sock is not None:
             self._sock.close()
         self._sock = None
+        self._opening = None

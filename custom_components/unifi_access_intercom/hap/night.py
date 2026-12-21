@@ -2,7 +2,8 @@
 
 The Intercom offers no exposure or night mode, so in the dark the picture is
 filtered here. That costs more than a CPU core of a Pi 4, so only one live
-view at a time gets it; recordings and further views stay copied.
+view at a time gets it; recordings and further views stay copied. Snapshots
+are filtered too: they are small and rare.
 """
 
 from __future__ import annotations
@@ -49,6 +50,11 @@ class NightView:
     def active(self) -> bool:
         """Whether a live view is being filtered."""
         return self._owner is not None
+
+    @property
+    def dark(self) -> bool:
+        """Whether it is dark (snapshots ask this; they need no claim)."""
+        return self._is_dark()
 
     async def probe(self) -> None:
         """Let the video chip encode a few frames of the real size."""

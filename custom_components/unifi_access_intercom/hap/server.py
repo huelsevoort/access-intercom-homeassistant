@@ -11,6 +11,7 @@ from pyhap.accessory_driver import AccessoryDriver
 
 from .accessory import AccessoryInfo, DoorbellHooks, IntercomDoorbell
 from .ffmpeg import Sources
+from .prebuffer import TsPrebuffer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ class DoorbellServer:
         zeroconf_server: str | None = None,
         advertise: bool = True,
         ffmpeg: str = "ffmpeg",
+        prebuffer: TsPrebuffer | None = None,
     ) -> None:
         """Create the driver and the accessory; nothing listens yet."""
         self.driver = DoorbellDriver(
@@ -95,6 +97,7 @@ class DoorbellServer:
             hooks=hooks,
             lock=lock,
             ffmpeg=ffmpeg,
+            prebuffer=prebuffer,
         )
         self.accessory.set_info_service(
             manufacturer=info.manufacturer,
