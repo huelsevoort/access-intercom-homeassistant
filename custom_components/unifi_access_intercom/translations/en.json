@@ -71,6 +71,35 @@
             }
           }
         }
+      },
+      "access": {
+        "name": "Access",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "viewer": "Intercom Viewer",
+              "app": "App",
+              "remote": "Remote",
+              "pin": "PIN",
+              "nfc": "NFC card",
+              "touch_pass": "Touch Pass",
+              "qr": "QR code",
+              "face": "Face",
+              "other": "Other"
+            }
+          },
+          "result": {
+            "name": "Result",
+            "state": {
+              "granted": "Granted",
+              "blocked": "Blocked",
+              "unknown": "Unknown"
+            }
+          },
+          "actor_type": {
+            "name": "Actor type"
+          }
+        }
       }
     }
   },

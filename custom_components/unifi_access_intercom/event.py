@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-from typing import override
+from typing import Final, override
 
 from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from unifi_access_intercom import AccessLogEntry, AccessMethod
 
-from .coordinator import UnifiAccessIntercomConfigEntry, call_targets_signal
-from .entity import UnifiAccessIntercomEntity
+from .coordinator import (
+    UnifiAccessIntercomConfigEntry,
+    access_signal,
+    call_targets_signal,
+)
+from .entity import UnifiAccessIntercomEntity, access_chain_doors
 from .rings import EVENT_TYPES, RingEvent, ring_signal
 
 PARALLEL_UPDATES = 0
+
+ACCESS_EVENT_TYPES: Final = [m.value for m in AccessMethod]
 
 
 async def async_setup_entry(
@@ -24,8 +31,16 @@ async def async_setup_entry(
     """Add a doorbell per Intercom and per Call target, Call targets as they come."""
     coordinator = entry.runtime_data
     async_add_entities(
-        IntercomDoorbell(coordinator, intercom.id)
-        for intercom in coordinator.data.intercoms
+        [
+            *(
+                IntercomDoorbell(coordinator, intercom.id)
+                for intercom in coordinator.data.intercoms
+            ),
+            *(
+                DoorAccess(coordinator, door)
+                for door in access_chain_doors(coordinator.data)
+            ),
+        ]
     )
     added: set[str] = set()
 
@@ -81,3 +96,42 @@ class CallTargetDoorbell(Doorbell):
     """Rings of one Call target; named after it."""
 
     _attr_name = None
+
+
+class DoorAccess(UnifiAccessIntercomEntity, EventEntity):
+    """Fires for every access attempt at the Door, typed by method.
+
+    The event data names how and with what result, never who: actor names
+    are residents' and visitors' names.
+    """
+
+    _attr_event_types = ACCESS_EVENT_TYPES
+    _attr_translation_key = "access"
+    key = "access"
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                access_signal(self.coordinator.config_entry),
+                self._async_access,
+            )
+        )
+
+    @callback
+    def _async_access(self, access: AccessLogEntry) -> None:
+        if access.door_id != self._item_id:
+            return
+        self._trigger_event(
+            access.method.value,
+            {
+                "result": access.result.value,
+                "actor_type": access.actor_type,
+                "credential_provider": access.credential_provider,
+                "capture_id": access.capture_id,
+                "log_id": access.log_id,
+            },
+        )
+        self.async_write_ha_state()

@@ -35,6 +35,8 @@ Rings never get lost: until the first valid delivery proves that the controller 
 
 Each Door gets a lock and a door position sensor, both updated live from the controller. *Unlock* opens the Door once and the controller locks it again by itself; the Access system log shows "Home Assistant" as who unlocked it. *Lock* is refused with an explanation, because holding the Door locked is a lock rule.
 
+Each Door also gets an access `event` entity that fires for every access attempt, live from the controller. Its event type is the method: `viewer` (opened from an Intercom Viewer), `app`, `remote` (e.g. the API), `pin`, `nfc`, `touch_pass`, `qr`, `face` or `other`. The event data holds `result` (`granted`, `blocked`, `unknown`), `actor_type` (such as `user`, `visitor`, `intercom`), the raw `credential_provider`, `capture_id` and `log_id`. It never holds names of residents or visitors. Missed Rings, which the controller logs as blocked unlocks, do not fire it.
+
 ## Connection
 
 The integration keeps one WebSocket open to the controller and does not poll. If it drops, the entities go unavailable, one info line is logged, and it reconnects with growing delays up to one minute. When it is back, one more info line is logged and the device list is read once to catch anything missed (retried every 30 s if that read fails). A new device, a rename, a move or a new Door thumbnail pushed by the controller also triggers one read. If the controller refuses the token on the WebSocket, live updates stop, the entities stay unavailable and an error is logged; reload the integration after fixing the token.
