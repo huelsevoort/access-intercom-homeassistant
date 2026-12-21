@@ -116,6 +116,9 @@ class Sources:
 NIGHT_FPS: Final = 15
 NIGHT_HEIGHT: Final = 1280
 NIGHT_WIDTH: Final = 960
+# From the high channel (no Protect API key) a Pi 4 only just keeps up with
+# that (1.1x real time), so the picture gets smaller: 768x1024.
+NIGHT_HIGH_HEIGHT: Final = 1024
 # Keyframe every 2 s, so a lost packet does not freeze the picture for long.
 NIGHT_GOP: Final = 2 * NIGHT_FPS
 # Limits for the bitrate HomeKit negotiates (kbps); the copied stream has 6000.

@@ -29,6 +29,7 @@ from pyhap.delegates import CharacteristicDelegate
 from .ffmpeg import (
     JPEG_INPUT,
     NIGHT_HEIGHT,
+    NIGHT_HIGH_HEIGHT,
     TS_INPUT,
     Sources,
     input_args,
@@ -413,11 +414,12 @@ class IntercomDoorbell(Camera):
         """Video arguments of the night picture, None to copy the stream."""
         if not live.filtered or self.hooks.night is None:
             return None
-        # Only the 960x1280 picture has a width the video chip takes.
+        # The video chip takes widths in steps of 32; the low channel has 360.
         small = live.source == self.sources.low
+        big = NIGHT_HIGH_HEIGHT if live.source == self.sources.high else NIGHT_HEIGHT
         return night_video_args(
             live.config,
-            height=LOW_HEIGHT if small else NIGHT_HEIGHT,
+            height=LOW_HEIGHT if small else big,
             hardware=self.hooks.night.hardware and not small,
         )
 

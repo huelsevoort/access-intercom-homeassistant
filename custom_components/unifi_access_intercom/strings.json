@@ -343,7 +343,7 @@
           "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
           "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
           "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
-          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs one to two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged."
+          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged."
         }
       }
     }

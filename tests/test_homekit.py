@@ -854,16 +854,23 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         assert first["live"].source == "low.mp4"
         await asyncio.sleep(0.5)
         await acc.stop_stream(first)
+        # Without the medium channel the picture is smaller, to keep up.
+        acc.sources = Sources(RTSPS_URL)
+        assert await acc.start_stream(first, LIVE_CONFIG)
+        await asyncio.sleep(0.5)
+        await acc.stop_stream(first)
+        look = next(a for a in _live_calls(fake_ffmpeg_path)[-1] if "hqdn3d" in a)
+        assert "scale=-2:1024" in look
     # Dusk is still bright enough.
     with night_time(-5):
         assert await acc.start_stream(first, LIVE_CONFIG)
         await asyncio.sleep(0.5)
         await acc.stop_stream(first)
     for _ in range(100):
-        if len(calls := _live_calls(fake_ffmpeg_path)) == 4:
+        if len(calls := _live_calls(fake_ffmpeg_path)) == 5:
             break
         await asyncio.sleep(0.05)
-    assert sorted("-vf" in c for c in calls) == [False, False, True, True]
+    assert sorted("-vf" in c for c in calls) == [False, False, True, True, True]
 
 
 async def test_night_picture_failure_falls_back_to_the_copy(
