@@ -29,6 +29,8 @@ On setup the integration registers a webhook in Home Assistant and a webhook end
 
 Each Ring fires two doorbell `event` entities: the Intercom's (every Ring) and the rung Call target's. Event types are `ring`, then `answered` or `missed`; the event data holds `request_id`, `call_target_id`, `call_target_name` and `capture_path` (the Door snapshot on the controller). A Ring that ends otherwise fires nothing more. Deliveries must carry a valid `Signature`; others are refused and logged once.
 
+Rings never get lost: until the first valid delivery proves that the controller reaches Home Assistant, and whenever the webhook could not be registered, the integration also reads the controller's system log every 5 seconds and fires the same events from it, 2 to 9 seconds late (`capture_path` is empty then, and a missed Ring shows up after about 60 seconds). A Ring seen by both paths fires once. If the webhook could not be registered, or a Ring arrived only through the log, a repair issue explains why and goes away once a delivery arrives.
+
 ## Door
 
 Each Door gets a lock and a door position sensor, both updated live from the controller. *Unlock* opens the Door once and the controller locks it again by itself; the Access system log shows "Home Assistant" as who unlocked it. *Lock* is refused with an explanation, because holding the Door locked is a lock rule.

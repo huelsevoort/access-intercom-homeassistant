@@ -23,6 +23,7 @@ from unifi_access_intercom import (
     DoorbellIncoming,
     EventStream,
     LocationUpdate,
+    LogRing,
     Topology,
     UnifiAccessAuthenticationError,
     UnifiAccessClient,
@@ -34,6 +35,7 @@ from .const import DOMAIN
 from .rings import RingEvent, RingEventType, RingTracker
 
 if TYPE_CHECKING:
+    from .fallback import RingFallback
     from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__package__)
@@ -105,6 +107,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._extensions: dict[str, tuple[CallTarget, ...]] = {}
         self.rings = RingTracker(hass, entry)
         self.webhook: RingWebhook | None = None
+        self.fallback: RingFallback | None = None
 
     async def _async_update_data(self) -> Topology:
         self._pushed_during_read = {}
@@ -201,6 +204,26 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 call_target_name=known.name if known else ring.call_target_name,
                 capture_path=ring.capture_path,
             )
+        )
+
+    @callback
+    def async_handle_log_ring(self, ring: LogRing) -> bool:
+        """Fire a Ring found in the system log; return whether it fired."""
+        if ring.call_target_id and ring.call_target_name:
+            self.async_set_call_target_names(
+                {ring.call_target_id: ring.call_target_name}
+            )
+        known = self.call_targets.get(ring.call_target_id or "")
+        return self.rings.async_ring(
+            RingEvent(
+                type=RingEventType.RING,
+                intercom_id=ring.intercom_id or (known.intercom_id if known else None),
+                request_id=ring.log_id,
+                call_target_id=ring.call_target_id,
+                call_target_name=known.name if known else ring.call_target_name,
+                capture_path=None,
+            ),
+            from_log=True,
         )
 
     async def async_run_event_stream(self) -> None:

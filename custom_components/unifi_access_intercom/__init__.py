@@ -17,6 +17,7 @@ from .coordinator import (
     call_targets_signal,
 )
 from .entity import async_register_devices, async_sync_call_target_devices
+from .fallback import RingFallback
 from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,13 +56,19 @@ async def async_setup_entry(
     )
     await coordinator.async_backfill_call_target_names()
     ring_webhook = RingWebhook(hass, entry, coordinator)
+    fallback = RingFallback(hass, entry, coordinator)
     coordinator.webhook = ring_webhook
+    coordinator.fallback = fallback
     entry.async_on_unload(ring_webhook.async_stop)
+    entry.async_on_unload(fallback.async_stop)
     if not await ring_webhook.async_start():
         _LOGGER.warning(
-            "Could not register the Ring webhook on the controller: %s",
+            "Could not register the Ring webhook on the controller, "
+            "Rings come from the system log a few seconds late: %s",
             ring_webhook.error,
         )
+    # Until the first delivery proves the webhook works, the log covers Rings.
+    fallback.async_start(ring_webhook.error)
     entry.async_create_background_task(
         hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
     )

@@ -144,6 +144,8 @@ class RingWebhook:
         if not verify_signature(
             endpoint.secret, request.headers.get(SIGNATURE_HEADER), body
         ):
+            if self._coordinator.fallback is not None:
+                self._coordinator.fallback.async_webhook_bad_signature()
             if not self._bad_signature_logged:
                 self._bad_signature_logged = True
                 _LOGGER.warning(
@@ -151,6 +153,8 @@ class RingWebhook:
                     "further ones are rejected silently"
                 )
             return Response(status=HTTPStatus.UNAUTHORIZED)
+        if self._coordinator.fallback is not None:
+            self._coordinator.fallback.async_webhook_delivered()
         if (delivery := parse_webhook(body)) is not None:
             self._async_dispatch(delivery)
         return Response(status=HTTPStatus.OK)

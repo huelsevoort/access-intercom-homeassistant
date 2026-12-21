@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
-from homeassistant.core_config import async_process_ha_core_config
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.network import NoURLAvailableError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -37,6 +36,7 @@ from .conftest import (
     CALL_TARGET_IDS,
     DOOR_ID,
     INTERCOM_ID,
+    INTERNAL_URL,
     VIEWER_IDS,
     WEBHOOK_SECRET,
     StreamList,
@@ -45,7 +45,6 @@ from .conftest import (
 )
 
 A, B, _ = CALL_TARGET_IDS
-INTERNAL_URL = "http://192.0.2.50:8123"
 REQUEST = "request000000000000000001"
 
 
@@ -84,11 +83,6 @@ def signed(body: bytes, secret: str = WEBHOOK_SECRET) -> dict[str, str]:
     t = int(time.time())
     mac = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256)
     return {"Signature": f"t={t},v1={mac.hexdigest()}"}
-
-
-@pytest.fixture
-async def internal_url(hass: HomeAssistant) -> None:
-    await async_process_ha_core_config(hass, {"internal_url": INTERNAL_URL})
 
 
 async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
@@ -412,3 +406,13 @@ async def test_tracker_forgets_oldest(hass: HomeAssistant) -> None:
     # The first one was forgotten: its outcome is unknown, its Ring new again.
     assert not tracker.async_outcome("0", RingOutcome.MISSED)
     assert tracker.async_ring(ring("0"))
+
+
+async def test_tracker_last_open_ring(hass: HomeAssistant) -> None:
+    tracker = RingTracker(hass, MockConfigEntry(domain=DOMAIN))
+    tracker.async_ring(RingEvent(RingEventType.RING, "i1", "a", None, None, None))
+    tracker.async_ring(RingEvent(RingEventType.RING, "i2", "b", None, None, None))
+    assert tracker.last_open_ring(None) == "b"
+    assert tracker.last_open_ring("i1") == "a"
+    tracker.async_outcome("b", RingOutcome.MISSED)
+    assert tracker.last_open_ring(None) == "a"
