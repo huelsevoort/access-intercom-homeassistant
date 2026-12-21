@@ -21,6 +21,9 @@ from pytest_homeassistant_custom_component.common import (
 )
 from unifi_access_intercom import (
     AccessEvent,
+    EmergencyStatus,
+    LockRule,
+    LockRuleType,
     Topology,
     UnifiAccessAuthenticationError,
     UnifiAccessConnectionError,
@@ -29,6 +32,9 @@ from unifi_access_intercom import (
 )
 
 from custom_components.unifi_access_intercom.const import DOMAIN
+from custom_components.unifi_access_intercom.coordinator import (
+    REJECTIONS_BEFORE_REAUTH,
+)
 
 from .conftest import (
     DOOR_ID,
@@ -37,8 +43,11 @@ from .conftest import (
     VIEWER_IDS,
     StreamList,
     load,
+    pass_time,
+    recorded_topology,
 )
 
+COORDINATOR = "custom_components.unifi_access_intercom.coordinator"
 HUB_ID = "hub00000000000000004bd9"
 CONNECTION_LOGGER = "custom_components.unifi_access_intercom"
 
@@ -183,7 +192,7 @@ async def test_drop_and_recovery_log_once_and_toggle_availability(
 
     stream.set_connected(False)
     stream.set_connected(False)
-    await hass.async_block_till_done()
+    await pass_time(hass, 11)
     for item_id in (INTERCOM_ID, DOOR_ID, *VIEWER_IDS):
         assert _state(hass, entity_registry, item_id) == STATE_UNAVAILABLE
     (lost,) = _connection_lines(caplog)
@@ -215,6 +224,7 @@ async def test_failed_resync_keeps_entities_unavailable(
     await _setup(hass, config_entry)
     (stream,) = mock_stream
     stream.set_connected(False)
+    await pass_time(hass, 11)
     mock_client.get_topology.side_effect = UnifiAccessConnectionError("down")
     stream.set_connected(True)
     await hass.async_block_till_done()
@@ -228,7 +238,7 @@ async def test_failed_resync_keeps_entities_unavailable(
         UnifiAccessPermissionError("403"),
     ],
 )
-async def test_rejected_token_on_stream_stops_live_updates(
+async def test_token_rejected_again_and_again_asks_for_a_new_one(
     hass: HomeAssistant,
     mock_client: MagicMock,
     mock_stream: StreamList,
@@ -238,13 +248,121 @@ async def test_rejected_token_on_stream_stops_live_updates(
     error: Exception,
 ) -> None:
     mock_stream.error = error
-    await _setup(hass, config_entry)
+    with patch(f"{COORDINATOR}.REJECTED_RETRY_S", 0.02):
+        await _setup(hass, config_entry)
+        (stream,) = mock_stream
+        # A controller that starts up refuses valid tokens too: no alarm yet.
+        assert "rejected the API token" not in caplog.text
+        await stream.reached(REJECTIONS_BEFORE_REAUTH)
+        await pass_time(hass, 11)
     # No reload loop: the entry stays loaded, entities go unavailable.
     assert config_entry.state is ConfigEntryState.LOADED
     assert len(mock_stream) == 1
     assert _state(hass, entity_registry, INTERCOM_ID) == STATE_UNAVAILABLE
-    assert "rejected the API token" in caplog.text
+    assert caplog.text.count("rejected the API token") == 1
     assert list(config_entry.async_get_active_flows(hass, {"reauth"}))
+
+    # Should the token work again after all, the question goes away.
+    stream.set_connected(True)
+    await _settle(hass)
+    assert config_entry.runtime_data.token_rejections == 0
+    assert not list(config_entry.async_get_active_flows(hass, {"reauth"}))
+    assert _state(hass, entity_registry, INTERCOM_ID) == STATE_ON
+
+
+async def test_rejected_token_is_asked_for_once(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_stream.error = UnifiAccessAuthenticationError("401")
+    with (
+        patch(f"{COORDINATOR}.REJECTED_RETRY_S", 0),
+        patch(f"{COORDINATOR}.REJECTED_RETRY_SLOW_S", 0.01),
+    ):
+        await _setup(hass, config_entry)
+        (stream,) = mock_stream
+        await stream.reached(REJECTIONS_BEFORE_REAUTH + 3)
+    assert caplog.text.count("rejected the API token") == 1
+
+
+async def test_short_interruption_stays_invisible(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _setup(hass, config_entry)
+    (stream,) = mock_stream
+    caplog.set_level(logging.INFO, logger=CONNECTION_LOGGER)
+    calls = mock_client.get_topology.await_count
+    stream.set_connected(False)
+    await hass.async_block_till_done()
+    assert _state(hass, entity_registry, INTERCOM_ID) == STATE_ON
+    stream.set_connected(True)
+    await _settle(hass)
+    # What happened meanwhile is read, and nothing goes unavailable later.
+    assert mock_client.get_topology.await_count == calls + 1
+    await pass_time(hass, 11)
+    assert _state(hass, entity_registry, INTERCOM_ID) == STATE_ON
+    assert _connection_lines(caplog) == []
+    assert config_entry.runtime_data.connection_losses == 1
+
+
+async def test_hourly_read_catches_what_was_not_pushed(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    await _setup(hass, config_entry)
+    assert _state(hass, entity_registry, VIEWER_IDS[1]) == STATE_OFF
+    mock_client.get_topology.return_value = recorded_topology().with_online(
+        VIEWER_IDS[1], is_online=True
+    )
+    await pass_time(hass, 3601)
+    assert _state(hass, entity_registry, VIEWER_IDS[1]) == STATE_ON
+
+    # One failed read says nothing about the connection.
+    mock_client.get_topology.side_effect = UnifiAccessConnectionError("busy")
+    await pass_time(hass, 2 * 3601)
+    assert _state(hass, entity_registry, VIEWER_IDS[1]) == STATE_ON
+
+    # Without a connection the reconnect reads everything anyway.
+    mock_stream[0].set_connected(False)
+    await pass_time(hass, 11)
+    calls = mock_client.get_topology.await_count
+    await config_entry.runtime_data.async_maintain()
+    assert mock_client.get_topology.await_count == calls
+
+
+async def test_two_reads_at_once_do_not_mix_up(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    config_entry: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    release = asyncio.Event()
+
+    async def slow_topology() -> Topology:
+        await release.wait()
+        return recorded_topology()
+
+    mock_client.get_topology.side_effect = slow_topology
+    reads = asyncio.gather(coordinator.async_refresh(), coordinator.async_refresh())
+    await asyncio.sleep(0)
+    mock_stream[0].push(device_update(INTERCOM_ID, online=False))
+    release.set()
+    await reads
+    assert coordinator.last_update_success
 
 
 async def test_unexpected_stream_error_restarts_stream(
@@ -261,13 +379,12 @@ async def test_unexpected_stream_error_restarts_stream(
     ):
         await _setup(hass, config_entry)
         (stream,) = mock_stream
+        await pass_time(hass, 11)
         assert _state(hass, entity_registry, INTERCOM_ID) == STATE_UNAVAILABLE
         assert "Event stream failed" in caplog.text
         # The next run succeeds and stays up.
         stream.error = None
-        await hass.async_block_till_done()
-        await asyncio.sleep(0)
-        await hass.async_block_till_done()
+        await _settle(hass)
     assert stream.runs >= 2
     assert stream.running
 
@@ -282,6 +399,7 @@ async def test_failed_resync_retries_until_it_works(
     await _setup(hass, config_entry)
     (stream,) = mock_stream
     stream.set_connected(False)
+    await pass_time(hass, 11)
     mock_client.get_topology.side_effect = UnifiAccessConnectionError("booting")
     stream.set_connected(True)
     await hass.async_block_till_done()
@@ -320,6 +438,41 @@ async def test_push_during_resync_wins_over_the_snapshot(
     release.set()
     await hass.async_block_till_done()
     assert _state(hass, entity_registry, INTERCOM_ID) == STATE_OFF
+
+
+async def test_push_while_the_door_settings_are_read_wins_too(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    config_entry: MockConfigEntry,
+) -> None:
+    await _setup(hass, config_entry)
+    (stream,) = mock_stream
+    coordinator = config_entry.runtime_data
+
+    async def emergency() -> EmergencyStatus:
+        """Everything changes just before the controller answers."""
+        stream.push(
+            push_frame(
+                "access.data.location.update",
+                {"unique_id": DOOR_ID, "door_lock_relay_status": "unlock"},
+            )
+        )
+        stream.push(push_frame("access.data.setting.update", {"evacuation": "yes"}))
+        return EmergencyStatus(evacuation=False, lockdown=False)
+
+    async def lock_rule(_door_id: str) -> LockRule:
+        coordinator.lock_rules[DOOR_ID] = newer
+        return LockRule(None, None, None)
+
+    newer = LockRule(LockRuleType.KEEP_UNLOCK, None, "keep_unlock")
+    mock_client.get_emergency.side_effect = emergency
+    mock_client.get_lock_rule.side_effect = lock_rule
+    await coordinator.async_maintain()
+    (door,) = [d for d in coordinator.data.doors if d.id == DOOR_ID]
+    assert door.is_locked is False
+    assert coordinator.emergency.evacuation is True
+    assert coordinator.lock_rules[DOOR_ID] is newer
 
 
 @pytest.mark.parametrize(

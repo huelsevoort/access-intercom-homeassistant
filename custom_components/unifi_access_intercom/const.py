@@ -12,6 +12,8 @@ MANUFACTURER: Final = "Ubiquiti"
 CONF_VERIFY_SSL: Final = "verify_ssl"
 CONF_RTSPS_URL: Final = "rtsps_url"
 CONF_WEBHOOK_ID: Final = "webhook_id"
+# The webhook URL a delivery arrived on, so a restart need not prove it again.
+CONF_WEBHOOK_CONFIRMED: Final = "webhook_confirmed_url"
 DEFAULT_PORT: Final = LIBRARY_DEFAULT_PORT
 DEFAULT_VERIFY_SSL: Final = False
 

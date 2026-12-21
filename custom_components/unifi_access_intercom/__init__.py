@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
-from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT, Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import (
+    CONF_API_TOKEN,
+    CONF_HOST,
+    CONF_PORT,
+    EVENT_HOMEASSISTANT_STOP,
+    Platform,
+)
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.helpers.typing import ConfigType
 from unifi_access_intercom import UnifiAccessClient
 
 from .const import CONF_VERIFY_SSL, DOMAIN
 from .coordinator import (
+    MAINTENANCE_INTERVAL,
     UnifiAccessIntercomConfigEntry,
     UnifiAccessIntercomCoordinator,
     call_targets_signal,
@@ -72,7 +81,7 @@ async def async_setup_entry(
     coordinator = UnifiAccessIntercomCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
-    await coordinator.async_backfill_firmware()
+    entry.async_on_unload(coordinator.async_cancel_grace)
     async_register_devices(hass, entry, coordinator.data)
 
     stale = StaleDevices(hass, entry)
@@ -93,28 +102,31 @@ async def async_setup_entry(
             callback(lambda: async_sync_call_target_devices(hass, entry)),
         )
     )
-    await coordinator.async_backfill_call_target_names()
     ring_webhook = RingWebhook(hass, entry, coordinator)
     fallback = RingFallback(hass, entry, coordinator)
     coordinator.webhook = ring_webhook
     coordinator.fallback = fallback
     entry.async_on_unload(ring_webhook.async_stop)
     entry.async_on_unload(fallback.async_stop)
-    if not await ring_webhook.async_start():
-        _LOGGER.warning(
-            "Could not register the Ring webhook on the controller, "
-            "Rings come from the system log a few seconds late: %s",
-            ring_webhook.error,
-        )
-    # Until the first delivery proves the webhook works, the log covers Rings.
-    fallback.async_start(ring_webhook.error)
+    await asyncio.gather(coordinator.async_backfill(), ring_webhook.async_start())
+    # Until a delivery proves the webhook works, the log covers Rings.
+    fallback.async_start()
     entry.async_create_background_task(
         hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
+    )
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass,
+            coordinator.async_maintain,
+            MAINTENANCE_INTERVAL,
+            name="unifi_access_intercom maintenance",
+            cancel_on_shutdown=True,
+        )
     )
     homekit = HomeKitDoorbells(hass, entry, coordinator)
     coordinator.homekit = homekit
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    await homekit.async_start()
+    await _async_start_homekit(hass, entry, homekit)
     started_with = _homekit_config(entry)
 
     async def reload_on_change(
@@ -126,6 +138,29 @@ async def async_setup_entry(
 
     entry.async_on_unload(entry.add_update_listener(reload_on_change))
     return True
+
+
+async def _async_start_homekit(
+    hass: HomeAssistant,
+    entry: UnifiAccessIntercomConfigEntry,
+    homekit: HomeKitDoorbells,
+) -> None:
+    """Start the HomeKit doorbells; Rings and entities work without them."""
+
+    async def stop(_event: Event) -> None:
+        """Say goodbye to Home and end every ffmpeg before HA exits."""
+        await homekit.async_stop()
+
+    entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, stop))
+    try:
+        await homekit.async_start()
+    except Exception:
+        _LOGGER.exception(
+            "The HomeKit doorbells could not start; the rest of the integration "
+            "is not affected"
+        )
+        entry.runtime_data.journal.add("homekit", "could not start")
+        await homekit.async_stop()
 
 
 def _homekit_config(entry: UnifiAccessIntercomConfigEntry) -> object:
