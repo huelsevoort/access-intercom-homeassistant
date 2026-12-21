@@ -195,6 +195,4 @@ async def test_webhook_error_hides_the_host(
         f"Cannot reach https://{HOST}:12445"
     )
     _, diagnostics = await _diagnostics(hass, hass_client, mock_client, mock_stream)
-    assert diagnostics["rings"]["webhook_error"] == (
-        "Cannot reach https://**REDACTED**:12445"
-    )
+    assert diagnostics["rings"]["webhook_error"] == "Cannot reach https://..."

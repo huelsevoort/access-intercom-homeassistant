@@ -21,7 +21,15 @@ TALKBACK_SCHEMES: Final = frozenset({"rtp", "udp"})
 
 
 class ProtectError(Exception):
-    """A Protect call failed."""
+    """A Protect call failed.
+
+    The message can quote the console's address; ``kind`` never does.
+    """
+
+    def __init__(self, message: str, *, kind: str | None = None) -> None:
+        """Take the message for ``kind`` too, unless there is one."""
+        super().__init__(message)
+        self.kind = kind or message
 
 
 class ProtectAuthError(ProtectError):
@@ -61,7 +69,8 @@ class ProtectClient:
                     raise ProtectError(msg)
                 return await resp.read()
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise ProtectError(str(err) or type(err).__name__) from err
+            kind = type(err).__name__
+            raise ProtectError(str(err) or kind, kind=kind) from err
 
     async def _json(self, method: str, path: str) -> Any:  # noqa: ANN401
         body = await self._request(method, path)

@@ -3,7 +3,7 @@ rules:
   action-setup: done
   appropriate-polling:
     status: done
-    comment: Push over the WebSocket; the device list is read again only after a reconnect or a push that asks for it.
+    comment: Push over the WebSocket and a webhook. Everything is read again once an hour, after a reconnect and when a push asks for it. The system log is read every 5 minutes for Rings the webhook missed, and every 5 seconds until a delivery has proven the webhook.
   brands: done
   common-modules: done
   config-flow: done
@@ -30,9 +30,7 @@ rules:
   # Silver
   action-exceptions: done
   config-entry-unloading: done
-  docs-configuration-parameters:
-    status: exempt
-    comment: No options flow; everything is set in the config and reconfigure flows.
+  docs-configuration-parameters: done
   docs-installation-parameters: done
   entity-unavailable: done
   integration-owner: done

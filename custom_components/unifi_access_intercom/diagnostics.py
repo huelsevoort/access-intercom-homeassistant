@@ -21,12 +21,14 @@ from homeassistant.const import CONF_API_TOKEN, CONF_HOST
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    CONF_CALL_TARGET,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     CONF_WEBHOOK_CONFIRMED,
     CONF_WEBHOOK_ID,
 )
 from .coordinator import UnifiAccessIntercomConfigEntry
+from .hap.redact import redact
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -34,12 +36,15 @@ if TYPE_CHECKING:
 REDACTED = "**REDACTED**"
 TO_REDACT = {
     CONF_API_TOKEN,
+    CONF_CALL_TARGET,
     CONF_HOST,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     CONF_WEBHOOK_CONFIRMED,
     CONF_WEBHOOK_ID,
     "alias",
+    # What the console was found by: its MAC or address.
+    "discovery_keys",
     "name",
     "thumbnail_path",
     # The unique id is the host; the title is a device name or the host.
@@ -129,7 +134,7 @@ async def async_get_config_entry_diagnostics(
         "rings": {
             # Library errors can quote the controller's address.
             "webhook_error": (
-                webhook.error.replace(entry.data[CONF_HOST], REDACTED)
+                redact(webhook.error).replace(entry.data[CONF_HOST], REDACTED)
                 if webhook and webhook.error
                 else None
             ),
