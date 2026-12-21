@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  A Home Assistant integration for the UniFi Access Intercom G3. It reports every Ring, controls the door<br>
+  A Home Assistant integration for the UniFi Access Intercom G3. It reports every Ring, controls the door
   and adds the Intercom to Apple Home. It reaches your UniFi console over your own network, without a cloud service.
 </p>
 
