@@ -20,7 +20,7 @@ constraint-dependencies = ["habluetooth==7.1.2", "bleak==3.0.2"]
 
 [tool.uv.sources]
 # Until the first PyPI release; keep in step with manifest.json.
-unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "cd271edb0311950bcba2cda6f2747f28afdc7bc1" }
+unifi-access-intercom = { git = "https://github.com/huelsevoort/unifi-access-intercom", rev = "11f8b3028f734332ac06eb96b671b823ae297a2b" }
 
 [tool.ruff.lint]
 select = ["ALL"]
