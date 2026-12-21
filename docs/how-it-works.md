@@ -85,7 +85,7 @@ A new firewall rule can also block the deliveries while the webhook still exists
 
 ## Performance
 
-Home Assistant often runs on a small computer, so the integration copies video without encoding it again, and all HomeKit doorbells share one video buffer. [Pull request 57](https://github.com/huelsevoort/access-intercom-homeassistant/pull/57) lowered the load further:
+Home Assistant often runs on a small computer, so the integration normally copies video without encoding it again, and all HomeKit doorbells share one video buffer. [Pull request 57](https://github.com/huelsevoort/access-intercom-homeassistant/pull/57) lowered the load further:
 
 | What | Before | Now |
 | --- | --- | --- |
@@ -102,16 +102,18 @@ The video buffer runs while recording is on in Apple Home, and motion detection 
 
 Rings by webhook arrived in under a second on a real console with Access 4.3.
 
-### Night picture
+### Night picture and info cards
 
-The [night picture](homekit.md#night-picture) has to encode the video again while a live view is open. We measured it on a Raspberry Pi 4, where 100 % is one of its four cores:
+The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-cards) in the live view need the video to be encoded again while someone is watching. We measured this on a Raspberry Pi 4, where 100 % is one of its four cores:
 
 | Live view, 960x1280 at 15 pictures per second | Processor | Speed |
 | --- | --- | --- |
-| From the Medium channel (with a UniFi OS API key) | 176 % | 1.30 times real time |
-| From the High channel | 214 % | 1.12 times real time |
+| Night picture from the Medium channel (with a UniFi OS API key) | 176 % | 1.30 times real time |
+| Night picture from the High channel | 214 % | 1.12 times real time |
+| Night picture and info cards | 237 % | 0.88 times real time |
+| Info cards by day | 129 % | keeps up |
 
-The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds.
+The High channel barely keeps up, so the integration uses 768x1024 there. The night picture with info cards does not keep up at this size, so it is a fifth smaller. We have not measured the smaller size on the Raspberry Pi yet. A night preview takes about 1.6 seconds.
 
 ## Device page
 

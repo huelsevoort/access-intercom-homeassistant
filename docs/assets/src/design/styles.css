@@ -38,16 +38,11 @@ body {
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-m); box-shadow: var(--shadow); }
 .tile { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-s); background: var(--panel-2); color: var(--text-2); flex: none; }
 .tile.blue { background: var(--fill); color: var(--on-fill); }
-.tile.amber { background: var(--amber-soft); color: var(--amber); }
-.tile.red { background: var(--red-soft); color: var(--red); }
-[data-theme="dark"] .tile:not(.blue, .amber, .red) { background: var(--line); }
+[data-theme="dark"] .tile:not(.blue) { background: var(--line); }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); flex: none; }
-.switch { width: 48px; height: 28px; border-radius: 14px; background: var(--line-strong); padding: 3px; flex: none; }
-.switch::after { content: ""; display: block; width: 22px; height: 22px; border-radius: 50%; background: #fff; }
 /* The Intercom hangs on a wall: a soft shadow to the lower right, away from the light in the render. */
 .device { filter: drop-shadow(14px 18px 22px rgba(33, 35, 39, .16)); }
 [data-theme="dark"] .device { filter: drop-shadow(14px 18px 22px rgba(0, 0, 0, .45)); }
-.feature-local .device { filter: none; }
 .lines { overflow: visible; fill: none; stroke: var(--line-strong); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .button { display: grid; place-items: center; height: 40px; border-radius: var(--r-s); background: var(--fill); color: var(--on-fill); font-size: 16px; font-weight: 600; }
 .cards { display: grid; gap: 16px; width: 168px; }
@@ -59,11 +54,11 @@ body {
 
 /* Feature tiles. The transparent rim makes the gaps between inline images even: 12 px across and down. */
 .canvas[class*="feature-"] { background: none; border: 0; border-radius: 0; }
-.feature { left: 4px; top: 3px; width: 262px; height: 268px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.feature { left: 4px; top: 3px; width: 262px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
 .art { position: relative; width: 420px; height: 278px; zoom: .61905; overflow: hidden; background: var(--panel-2); }
 .art > * { position: absolute; }
 .art .card { border-width: 1.62px; }
-.caption { height: 94px; padding: 13px 17px 0; border-top: 1px solid var(--line); font-size: 14px; line-height: 19px; color: var(--text-2); }
+.caption { padding: 13px 16px 0; border-top: 1px solid var(--line); font-size: 14px; line-height: 19px; color: var(--text-2); }
 .caption b { display: block; margin-bottom: 3px; font-size: 17px; line-height: 23px; font-weight: 600; letter-spacing: -.01em; color: var(--text); }
 .art .console { display: flex; align-items: center; width: 72px; height: 36px; padding: 0 9px; border-color: var(--line-strong); }
 .console i { width: 18px; height: 18px; border-radius: 3px; background: var(--fill); }

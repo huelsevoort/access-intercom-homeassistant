@@ -41,7 +41,7 @@ Home hubs connect only when they need to. If none is connected when somebody rin
 
 ### Live video
 
-You see the Intercom's own video in full size (1200x1600). Home Assistant passes it on without encoding it again. The Intercom's microphone is quiet, so the integration makes it louder. You can change the **Microphone gain** in the [options](setup.md#options).
+You see the Intercom's own video in full size (1200x1600). Home Assistant passes it on without encoding it again, unless you turn on the [night picture](#night-picture) or [info cards](#info-cards). The Intercom's microphone is quiet, so the integration makes it louder. You can change the **Microphone gain** in the [options](setup.md#options).
 
 Small views, for example in a notification or on the Apple Watch, use the Intercom's smaller Medium or Low channel. This needs the [UniFi OS API key](#talkback), and RTSPS turned on for these channels in UniFi Protect. Otherwise every view uses the High channel.
 
@@ -73,7 +73,7 @@ The Intercom's picture is portrait, while most previews are landscape. You can c
 
 1. On the page of the integration, select the gear (**Configure**), then **Preview crop**.
 2. Choose whether still pictures in Home Assistant are cut too. This includes the action `camera.snapshot`.
-3. Follow the link. On the current camera picture, choose a format (16:9, 4:3 or 1:1) and drag the frame. **Whole picture** turns the crop off.
+3. Follow the link. On the current camera picture, drag the 16:9 frame, the shape Apple Home asks for. **Whole picture** turns the crop off.
 4. Select **Save**. The dialog in Home Assistant then continues.
 
 The crop applies to the tile and the notification in Apple Home. Live video and recordings show the whole picture. Saving restarts the integration and interrupts a running live view or recording.
@@ -82,7 +82,7 @@ The crop applies to the tile and the notification in Apple Home. Live video and 
 
 At night, the Intercom's picture is almost black. The option **Night picture** makes the live view and the previews brighter and removes noise. Recordings stay as they are. You turn it on in the [options](setup.md#options). It then works while the sun is more than 6 degrees below the horizon.
 
-This is the only feature that has to encode video again. While a live view is open, it takes about two processor cores of a Raspberry Pi 4, or less if the Pi's video chip can be used. Only one live view at a time gets the night picture, and any others show the normal one. The live view has 960x1280 pixels with a UniFi OS API key and 768x1024 without one, at 15 pictures per second.
+The video has to be encoded again for this. While a live view is open, that takes about two processor cores of a Raspberry Pi 4, or less if the Pi's video chip can be used. Only one live view at a time gets the night picture, and any others show the normal one. The live view has 960x1280 pixels with a UniFi OS API key and 768x1024 without one, at 15 pictures per second.
 
 Night previews also get fine edges from the day, such as roofs, fences and paving. The camera never moves, so the integration can learn them from daylight pictures. It adds them only where the yard looks as empty as it has learned, and is meant to leave them out where a person, a car or an animal is.
 
@@ -92,7 +92,23 @@ Night previews also get fine edges from the day, such as roofs, fences and pavin
 - Learning takes about an hour of daylight and 20 minutes of night. The yard looks different in the light of the Intercom's floodlight, so the integration learns that view separately, from pictures it takes while the light is still on after someone has left. This works best with **Motion detection** on.
 - The pictures stay private in the folder `.storage` of Home Assistant and are deleted when you turn the option off or remove the integration.
 - Previews look best while recording is on in Apple Home, because they can then use the last seconds of video. With recording off, they need the UniFi OS API key. If you have neither, previews stay as they are.
+- The diagnostic sensor **Night preview** on the Intercom shows the progress. *Active, still improving* means that the edges are in use. After 15 day pictures and two nights it changes to *Fully learned*, and new pictures then replace the oldest.
 - After moving the Intercom, press **Relearn view** on its device page. The integration also recognises the new view without the button, but that takes most of a day.
+
+### Info cards
+
+Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. They are off until you choose them:
+
+1. On the page of the integration, select the gear (**Configure**), then **Info cards in the picture**.
+2. Follow the link. On the current camera picture, choose the cards, drag them to their place and pull the dot to change their size. Previews and the live view each have their own arrangement.
+3. Select **Save**.
+
+In previews, the cards cost next to nothing. In the live view they need encoded video:
+
+- While the night picture is active, the cards come with it. The picture is then a fifth smaller (864x1152, or 672x896 without a UniFi OS API key), so that a Raspberry Pi 4 keeps up.
+- By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded with 960x1280 pixels at 15 pictures per second, which takes about 1.3 cores of a Raspberry Pi 4.
+
+Recordings and the camera in Home Assistant never show cards.
 
 ## Ports
 

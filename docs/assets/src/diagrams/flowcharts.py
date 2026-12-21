@@ -237,7 +237,7 @@ def ring_events(c: Canvas, group: Box) -> None:
         c,
         (LEFT + 74, group.y + 46),
         "Home Assistant",
-        "Seen by both? It still fires only once.",
+        "A Ring that both report fires once.",
         600,
     )
     rule, blue = group.y + 92, Wire(t.blue)

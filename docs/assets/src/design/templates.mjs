@@ -7,7 +7,6 @@ const css = (rules) => `<style>${rules}</style>`;
 const FRAMES = {
   hero: { width: 780, left: 122, top: 55, deviceHeight: 1580 },
   top: { width: 1000, left: 29, top: 27, deviceHeight: 873 },
-  front: { width: 360, left: 17, top: 13, deviceHeight: 933 },
 };
 /** CSS that puts the device's top left corner at x, y with the given device height. */
 const place = (frame, x, y, height) => {
@@ -37,7 +36,7 @@ ${css(`
 .cards { right: 43px; top: 162px; }
 `)}
 ${title}
-<div class="promise">See who rings, open the door,<br>let guests in. Local, live, no cloud.</div>
+<div class="promise">A doorbell for every flat,<br>with HomeKit Secure Video.</div>
 <img class="device" src="${render(`intercom-hero-${theme}`)}">
 ${cards}`,
 };
@@ -56,7 +55,7 @@ ${css(`
 .cards { right: ${80 / 1.22}px; top: ${206 / 1.22}px; zoom: 1.22; }
 `)}
 ${title}
-<div class="promise">Rings, door and guests.<br>Local, live, no cloud.</div>
+<div class="promise">A doorbell for every flat,<br>with HomeKit Secure Video.</div>
 <img class="device" src="${render(`intercom-hero-${theme}`)}">
 ${cards}`,
 };
@@ -64,47 +63,47 @@ ${cards}`,
 /* ---------- Feature tiles: 270 wide with the caption inside; the illustrations are drawn 420 x 278 ---------- */
 
 const CAPTIONS = {
-  ring: ["A doorbell per flat", "Only the flat<br>that was rung chimes."],
-  door: ["Your door, live", "Unlock it and see<br>whether it is open."],
-  camera: ["Live camera", "See the entrance and send<br>pictures to your phone."],
-  homekit: ["Apple Home", "A real video doorbell with<br>recording and talkback."],
-  visitors: ["PINs for guests", "A PIN or QR code<br>for just the right time."],
-  modes: ["Lock rules", "Keep open, keep locked,<br>evacuation, lockdown."],
-  setup: ["Set up in minutes", "Your console is found by itself.<br>Add one token, done."],
-  performance: ["Light and fast", "Rings in under a second,<br>hardly any load."],
-  local: ["All local", "No cloud between console<br>and Home Assistant."],
+  ring: [
+    "Every Ring, for every flat",
+    "Each name on the Intercom gets its own doorbell. Rings that only go to an indoor screen count too, and you see whether someone answered.",
+  ],
+  homekit: [
+    "HomeKit Secure Video",
+    "Records visitors in iCloud and rings on iPhone, Apple Watch, HomePod and Apple TV. Talk to them and unlock the door, without HomeKit Bridge or Scrypted.",
+  ],
+  door: [
+    "Control of the door",
+    "Unlock it from a notification, keep it open for 30 minutes or locked overnight. An event tells you whether a PIN, Touch Pass or the app opened it.",
+  ],
+  visitors: [
+    "Codes for guests",
+    "An automation creates a PIN or QR code with a start and an end, and sends it to your phone.",
+  ],
+  camera: [
+    "More from the camera",
+    "Motion detection, which UniFi Protect does not offer for the Intercom, and a brighter picture at night in Apple Home.",
+  ],
+  setup: ["Super simple to set up", "Home Assistant finds your console, and you paste one API token."],
 };
-const feature = (name, art) => ({
+/** One tile; both rows of the page have tiles of one height, set by the longest caption in lines. */
+const feature = (name, lines, art) => ({
   width: 270,
-  height: 274,
-  html: (context) => `<div class="feature">
+  height: 233 + 19 * lines,
+  html: (context) => `<div class="feature" style="height:${227 + 19 * lines}px">
 <div class="art">${art(context)}</div>
 <div class="caption"><b>${CAPTIONS[name][0]}</b>${CAPTIONS[name][1]}</div>
 </div>`,
 });
 
-const ring = feature("ring", ({ render, theme }) => `
+const ring = feature("ring", 5, ({ render, theme }) => `
 ${css(`
 .device { ${place("hero", 27, -211, 758)}; }
-.note { right: 27px; top: 73px; width: 166px; height: 84px; padding: 0 20px 0 16px; display: flex; align-items: center; gap: 16px; font-size: 24px; font-weight: 600; }
+.note { right: 27px; width: 190px; height: 84px; padding: 0 16px; display: flex; align-items: center; gap: 14px; font-size: 20px; line-height: 25px; color: var(--text-2); }
+.note b { display: block; font-size: 23px; line-height: 28px; font-weight: 600; color: var(--text); }
 `)}
 <img class="device" src="${render(`intercom-hero-${theme}`)}">
-<div class="card note"><span class="tile blue">${icon("bell-ring", 26)}</span>Flat 2</div>`);
-
-const door = feature("door", () => `
-${css(`
-.leaf { left: 0; top: 0; }
-.state { right: 27px; width: 200px; padding: 0 16px; height: 76px; display: flex; align-items: center; gap: 14px; font-size: 23px; font-weight: 600; }
-.state:nth-of-type(1) { top: 55px; } .state:nth-of-type(2) { top: 147px; }
-`)}
-<svg class="lines leaf" width="420" height="280">
-  <path d="M22 246H178"/>
-  <path d="M48 246V38a4 4 0 0 1 4-4H150a4 4 0 0 1 4 4V246" fill="var(--blue-soft)"/>
-  <path d="M48 36 112 21a4 4 0 0 1 5 4V259a4 4 0 0 1-5 4L48 246Z" fill="var(--surface)"/>
-  <path d="M103 136v22" stroke="var(--blue)" stroke-width="4"/>
-</svg>
-<div class="card state"><span class="tile blue">${icon("lock-open", 24)}</span>Unlocked</div>
-<div class="card state"><span class="tile">${icon("door", 24)}</span>Open</div>`);
+<div class="card note" style="top:43px"><span class="tile blue">${icon("bell-ring", 26)}</span><p><b>Flat 2</b>Answered</p></div>
+<div class="card note" style="top:147px"><span class="tile">${icon("phone-missed", 24)}</span><p><b>Flat 3</b>Missed</p></div>`);
 
 // The entrance as the Intercom's camera sees it; the same scene as on the 3D Intercom Viewer, in portrait.
 const entrance = `<svg width="100%" height="100%" viewBox="0 0 360 480" preserveAspectRatio="xMidYMid slice">
@@ -124,36 +123,61 @@ const entrance = `<svg width="100%" height="100%" viewBox="0 0 360 480" preserve
   <path d="M19 392h50l-8 56H27zM296 392h50l-8 56h-34z" fill="#B0714F"/>
 </svg>`;
 
-const camera = feature("camera", ({ render, theme }) => `
+// Somebody on the path to the door.
+const visitor = `<g fill="#2F3A4A"><circle cx="180" cy="236" r="21"/><path d="M146 338v-40a34 34 0 0 1 68 0v40l-9 4v62h-20v-50h-10v50h-20v-62z"/></g>`;
+const visited = entrance.replace("</svg>", `${visitor}</svg>`);
+
+// A recording in the Home app: the clip, the timeline with the Ring in it, and the devices that ring.
+const homekit = feature("homekit", 5, () => `
+${css(`
+.clip { left: 27px; top: 24px; width: 262px; height: 230px; overflow: hidden; }
+.clip > * { position: absolute; }
+.video { left: 0; top: 0; width: 100%; height: 160px; overflow: hidden; }
+.video svg { position: absolute; left: 0; top: -100px; width: 100%; height: 349px; }
+.rec { left: 13px; top: 13px; height: 34px; padding: 0 13px 0 12px; border-radius: 17px; display: flex; align-items: center; gap: 8px; font-size: 19px; font-weight: 600; background: var(--surface); }
+.rec .dot { background: var(--red); }
+.time { left: 16px; right: 16px; bottom: 26px; height: 16px; border-radius: 8px; background: var(--line); }
+.time i { position: absolute; top: 0; height: 100%; border-radius: 8px; background: var(--blue); }
+.time u { position: absolute; left: 158px; top: -8px; width: 5px; height: 32px; border-radius: 3px; background: var(--text); }
+.time .bell { position: absolute; left: 92px; top: -11px; width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; border: 4px solid var(--surface); background: var(--fill); color: var(--on-fill); }
+.on { right: 27px; width: 84px; height: 66px; display: grid; place-items: center; color: var(--text); }
+`)}
+<div class="card clip"><div class="video">${visited}</div><div class="rec"><span class="dot"></span>Recording</div>
+  <div class="time"><i style="left:0;width:36px"></i><i style="left:84px;right:0"></i><u></u><span class="bell">${icon("bell-ring", 18)}</span></div></div>
+<div class="card on" style="top:24px">${icon("watch", 40)}</div>
+<div class="card on" style="top:106px">${icon("homepod", 38)}</div>
+<div class="card on" style="top:188px">${icon("tv", 40)}</div>`);
+
+const door = feature("door", 5, () => `
+${css(`
+.leaf { left: 0; top: 0; }
+.state { right: 27px; width: 218px; height: 84px; padding: 0 16px; display: flex; align-items: center; gap: 12px; font-size: 20px; line-height: 25px; white-space: nowrap; color: var(--text-2); }
+.state b { display: block; font-size: 23px; line-height: 28px; font-weight: 600; color: var(--text); }
+`)}
+<svg class="lines leaf" width="420" height="280">
+  <path d="M22 246H168"/>
+  <path d="M48 246V38a4 4 0 0 1 4-4H150a4 4 0 0 1 4 4V246" fill="var(--blue-soft)"/>
+  <path d="M48 36 112 21a4 4 0 0 1 5 4V259a4 4 0 0 1-5 4L48 246Z" fill="var(--surface)"/>
+  <path d="M103 136v22" stroke="var(--blue)" stroke-width="4"/>
+</svg>
+<div class="card state" style="top:43px"><span class="tile blue">${icon("lock-open", 24)}</span><p><b>Unlocked</b>30 minutes</p></div>
+<div class="card state" style="top:147px"><span class="tile">${icon("touch", 26)}</span><p><b>Touch Pass</b>Granted</p></div>`);
+
+// One picture, half as the Intercom sends it at night and half with the night picture on, with a motion frame.
+const camera = feature("camera", 4, ({ render, theme }) => `
 ${css(`
 .device { ${place("top", 27, 41, 237)}; }
-.view { right: 27px; top: 19px; width: 180px; height: 240px; overflow: hidden; }
-.view svg { display: block; }
-.live { left: 224px; top: 30px; height: 36px; padding: 0 14px 0 13px; border-radius: 18px; display: flex; align-items: center; gap: 8px; font-size: 20px; font-weight: 600; background: var(--surface); }
-.live .dot { background: var(--red); }
+.view { right: 27px; top: 19px; width: 200px; height: 240px; overflow: hidden; }
+.view > * { position: absolute; }
+.view svg { left: 0; top: 0; width: 200px; height: 267px; }
+.night { inset: 0; filter: saturate(.3) brightness(.92); }
+.dark { left: 0; top: 0; bottom: 0; width: 50%; background: rgba(5, 8, 12, .86); border-right: 3px solid #fff; }
+.motion { left: 62px; top: 104px; width: 76px; height: 132px; border: 4px solid var(--fill); border-radius: 8px; }
+.view .moon { left: 11px; top: 11px; width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--surface); color: var(--text); }
+.view .moon svg { position: static; width: 24px; height: 24px; }
 `)}
 <img class="device" src="${render(`intercom-top-${theme}`)}">
-<div class="card view">${entrance}</div>
-<div class="live"><span class="dot"></span>Live</div>`);
-
-// A doorbell notification that pops out of a phone: picture, talk button and unlock button.
-const homekit = feature("homekit", () => `
-${css(`
-.phone { left: 77px; top: 24px; width: 266px; height: 330px; border: 5px solid var(--line-strong); border-radius: 48px; background: var(--surface); }
-.phone::after { content: ""; position: absolute; left: 96px; top: 13px; width: 64px; height: 17px; border-radius: 9px; background: var(--line-strong); }
-.bell-note { left: 27px; right: 27px; top: 78px; height: 164px; border-radius: 28px; }
-.bell-note > * { position: absolute; }
-.photo { left: 14px; top: 14px; width: 128px; height: 132px; border-radius: 16px; overflow: hidden; }
-.photo svg { position: absolute; left: -2px; top: -2px; width: 132px; height: 136px; }
-.bell-note p { left: 160px; top: 20px; font-size: 21px; line-height: 27px; color: var(--text-2); }
-.bell-note b { display: block; font-size: 24px; line-height: 31px; font-weight: 600; color: var(--text); }
-.mic, .open { bottom: 16px; height: 50px; border-radius: 25px; display: grid; place-items: center; }
-.mic { left: 160px; width: 50px; background: var(--panel-2); color: var(--text); }
-.open { right: 16px; width: 126px; background: var(--fill); color: var(--on-fill); font-size: 21px; font-weight: 600; }
-`)}
-<div class="phone"></div>
-<div class="card bell-note"><span class="photo">${entrance}</span><p><b>Flat 2</b>Doorbell</p>
-  <span class="mic">${icon("mic", 24)}</span><span class="open">Unlock</span></div>`);
+<div class="card view"><div class="night">${visited}</div><div class="dark"></div><div class="motion"></div><span class="moon">${icon("moon", 24)}</span></div>`);
 
 // QR code of the text "ALEX GUEST".
 const QR = [
@@ -168,7 +192,7 @@ const qr = (size) => `<svg width="${size}" height="${size}" viewBox="0 0 21 21" 
   (row, y) => [...row].map((bit, x) => (bit === "1" ? `M${x} ${y}h1v1h-1z` : "")).join(""),
 ).join("")}"/></svg>`;
 
-const visitors = feature("visitors", () => `
+const visitors = feature("visitors", 4, () => `
 ${css(`
 .pass { left: 27px; top: 46px; width: 186px; height: 186px; display: grid; place-items: center; }
 .pin { right: 27px; top: 46px; width: 162px; height: 85px; display: flex; align-items: center; justify-content: space-between; padding: 0 22px; font-size: 32px; font-weight: 600; }
@@ -181,27 +205,10 @@ ${css(`
 <div class="card pin"><span>4</span><span>8</span><span>2</span><span>7</span></div>
 <div class="card window">Fri – Sun<div class="week"><i></i><i></i><i></i><i></i><i></i></div></div>`);
 
-const modes = feature("modes", () => `
-${css(`
-.rules { left: 27px; top: 37px; width: 232px; padding: 8px; }
-.rule { display: flex; align-items: center; gap: 11px; height: 62px; padding: 0 11px; border-radius: var(--r-s); font-size: 21px; white-space: nowrap; font-weight: 500; color: var(--text-2); }
-.rule.on { background: var(--blue-soft); color: var(--blue); font-weight: 600; }
-.mode { right: 27px; width: 120px; height: 94px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; }
-.mode.a { top: 37px; } .mode.b { top: 147px; }
-.mode .tile { width: 40px; height: 40px; } .mode .switch { width: 43px; height: 26px; } .mode .switch::after { width: 20px; height: 20px; }
-`)}
-<div class="card rules">
-  <div class="rule on">${icon("schedule", 24)}Schedule</div>
-  <div class="rule">${icon("lock-open", 24)}Keep unlocked</div>
-  <div class="rule">${icon("lock", 24)}Keep locked</div>
-</div>
-<div class="card mode a"><span class="tile amber">${icon("exit", 26)}</span><span class="switch"></span></div>
-<div class="card mode b"><span class="tile red">${icon("lockdown", 26)}</span><span class="switch"></span></div>`);
-
 // A 19 inch console, reduced to a status light and a line.
 const consoleBox = `<div class="card console"><i></i><u></u></div>`;
 
-const setup = feature("setup", () => `
+const setup = feature("setup", 4, () => `
 ${css(`
 .found, .token { left: 27px; right: 27px; height: 88px; display: flex; align-items: center; }
 .found { top: 43px; padding: 0 20px 0 18px; gap: 18px; font-size: 21px; line-height: 27px; color: var(--text-2); }
@@ -215,45 +222,6 @@ ${css(`
 `)}
 <div class="card found">${consoleBox}<p><b>Console found</b>192.168.1.1</p><span class="check">${icon("check", 24)}</span></div>
 <div class="card token">API token<span class="dots">${"<i></i>".repeat(8)}<u></u></span></div>`);
-
-// A load gauge from 0 to 100 percent. The mark sits at 0.3 percent, to scale; the figures are in the strip below.
-const performance = feature("performance", () => {
-  const point = (share, radius) => {
-    const angle = Math.PI * (1 - share);
-    return `${(210 + radius * Math.cos(angle)).toFixed(2)} ${(205 - radius * Math.sin(angle)).toFixed(2)}`;
-  };
-  return `
-${css(`
-.gauge { left: 0; top: 0; --track: color-mix(in srgb, var(--blue) 18%, var(--panel-2)); }
-.load { left: 0; right: 0; top: 138px; text-align: center; font-size: 21px; line-height: 26px; color: var(--text-2); }
-.load b { display: block; font-size: 38px; line-height: 44px; font-weight: 600; letter-spacing: -.02em; color: var(--text); }
-.scale { top: 222px; width: 80px; text-align: center; font-size: 20px; color: var(--text-2); }
-`)}
-<svg class="lines gauge" width="420" height="278">
-  <path d="M${point(0, 140)}A140 140 0 0 1 ${point(1, 140)}" stroke="var(--track)" stroke-width="18"/>
-  <circle cx="${point(0.003, 140).split(" ")[0]}" cy="${point(0.003, 140).split(" ")[1]}" r="12" fill="var(--blue)" stroke="var(--panel-2)" stroke-width="4"/>
-</svg>
-<div class="load"><b>Low</b>CPU load</div>
-<div class="scale" style="left:30px">0</div><div class="scale" style="left:310px">100 %</div>`;
-});
-
-const local = feature("local", ({ render }) => `
-${css(`
-.device { ${place("front", 77, 98, 140)}; }
-.console { left: 169px; top: 150px; }
-.board { left: 282px; top: 141px; width: 62px; height: 54px; padding: 7px; display: grid; grid-template-columns: 1fr 1fr; gap: 5px; border-color: var(--line-strong); }
-.board i { border-radius: 3px; background: var(--line-strong); }
-.board i:first-child { background: var(--fill); }
-.cloud { right: 24px; top: 24px; color: var(--text-3); }
-`)}
-<svg class="lines" width="418" height="278">
-  <path d="M38 246V112a14 14 0 0 1 7-12L202 22a16 16 0 0 1 14 0L373 100a14 14 0 0 1 7 12V246a12 12 0 0 1-12 12H50a12 12 0 0 1-12-12Z" fill="var(--surface)"/>
-  <path d="M126 168H169M241 168H282" stroke="var(--blue)"/>
-</svg>
-<img class="device" src="${render("intercom-front")}">
-${consoleBox}
-<div class="card board"><i></i><i></i><i></i><i></i></div>
-<div class="cloud">${icon("cloud-off", 44)}</div>`);
 
 /* ---------- Performance strip, 840 x 262 ---------- */
 
@@ -289,13 +257,10 @@ export const images = {
   hero,
   "social-preview": social,
   "feature-ring": ring,
-  "feature-door": door,
-  "feature-camera": camera,
   "feature-homekit": homekit,
+  "feature-door": door,
   "feature-visitors": visitors,
-  "feature-modes": modes,
+  "feature-camera": camera,
   "feature-setup": setup,
-  "feature-performance": performance,
-  "feature-local": local,
   performance: strip,
 };

@@ -96,7 +96,7 @@ Some details about the address:
 
 ## Options
 
-On the page of the integration, select the gear (**Configure**). If you have added the camera, you first choose between **Microphone, motion and night picture** and **Preview crop**.
+On the page of the integration, select the gear (**Configure**). If you have added the camera, you first choose between **Microphone, motion and night picture**, **Preview crop** and **Info cards in the picture**.
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -105,6 +105,7 @@ On the page of the integration, select the gear (**Configure**). If you have add
 | Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller changes. |
 | Night picture | Off | Makes the picture in Apple Home brighter in the dark. Takes a lot of processor time, see [Night picture](homekit.md#night-picture). |
 | Preview crop | Whole picture | The part of the picture that previews and snapshots show, see [Preview crop](homekit.md#preview-crop) |
+| Info cards | None | Time, camera name, video data and the progress of the night picture in the pictures of Apple Home, see [Info cards](homekit.md#info-cards) |
 
 Motion detection and the preview crop also work without Apple Home. Saving an option restarts the integration.
 

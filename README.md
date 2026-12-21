@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  Home Assistant integration for the UniFi Access Intercom G3, with a doorbell for every flat,<br>
-  control of the door and a video doorbell for Apple Home. It runs in your own network.
+  A Home Assistant integration for the UniFi Access Intercom G3. It reports every Ring, controls the door<br>
+  and adds the Intercom to Apple Home. It reaches your UniFi console over your own network, without a cloud service.
 </p>
 
 <p align="center">
@@ -31,39 +31,27 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-ring-dark.webp">
-    <img src="./docs/assets/feature-ring-light.webp" width="270" alt="A doorbell per flat. Only the flat that was rung chimes.">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-door-dark.webp">
-    <img src="./docs/assets/feature-door-light.webp" width="270" alt="Your door, live. Unlock it and see whether it is open.">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-camera-dark.webp">
-    <img src="./docs/assets/feature-camera-light.webp" width="270" alt="Live camera. See the entrance and send pictures to your phone.">
+    <img src="./docs/assets/feature-ring-light.webp" width="270" alt="Every Ring, for every flat. Each name on the Intercom gets its own doorbell. Rings that only go to an indoor screen count too, and you see whether someone answered.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-homekit-dark.webp">
-    <img src="./docs/assets/feature-homekit-light.webp" width="270" alt="Apple Home. A real video doorbell with recording and talkback.">
+    <img src="./docs/assets/feature-homekit-light.webp" width="270" alt="HomeKit Secure Video. Records visitors in iCloud and rings on iPhone, Apple Watch, HomePod and Apple TV. Talk to them and unlock the door, without HomeKit Bridge or Scrypted.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-door-dark.webp">
+    <img src="./docs/assets/feature-door-light.webp" width="270" alt="Control of the door. Unlock it from a notification, keep it open for 30 minutes or locked overnight. An event tells you whether a PIN, Touch Pass or the app opened it.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-visitors-dark.webp">
-    <img src="./docs/assets/feature-visitors-light.webp" width="270" alt="PINs for guests. A PIN or QR code for just the right time.">
+    <img src="./docs/assets/feature-visitors-light.webp" width="270" alt="Codes for guests. An automation creates a PIN or QR code with a start and an end, and sends it to your phone.">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-modes-dark.webp">
-    <img src="./docs/assets/feature-modes-light.webp" width="270" alt="Lock rules. Keep open, keep locked, evacuation, lockdown.">
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-camera-dark.webp">
+    <img src="./docs/assets/feature-camera-light.webp" width="270" alt="More from the camera. Motion detection, which UniFi Protect does not offer for the Intercom, and a brighter picture at night in Apple Home.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-setup-dark.webp">
-    <img src="./docs/assets/feature-setup-light.webp" width="270" alt="Set up in minutes. Your console is found by itself. Add one token, done.">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-performance-dark.webp">
-    <img src="./docs/assets/feature-performance-light.webp" width="270" alt="Light and fast. Rings in under a second, hardly any load.">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/feature-local-dark.webp">
-    <img src="./docs/assets/feature-local-light.webp" width="270" alt="All local. No cloud between console and Home Assistant.">
+    <img src="./docs/assets/feature-setup-light.webp" width="270" alt="Super simple to set up. Home Assistant finds your console, and you paste one API token.">
   </picture>
 </p>
 
@@ -74,7 +62,7 @@
   </picture>
 </p>
 
-The night picture for Apple Home is off at first, because it keeps about two cores of a Raspberry Pi 4 busy while someone is watching. [All measurements](docs/how-it-works.md#performance).
+The night picture and the info cards for Apple Home are off at first, because they can keep one to two cores of a Raspberry Pi 4 busy while someone is watching. [All measurements](docs/how-it-works.md#performance).
 
 ## Installation (HACS)
 
@@ -327,7 +315,7 @@ The console pushes changes over an open connection. Once an hour the integration
 | [Setup](docs/setup.md) | Token, installation, camera, options, later changes |
 | [Doorbell](docs/doorbell.md) | Call targets, Rings and their events |
 | [Door](docs/door.md) | Lock, access events, lock rules, evacuation and lockdown |
-| [HomeKit doorbell](docs/homekit.md) | Pairing, live video, recording, Talkback, previews, night picture |
+| [HomeKit doorbell](docs/homekit.md) | Pairing, live video, recording, Talkback, previews, night picture, info cards |
 | [Visitors](docs/visitors.md) | PINs and QR codes for guests |
 | [Automations](docs/automations.md) | Examples to copy |
 | [How it works](docs/how-it-works.md) | Data updates, webhook, recovery, measurements, firmware |

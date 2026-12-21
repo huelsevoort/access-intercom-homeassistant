@@ -192,7 +192,7 @@ def connect(theme: Theme) -> Canvas:
     submit = Box(right - 116, box.bottom - 54, 116, 38)
     dev.marker(c, (submit.x - 26, submit.cy), 2)
     button(c, submit, "Submit")
-    hint = "Not found? Enter its address by hand."
+    hint = "If it is not found, enter its address."
     c.text((box.x + 24, 344), hint, BODY, t.text_2, room=box.w - 30)
 
     side = Box(540, 24, 272, 332)

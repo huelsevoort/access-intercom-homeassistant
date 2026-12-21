@@ -13,7 +13,6 @@ The renders of the Intercom are not in this repository, and neither is the 3D mo
 
 - `intercom-hero-light.png`, `intercom-hero-dark.png`: three-quarter view
 - `intercom-top-light.png`, `intercom-top-dark.png`: close-up of the top
-- `intercom-front.png`: straight front
 
 They are PNG files with a transparent background, in any resolution. If the framing changes, measure the device again and update `FRAMES` in `templates.mjs`.
 
