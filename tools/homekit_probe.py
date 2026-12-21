@@ -72,6 +72,43 @@ def open_talkback_session(console: str, key_file: str, camera_id: str) -> dict:
     return session
 
 
+def fetch_camera(console: str, key_file: str, camera_id: str) -> dict:
+    """GET the Protect camera (read-only): name, type (model), mac."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # console cert lists only unifi.local
+    req = urllib.request.Request(
+        f"{console}/proxy/protect/integration/v1/cameras/{camera_id}",
+        headers={"X-API-KEY": _read_secret(key_file), "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def accessory_info(args: argparse.Namespace) -> dict[str, str]:
+    """HomeKit AccessoryInformation from Protect, CLI values win.
+
+    Neither the Access developer API nor the Protect integration API reports
+    the device firmware, so FirmwareRevision is only set by ``--firmware-revision``.
+    The MAC is UniFi's serial number (the Access device id is the same MAC).
+    """
+    info = {"manufacturer": "Ubiquiti"}
+    try:
+        camera = fetch_camera(args.console, args.key_file, args.camera_id)
+    except Exception as err:  # noqa: BLE001 - info is cosmetic, keep serving
+        _LOG.warning("accessory info: Protect camera not read (%s)", type(err).__name__)
+    else:
+        if camera.get("type"):
+            info["model"] = str(camera["type"])
+        if camera.get("mac"):
+            info["serial_number"] = str(camera["mac"]).replace(":", "").upper()
+    for key in ("model", "serial_number", "firmware_revision"):
+        if value := getattr(args, key):
+            info[key] = value
+    _LOG.info("accessory info: %s", ", ".join(sorted(info)))
+    return info
+
+
 # ------------------------------------------------------------------ tone ---
 
 
@@ -758,6 +795,7 @@ def build_doorbell(args: argparse.Namespace):
         port=args.port, persist_file=str(state), address=args.address
     )
     acc = ProbeDoorbell(options, driver, args.name)
+    acc.set_info_service(**accessory_info(args))
     driver.add_accessory(acc)
     return driver, acc
 
@@ -805,6 +843,11 @@ def main() -> int:
     )
     d.add_argument("--talkback-forward", action="store_true")
     d.add_argument("--no-lock", action="store_true")
+    d.add_argument("--model", help="HomeKit model (default: Protect camera type)")
+    d.add_argument("--serial-number", help="HomeKit serial (default: the camera's MAC)")
+    d.add_argument(
+        "--firmware-revision", help="HomeKit firmware, x.y.z (no API reports it)"
+    )
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     return cmd_tone(args) if args.cmd == "tone" else cmd_doorbell(args)
