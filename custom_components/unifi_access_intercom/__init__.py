@@ -34,6 +34,7 @@ from .crop import async_register_crop_views
 from .day_detail import scene_file
 from .entity import (
     StaleDevices,
+    async_known_call_targets,
     async_register_devices,
     async_sync_call_target_devices,
     topology_item_ids,
@@ -104,6 +105,7 @@ async def async_setup_entry(
             callback(lambda: async_sync_call_target_devices(hass, entry)),
         )
     )
+    coordinator.async_remember_call_targets(async_known_call_targets(hass, entry))
     ring_webhook = RingWebhook(hass, entry, coordinator)
     fallback = RingFallback(hass, entry, coordinator)
     coordinator.webhook = ring_webhook
@@ -203,5 +205,8 @@ async def async_remove_config_entry_device(
 ) -> bool:
     """Let the owner delete a device only once the controller dropped it."""
     coordinator = entry.runtime_data
+    ids = {i for d, i in device.identifiers if d == DOMAIN}
+    if any(coordinator.async_forget_call_target(i) for i in ids):
+        return True
     current = topology_item_ids(coordinator.data) | coordinator.call_targets.keys()
-    return not any(d == DOMAIN and i in current for d, i in device.identifiers)
+    return not ids & current

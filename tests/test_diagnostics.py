@@ -158,6 +158,21 @@ async def test_diagnostics_show_the_state(
         "log_read_failures": 0,
     }
     assert diagnostics["last_update_success"] is True
+    assert diagnostics["traffic"] == {
+        "client": {
+            "requests": 0,
+            "failures": 0,
+            "slowest_s": 0.0,
+            "last_failure": None,
+            "last_failure_at": None,
+        },
+        "stream": {
+            "connects": 0,
+            "frames": 1,
+            "unreadable": 0,
+            "last_frame_at": None,
+        },
+    }
     assert diagnostics["connection_losses"] == 0
     assert diagnostics["token_rejections"] == 0
     assert any("[webhook]" in line for line in diagnostics["journal"])

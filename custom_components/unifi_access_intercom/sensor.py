@@ -7,6 +7,7 @@ HA is fine (seen during a HomePod update, #21). This tells the two apart.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
@@ -39,15 +40,14 @@ def homekit_device_info(
         if intercom
         else None
     )
-    info = DeviceInfo(
+    info = partial(
+        DeviceInfo,
         identifiers={(DOMAIN, f"homekit_{subentry_id}")},
         manufacturer=MANUFACTURER,
         model="HomeKit doorbell",
         name=f"{title} HomeKit",
     )
-    if parent is not None:
-        info["via_device_id"] = parent.id
-    return info
+    return info(via_device_id=parent.id) if parent else info()
 
 
 async def async_setup_entry(

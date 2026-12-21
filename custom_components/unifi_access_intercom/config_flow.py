@@ -526,7 +526,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
             )
             placeholders.update(extra)
             if topology is not None:
-                return self.async_update_reload_and_abort(
+                return self._async_update_and_reload(
                     entry, data_updates={CONF_API_TOKEN: user_input[CONF_API_TOKEN]}
                 )
         return self.async_show_form(
@@ -583,7 +583,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                         for k, v in entry.data.items()
                         if k not in {CONF_RTSPS_URL, CONF_PROTECT_API_KEY}
                     }
-                    return self.async_update_reload_and_abort(
+                    return self._async_update_and_reload(
                         entry,
                         unique_id=unique_id,
                         data={
@@ -604,6 +604,21 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders=placeholders or None,
         )
+
+    @callback
+    def _async_update_and_reload(
+        self,
+        entry: ConfigEntry,
+        **changes: Any,  # noqa: ANN401 - passed on
+    ) -> ConfigFlowResult:
+        """Save the changes and start over, even when nothing changed.
+
+        The entry's update listener leaves changed data alone, because the
+        integration keeps its webhook there; so the reload is asked for here.
+        """
+        result = self.async_update_and_abort(entry, **changes)
+        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return result
 
     async def _protect_data(
         self, user_input: dict[str, Any], host: str, *, verify_ssl: bool

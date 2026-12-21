@@ -46,6 +46,8 @@ async def async_setup_entry(
 
     @callback
     def add_call_targets() -> None:
+        # One that went and came back needs its entity again.
+        added.intersection_update(coordinator.call_targets)
         new = [t for t in coordinator.call_targets if t not in added]
         added.update(new)
         async_add_entities(CallTargetDoorbell(coordinator, t) for t in new)
