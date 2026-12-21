@@ -31,3 +31,7 @@ _Avoid_: Doorbell press, call event
 **Talkback**:
 Voice sent from a person's phone, tablet or Mac to the **Intercom**'s speaker while answering a **Ring**.
 _Avoid_: Two-way audio, intercom audio, backchannel
+
+**HomeKit doorbell**:
+A video doorbell that the integration itself publishes in Apple Home for one **Call target**, rung by that **Call target**'s **Rings**, with live video, recordings, **Talkback** and the **Door**'s lock.
+_Avoid_: HomeKit camera, bridged doorbell, accessory (as a user-facing name)
