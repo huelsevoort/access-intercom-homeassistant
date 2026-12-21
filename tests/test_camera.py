@@ -72,7 +72,7 @@ async def test_camera_step_is_optional(
     ("entered", "stored"),
     [
         (RTSPS_URL, RTSPS_URL),
-        # Protect's copy button adds ?enableSrtp, which HA's stream can't play.
+        # Protect's copy button adds ?enableSrtp; dropped for one canonical URL.
         (f"{RTSPS_URL}?enableSrtp", RTSPS_URL),
         (f"  {RTSPS_URL}  ", RTSPS_URL),
         # Scrypted/Homebridge spelling of "RTSPS without SRTP".

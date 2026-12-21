@@ -90,8 +90,9 @@ class InvalidStreamError(Exception):
 def normalize_stream_url(raw: str) -> str:
     """Turn what the owner pasted into a URL HA's stream can open.
 
-    Protect's copy button adds ``?enableSrtp``, which HA's stream cannot
-    play, and Scrypted / Homebridge write RTSPS without SRTP as ``rtspx://``.
+    Protect's copy button adds ``?enableSrtp``. FFmpeg 9.1 opens the stream
+    either way (checked live), so it is dropped only to store one canonical
+    URL. Scrypted / Homebridge write RTSPS without SRTP as ``rtspx://``.
     Plain ``rtsp://`` (port 7447) is accepted but never proposed.
     """
     try:
