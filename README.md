@@ -2,7 +2,7 @@
 
 A Home Assistant custom integration (domain `unifi_access_intercom`) for the UniFi Access Intercom G3 and its **Access chain**: the Intercom, its Intercom Viewers and the Doors it releases. It talks to the official UniFi Access developer API through its own client library, [`unifi-access-intercom`](https://github.com/huelsevoort/unifi-access-intercom), and runs side by side with core `unifi_access`, `hass-unifi-access` and `unifiprotect`.
 
-Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor that updates live over the controller's WebSocket, plus the Intercom's camera and the latest Door thumbnail. Rings, unlock and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
+Status: early development. So far the integration connects to the controller and shows the Intercom, each Intercom Viewer and each Door as devices with a connectivity sensor that updates live over the controller's WebSocket, plus the Intercom's camera, the latest Door thumbnail, and the Door's lock and door position. Rings and the rest follow (see the [spec](https://github.com/huelsevoort/access-intercom-homeassistant/issues/23)).
 
 ## Installation (HACS)
 
@@ -18,6 +18,10 @@ The flow tells you whether the console is unreachable, the token is invalid, or 
 3. Optionally paste the Intercom's RTSPS URL to get a camera. In UniFi Protect, open the Intercom's settings, turn on RTSPS for the High channel and copy the URL (`rtsps://<console>:7441/<key>`). The flow opens the stream once to check it. Snapshots are taken from the stream, and TLS is not verified because Protect's certificate only names `unifi.local` (FFmpeg 9 would otherwise refuse the stream). The `?enableSrtp` that Protect appends is dropped (the stream opens either way), `rtspx://` is read as `rtsps://`, and plain `rtsp://` (port 7447) works too. To add, change or remove the URL later, use *Reconfigure* on the integration.
 
 Without a URL you still get an image entity with the latest Door thumbnail. It refreshes as soon as the controller pushes a new picture for the Door over the WebSocket.
+
+## Door
+
+Each Door gets a lock and a door position sensor, both updated live from the controller. *Unlock* opens the Door once and the controller locks it again by itself; the Access system log shows "Home Assistant" as who unlocked it. *Lock* is refused with an explanation, because holding the Door locked is a lock rule.
 
 ## Connection
 

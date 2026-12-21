@@ -117,13 +117,24 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         if isinstance(event, DeviceUpdate):
             self._handle_device_update(event)
         elif isinstance(event, LocationUpdate):
-            door = next((d for d in self.data.doors if d.id == event.location_id), None)
-            # A rename, or a new Door thumbnail (read back with its timestamp).
-            if door and (
-                event.location_name not in {None, door.name}
-                or event.thumbnail_path not in {None, door.thumbnail_path}
-            ):
-                self._request_resync()
+            self._handle_location_update(event)
+
+    @callback
+    def _handle_location_update(self, event: LocationUpdate) -> None:
+        door = next((d for d in self.data.doors if d.id == event.location_id), None)
+        if door is None:
+            return
+        # A rename, or a new Door thumbnail (read back with its timestamp).
+        if event.location_name not in {
+            None,
+            door.name,
+        } or event.thumbnail_path not in {None, door.thumbnail_path}:
+            self._request_resync()
+        updated = self.data.with_door_state(
+            door.id, is_locked=event.is_locked, is_open=event.is_open
+        )
+        if updated is not self.data:
+            self.async_set_updated_data(updated)
 
     @callback
     def _handle_device_update(self, event: DeviceUpdate) -> None:
