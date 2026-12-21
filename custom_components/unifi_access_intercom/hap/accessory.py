@@ -45,6 +45,7 @@ from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
 from .night import EARLY_FAILURE_S, NightView
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
+from .scene import Scene
 from .talkback import SessionOpener, TalkbackForwarder
 
 if TYPE_CHECKING:
@@ -120,6 +121,8 @@ class DoorbellHooks:
     fetch_image: Callable[[], Awaitable[bytes]] | None = None
     # The night picture; None while the option is off.
     night: NightView | None = None
+    # What the camera sees by day, to sharpen night previews with.
+    scene: Callable[[], Scene | None] = lambda: None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -664,7 +667,22 @@ class IntercomDoorbell(Camera):
             del self._images[next(iter(self._images))]
 
     async def _make_image(self, height: int) -> bytes:
-        """From the prebuffer's newest keyframe, else from Protect, else live.
+        """Take a picture; at night add the day's detail once that is known."""
+        image, filtered = await self.async_take_picture(height)
+        scene = self.hooks.scene()
+        if not filtered or scene is None or not scene.ready:
+            return image
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, scene.enhance, image)
+        except Exception:
+            _LOGGER.exception("The night preview goes without the day's detail")
+            return image
+
+    async def async_take_picture(self, height: int) -> tuple[bytes, bool]:
+        """Return a JPEG and whether it is a filtered night picture.
+
+        From the prebuffer's newest keyframe, else from Protect, else live.
 
         The stream alone needs up to 5 s until its next keyframe. In the dark
         the night picture comes first, made from seconds instead of a keyframe.
@@ -674,7 +692,7 @@ class IntercomDoorbell(Camera):
         if dark and (data := self.recorder.prebuffer.recent(NIGHT_SNAPSHOT_S)):
             args = night_snapshot_args(list(TS_INPUT), height, frames=True)
             try:
-                return await self._run_image(args, data)
+                return await self._run_image(args, data), True
             except SnapshotError as err:
                 _LOGGER.debug("No night picture from the video buffer: %s", err)
         data = self.recorder.prebuffer.last_keyframe()
@@ -685,13 +703,14 @@ class IntercomDoorbell(Camera):
                 input_ = JPEG_INPUT
             except Exception as err:  # noqa: BLE001 - the stream has one too
                 _LOGGER.debug("No picture from Protect: %s", err)
-        if data is not None and dark:
+        filtered = data is not None and dark
+        if filtered:
             args = night_snapshot_args(list(input_), height, frames=False)
         elif data is not None:
             args = snapshot_args(list(input_), height)
         else:
             args = snapshot_args(input_args(self.sources.for_height(height)), height)
-        return await self._run_image(args, data)
+        return await self._run_image(args, data), filtered
 
     async def _run_image(self, args: list[str], data: bytes | None) -> bytes:
         """Run ffmpeg for a picture; of several JPEGs the last one counts."""

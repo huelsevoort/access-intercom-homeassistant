@@ -46,11 +46,13 @@ from custom_components.unifi_access_intercom.const import (
     DOMAIN,
     SUBENTRY_HOMEKIT,
 )
+from custom_components.unifi_access_intercom.day_detail import scene_file
 from custom_components.unifi_access_intercom.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
+from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
@@ -844,6 +846,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
             "hardware_encoder": False,
             "views": 1,
             "failures": 0,
+            "day_detail": {"days": 0, "nights": 0, "ready": False, "pictures": 0},
         }
         await acc.stop_stream(first)
         assert not homekit.night.active
@@ -937,3 +940,50 @@ async def test_night_snapshots_come_from_seconds_of_video(
     with night_time(10):
         monkeypatch.delenv("FAKE_FFMPEG_FAIL")
         assert "image2" in await snapshot(483)
+
+
+async def test_night_previews_get_the_days_detail(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    entry = homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
+    homekit = await setup(hass, entry)
+    assert homekit.day_detail is not None
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    acc.hooks.fetch_image = AsyncMock(return_value=b"\xff\xd8from protect")
+    scene = MagicMock(ready=True, days=5, nights=2, pictures=0)
+    scene.enhance.return_value = b"sharper"
+    homekit.day_detail.scene = scene
+    with night_time():
+        assert await acc.async_get_snapshot({"image-height": 480}) == b"sharper"
+        assert await homekit._take_picture(960) == (b"\xff\xd8fake-jpeg\xff\xd9", True)
+        scene.enhance.side_effect = ValueError("odd picture")
+        assert b"fake-jpeg" in await acc.async_get_snapshot({"image-height": 481})
+        assert "goes without the day's detail" in caplog.text
+    with night_time(10):
+        scene.enhance.reset_mock()
+        assert b"fake-jpeg" in await acc.async_get_snapshot({"image-height": 482})
+        scene.enhance.assert_not_called()
+
+    await hass.services.async_call(
+        "button",
+        "press",
+        {"entity_id": hass.states.async_entity_ids("button")[0]},
+        blocking=True,
+    )
+    scene.forget.assert_called_once()
+
+    path = scene_file(hass, entry.entry_id)
+    path.write_bytes(b"x")
+    with (
+        patch.dict(homekit.doorbells, clear=True),
+        pytest.raises(SnapshotError),
+    ):
+        await homekit._take_picture(960)
+    hass.config_entries.async_update_entry(entry, options={})
+    await hass.async_block_till_done()
+    assert not path.exists()
+    states = [hass.states.get(e) for e in hass.states.async_entity_ids("button")]
+    assert all(s is not None and s.state == "unavailable" for s in states)

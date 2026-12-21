@@ -62,8 +62,9 @@ from .const import (
     SUBENTRY_HOMEKIT,
 )
 from .coordinator import UnifiAccessIntercomConfigEntry, access_signal
+from .day_detail import DayDetail, scene_file
 from .entity import access_chain_doors, serial_number, site_intercom
-from .hap.accessory import AccessoryInfo, DoorbellHooks
+from .hap.accessory import AccessoryInfo, DoorbellHooks, SnapshotError
 from .hap.ffmpeg import Sources
 from .hap.motion import MotionDetector
 from .hap.night import NightView
@@ -206,6 +207,7 @@ class HomeKitDoorbells:
         self.sources: Sources | None = None
         self.motion: MotionDetector | None = None
         self.night: NightView | None = None
+        self.day_detail: DayDetail | None = None
         self.camera_id: str | None = None
         self.protect_error: str | None = None
         self._protect: ProtectClient | None = None
@@ -277,6 +279,13 @@ class HomeKitDoorbells:
                 self.entry.async_create_background_task(
                     self.hass, self.night.probe(), "homekit night picture probe"
                 )
+                self.day_detail = DayDetail(
+                    self.hass,
+                    self.entry.entry_id,
+                    self._sun_elevation,
+                    self._take_picture,
+                )
+                await self.day_detail.async_start()
             self._prebuffer = TsPrebuffer(
                 url,
                 KEEP_S,
@@ -309,10 +318,21 @@ class HomeKitDoorbells:
             )
             self.motion.start()
 
-    def _is_dark(self) -> bool:
-        """Whether it is night at Home Assistant's location."""
+    def _sun_elevation(self) -> float:
+        """Degrees of the sun above the horizon at Home Assistant's location."""
         observer = sun.get_astral_observer(self.hass)
-        return float(elevation(observer, dt_util.utcnow())) < DARK_SUN_ELEVATION
+        return float(elevation(observer, dt_util.utcnow()))
+
+    def _is_dark(self) -> bool:
+        return self._sun_elevation() < DARK_SUN_ELEVATION
+
+    async def _take_picture(self, height: int) -> tuple[bytes, bool]:
+        """Take a preview for the scene; all doorbells show the same camera."""
+        doorbell = next(iter(self.doorbells.values()), None)
+        if doorbell is None:
+            msg = "no doorbell is running"
+            raise SnapshotError(msg)
+        return await doorbell.server.accessory.async_take_picture(height)
 
     def _motion_wanted(self) -> bool:
         return bool(self.entry.options.get(CONF_MOTION_DETECTION, False))
@@ -451,6 +471,7 @@ class HomeKitDoorbells:
             fetch_image=self._fetch_image if has_protect else None,
             gain_db=self._gain,
             night=self.night,
+            scene=lambda: self.day_detail.scene if self.day_detail else None,
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -524,6 +545,8 @@ class HomeKitDoorbells:
         self._unsubs.clear()
         self._retries.clear()
         self._clear_port_issues(*list(self._port_issues))
+        if self.day_detail is not None:
+            self.day_detail.async_stop()
         if self.motion is not None:
             await self.motion.stop()
             self.motion = None
@@ -545,6 +568,8 @@ class HomeKitDoorbells:
         for path in Path(self.hass.config.path(STORAGE_DIR)).glob(f"{prefix}*.state"):
             if path.name.removeprefix(prefix).removesuffix(".state") not in keep:
                 path.unlink(missing_ok=True)
+        if not self.entry.options.get(CONF_NIGHT_PICTURE, False):
+            scene_file(self.hass, self.entry.entry_id).unlink(missing_ok=True)
 
     # ------------------------------------------------------------ events ---
 
@@ -654,6 +679,18 @@ class HomeKitDoorbells:
 
     # ------------------------------------------------------- diagnostics ---
 
+    def _scene_state(self) -> dict[str, object] | None:
+        """How much is known about the camera's view, never what."""
+        if self.day_detail is None:
+            return None
+        scene = self.day_detail.scene
+        return {
+            "days": scene.days,
+            "nights": scene.nights,
+            "ready": scene.ready,
+            "pictures": scene.pictures,
+        }
+
     def as_diagnostics(self) -> dict[str, object]:
         """State of the doorbells, without codes, keys or addresses."""
         now = dt_util.utcnow().timestamp()
@@ -705,6 +742,7 @@ class HomeKitDoorbells:
                     "hardware_encoder": self.night.hardware,
                     "views": self.night.views,
                     "failures": self.night.failures,
+                    "day_detail": self._scene_state(),
                 }
                 if self.night
                 else None

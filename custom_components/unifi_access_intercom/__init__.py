@@ -21,6 +21,7 @@ from .coordinator import (
     UnifiAccessIntercomCoordinator,
     call_targets_signal,
 )
+from .day_detail import scene_file
 from .entity import (
     StaleDevices,
     async_register_devices,
@@ -36,6 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.CAMERA,
     Platform.EVENT,
     Platform.IMAGE,
@@ -154,6 +156,7 @@ def _remove_homekit_state(hass: HomeAssistant, entry_id: str) -> None:
     storage = Path(hass.config.path(STORAGE_DIR))
     for path in storage.glob(f"{DOMAIN}.{entry_id}.homekit.*.state"):
         path.unlink(missing_ok=True)
+    scene_file(hass, entry_id).unlink(missing_ok=True)
 
 
 async def async_remove_config_entry_device(
