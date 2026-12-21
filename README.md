@@ -193,7 +193,7 @@ A **Call target** is an entry in the Intercom's directory that a visitor can rin
 ## Supported devices
 
 <p align="center">
-  <img src="./docs/assets/intercom-turntable.webp" width="300" alt="The Intercom G3 turning from side to side: light bar, camera, display, keypad and bell button">
+  <img src="./docs/assets/intercom-turntable.webp" width="240" alt="The Intercom G3 turning from side to side: light bar, camera, display, keypad and bell button">
 </p>
 
 | Device | In Home Assistant |
