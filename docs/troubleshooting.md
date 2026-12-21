@@ -55,7 +55,7 @@ These notices can appear under **Settings > System > Repairs**. All of them go a
 | HomeKit doorbells need the Intercom's camera | The camera address is missing. Copy it in UniFi Protect and enter it with *Reconfigure*. See [Setup](setup.md#camera). |
 | The Intercom's video stream does not answer | No video for more than 10 minutes. Recording and motion detection pause until it is back. Check in UniFi Protect that the Intercom is online and that RTSPS is on. If the address there is a new one, enter it with *Reconfigure*. |
 | UniFi Protect rejects the UniFi OS API key | Talkback and the small video channels are off. Create a new key and enter it with *Reconfigure*. Rings, the lock and the camera keep working. |
-| HomeKit doorbell is not running: port in use | Another program on this computer uses the port that the notice names. Stop that program. The integration tries again by itself, at the latest after 30 minutes. |
+| HomeKit doorbell is not running: port in use | Another program on this computer uses the port that the notice names. Stop that program, or let it use another port. The integration tries again by itself, at the latest after 30 minutes. If you do not want to wait, reload it. |
 
 | Problem | What helps |
 | --- | --- |
@@ -85,7 +85,7 @@ Download the diagnostics from the menu of the integration and attach them to you
 
 They leave out the token, the UniFi OS API key, the host, the key of the camera stream, the webhook id, the paths of the pictures, the setup codes and every name. Device ids, which can be MAC addresses, are replaced by made-up ones that differ in every download.
 
-Look through the file before you post it. If UniFi Protect could not be reached, an error text in the journal can contain the address of your console.
+Look through the file before you post it, as with every file you make public. The normal Home Assistant log is not cleaned like this and can contain the address of your console.
 
 ## Known limitations
 
