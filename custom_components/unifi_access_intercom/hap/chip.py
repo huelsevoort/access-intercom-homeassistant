@@ -1727,7 +1727,7 @@ class Relay:
             os.write(self._sender, data)
             self._pace.went(ms)
             if self._news and (self._news[0] == "first" or not self._chip.behind):
-                news = {"news": self._news.pop(0), "left_out": self._chip.left_out}
+                news = {"news": self._news.pop(0)}
                 print(PACE + json.dumps(news), file=sys.stderr, flush=True)  # noqa: T201
 
 

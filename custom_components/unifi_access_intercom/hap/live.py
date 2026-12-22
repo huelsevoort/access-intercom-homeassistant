@@ -157,7 +157,7 @@ class Reception:
         # Packets that never arrived, and the worst share between two reports.
         self.lost = 0
         self.worst_loss_percent = 0
-        self._loss: int | None = None
+        self._loss: float | None = None
         # The way there and back, if the reports tell; last, shortest, longest.
         self.round_trip_ms: tuple[int, int, int] | None = None
         # As reported. By RFC 3550 the unit is 1/90000 s, but then the Home app on
@@ -179,8 +179,11 @@ class Reception:
             _LOGGER.debug("Cannot read the controller's reports: %s", type(err))
             return None
 
-    def take_loss(self) -> int | None:
-        """Return the worst share lost since the last call; None without a report."""
+    def take_loss(self) -> float | None:
+        """Return the worst share lost since the last call; None without a report.
+
+        In percent. A single packet can be a small part of one.
+        """
         loss, self._loss = self._loss, None
         return loss
 
@@ -220,9 +223,9 @@ class Reception:
             return
         self.reports += 1
         self.lost = int.from_bytes(block[5:8], signed=True)
-        loss = round(block[4] * 100 / 256)
+        loss = block[4] * 100 / 256
         self._loss = max(self._loss or 0, loss)
-        self.worst_loss_percent = max(self.worst_loss_percent, loss)
+        self.worst_loss_percent = max(self.worst_loss_percent, round(loss))
         self.jitter = int.from_bytes(block[12:16])
         self.worst_jitter = max(self.worst_jitter, self.jitter)
         self._round_trip(int.from_bytes(block[16:20]), int.from_bytes(block[20:24]))

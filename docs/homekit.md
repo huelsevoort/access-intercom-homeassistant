@@ -77,7 +77,7 @@ The night picture never gets larger than 960x1280, because the processor filters
 The Intercom sends a complete picture only about every five seconds, and in between only what changed. A new viewer cannot show anything until the next complete one arrives. If the Raspberry Pi's video chip makes the live view, for [info cards](#info-cards) or [picture settings](#picture-settings) by day, it does not have to wait:
 
 - While HomeKit recording is on, Home Assistant keeps the last seconds of the High channel in memory. The live view starts with the last complete picture from there. That picture can be a few seconds old, so the video runs in fast motion until it is live, for about two seconds at most. The sound begins about a second later, once the connection to the Intercom is up.
-- The video starts with 2 Mbit/s, or 1 Mbit/s when away, so that the first picture gets through quickly. It then doubles every second until the picture is as sharp as it gets. If the iPhone reports lost packets, the bitrate goes down and is then raised only slowly.
+- The video starts with 2 Mbit/s, or 1 Mbit/s when away, so that the first picture gets through quickly. It then doubles every second until the picture is as sharp as it gets. If the iPhone reports that more than 2 % of the packets got lost, the bitrate goes down by at least a fifth. It soon returns to just below what did not get through and is raised only slowly from there, because every lost packet stops the picture for a moment.
 
 The night picture and the copied video without cards still wait for the next complete picture. **Download diagnostics** shows under `last_live` whether a live view started this way (`from_buffer`), after how many seconds the first picture was sent and the video was live (`seconds_until`), and the bitrate it has now (`kbps`).
 
@@ -184,7 +184,7 @@ Recordings and the camera in Home Assistant never show cards.
 
 **Smoothness** helps to find dropped pictures. It is there only for the live view. Its dial moves on with every picture of the video and goes round once a second. As long as nothing is missing it turns evenly, and where a picture is missing it jumps. The number inside counts from 1 to 30, so in a screen recording you can see picture by picture what is missing. Next to it are two counts since the live view was opened:
 
-- **Pictures missing** are those the camera did not deliver or Home Assistant had to leave out. Those that the fast start skips on purpose do not count. The number comes every five seconds, and only from the Raspberry Pi's video chip, so not at night with the night picture.
+- **Pictures missing** are those the camera did not deliver or Home Assistant had to leave out. Counting begins about five seconds after opening, because the fast start skips some on purpose. The number comes every five seconds, and only from the Raspberry Pi's video chip, so not at night with the night picture.
 - **Packets lost** are those that did not reach the iPhone, Mac or Home hub, as it reports them.
 
 If the dial jumps but both counts stay at 0, the pictures got lost on the device that shows them. The dial also jumps while the video catches up right after you open it. When the camera or the night picture has 15 pictures per second, it takes two steps at a time.
