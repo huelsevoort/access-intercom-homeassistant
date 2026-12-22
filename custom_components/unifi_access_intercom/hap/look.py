@@ -17,6 +17,8 @@ from typing import Final, Self
 import numpy as np
 from PIL import Image
 
+from .crop import Crop
+
 LIMIT: Final = 100
 # Black of a video with limited range, and how many steps up to white.
 BLACK: Final = 16
@@ -60,6 +62,11 @@ class Look:
         """Return a look on the way to another one."""
         mine, theirs = self.as_dict(), other.as_dict()
         return Look(**{k: round(v + (theirs[k] - v) * share) for k, v in mine.items()})
+
+    def is_close(self, other: Look, most: int) -> bool:
+        """Whether no slider differs by more than ``most``."""
+        theirs = other.as_dict()
+        return all(abs(v - theirs[k]) <= most for k, v in self.as_dict().items())
 
     # ------------------------------------------------------------ brightness ---
 
@@ -151,14 +158,19 @@ NEUTRAL: Final = Look()
 
 # ------------------------------------------------------------------- automatic ---
 
-# How bright the middle of the picture's brightnesses should be (0 to 1): a
-# night should still look like one.
-DAY_MIDDLE: Final = 0.42
-NIGHT_MIDDLE: Final = 0.32
-# Go only this far of the way there: a snowy yard is bright, a dusk is dark.
-SHARE: Final = 0.7
-MAX_BRIGHTER: Final = 60
-MAX_DARKER: Final = 25
+# How bright the middle of the picture's brightnesses may be, at least and at most
+# (0 to 1): a night should still look like one. Cameras aim for a mean of about 0.17
+# in linear light; in a scene with deep shadows that is a middle of 0.28 to 0.36.
+DAY_MIDDLE: Final = (0.34, 0.5)
+NIGHT_MIDDLE: Final = (0.28, 0.4)
+# Go only this far of the way there: a snowy yard is bright, a dusk is dark, and
+# the camera has already chosen an exposure.
+SHARE: Final = 0.5
+MAX_BRIGHTER: Final = 30
+MAX_DARKER: Final = 15
+MAX_SHADOWS: Final = 25
+# Brightening by this much brings out all the grain we expect.
+GRAINY: Final = 60
 # Below this (a quarter of the picture is darker) details drown.
 DARK_QUARTER: Final = 0.2
 # From darkest to brightest a clear picture spans about this much.
@@ -166,28 +178,44 @@ CLEAR_SPAN: Final = 0.85
 # Mean distance from grey of a picture with healthy colours (0 to 1).
 COLOURFUL: Final = 0.07
 THUMBNAIL: Final = (180, 240)
+# Where a visitor stands, if the owner did not say what matters.
+DOOR: Final = Crop(0.1, 0.3, 0.8, 0.6)
+# What the rest of the picture counts: much sky must not decide how bright the
+# yard gets.
+ELSEWHERE: Final = 0.2
 
 
-def best(jpeg: bytes, *, night: bool) -> Look:
-    """Find the values that suit a picture (``night``: with the night look)."""
+def best(jpeg: bytes, *, night: bool, door: Crop = DOOR) -> Look:
+    """Find the values that suit a picture (``night``: with the night look).
+
+    How bright it should be depends mostly on the ``door`` part of it.
+    """
     with Image.open(io.BytesIO(jpeg)) as image:
         image.draft("YCbCr", THUMBNAIL)
         small = image.convert("YCbCr").resize(THUMBNAIL, Image.Resampling.BOX)
     planes = np.asarray(small, np.float32)
-    dark, quarter, middle, bright = (
-        float(v) for v in np.percentile(planes[..., 0], (2, 25, 50, 98)) / 255
-    )
+    dark, bright = (float(v) for v in np.percentile(planes[..., 0], (2, 98)) / 255)
     if bright - dark < 0.02:  # noqa: PLR2004 - all one colour: nothing to see
         return Look()
+    weights = np.full(planes.shape[:2], ELSEWHERE)
+    left, top, right, bottom = door.box(*THUMBNAIL)
+    weights[top:bottom, left:right] = 1
+    quarter, middle = (
+        float(v) / 255
+        for v in np.percentile(
+            planes[..., 0], (25, 50), weights=weights, method="inverted_cdf"
+        )
+    )
 
-    target = NIGHT_MIDDLE if night else DAY_MIDDLE
-    exponent = math.log(target) / math.log(min(max(middle, 0.01), 0.95))
+    least, most = NIGHT_MIDDLE if night else DAY_MIDDLE
+    middle = min(max(middle, 0.01), 0.95)
+    exponent = math.log(min(max(middle, least), most)) / math.log(middle)
     brightness = -LIMIT * math.log2(exponent) * SHARE
     brightness = min(max(brightness, -MAX_DARKER), MAX_BRIGHTER)
 
     # What the brightness leaves dark, for example a doorway against the light.
     quarter **= 2 ** (-brightness / LIMIT)
-    shadows = min(max(0.0, 1 - quarter / DARK_QUARTER) * 60, 40)
+    shadows = min(max(0.0, 1 - quarter / DARK_QUARTER) * 60, MAX_SHADOWS)
     contrast = min(max(0.0, CLEAR_SPAN - (bright - dark)) * 80, 30)
     if night:
         # The night look has denoised, brightened and coloured it already.
@@ -196,7 +224,7 @@ def best(jpeg: bytes, *, night: bool) -> Look:
     # Fog and dusk have little colour of their own; more would be noise.
     saturation = min(max(0.0, 1 - colour / COLOURFUL) * 30, 20) if middle > 0.1 else 0  # noqa: PLR2004
     # Brightening brings out the grain, and sharpening more of it.
-    grain = max(0.0, brightness) / MAX_BRIGHTER
+    grain = max(0.0, brightness) / GRAINY
     return Look(
         round(brightness),
         round(shadows),
