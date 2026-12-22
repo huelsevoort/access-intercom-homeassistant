@@ -35,3 +35,11 @@ _Avoid_: Two-way audio, intercom audio, backchannel
 **HomeKit doorbell**:
 A video doorbell that the integration itself publishes in Apple Home for one **Call target**, rung by that **Call target**'s **Rings**, with live video, recordings, **Talkback** and the **Door**'s lock.
 _Avoid_: HomeKit camera, bridged doorbell, accessory (as a user-facing name)
+
+**Camera picture**:
+A still picture of what the **Intercom**'s camera sees.
+_Avoid_: Snapshot, still, thumbnail
+
+**Preview**:
+The **Camera picture** that Apple Home shows for a **HomeKit doorbell** outside the live view.
+_Avoid_: Snapshot, HomeKit picture
