@@ -72,9 +72,10 @@
 "use strict";
 const TEXTS = {
   en: { title: "Info cards in the picture", intro: "Choose what the picture should show, drag each card to its place and pull its dot to change the size. Preview and live view have their own arrangement.",
-    preview: "Preview", live: "Live view", cards: "Cards", learning: "Night picture status", clock: "Time and date", name: "Camera name", video: "Video data",
+    preview: "Preview", live: "Live view", cards: "Cards", learning: "Night picture status", clock: "Time and date", name: "Camera name", video: "Video data", flow: "Smoothness",
     learningHint: "Still learning, already in use, done or a problem.",
-    videoHint: "In live view also which of the camera's videos is sent: Low, Medium or High.",
+    videoHint: "In live view also which of the camera's videos is sent (Low, Medium or High), what is set for this connection and the size the device asked for.",
+    flowHint: "A dial that goes round once a second. If it jumps, pictures are missing.",
     size: "Size: ", byday: "Show in live view by day too",
     dayHint: "By day the video then has to be encoded here instead of copied: about 1.3 CPU cores of a Raspberry Pi 4 while a live view is open, in 960 × 1280 at 15 fps instead of 1200 × 1600 at 30 fps.",
     dayChip: "By day the video then has to be encoded here instead of copied. The video chip of your Raspberry Pi does most of that, at 30 fps. While someone is watching, it takes about 0.4 of a processor core with the camera's Medium video (960 × 1280, needs the UniFi OS API key) and about two thirds of a core with High (1200 × 1600).",
@@ -87,9 +88,10 @@ const TEXTS = {
     error: "Saving did not work. Please try again.",
     keys: "Move it with the arrow keys, change its size with plus and minus." },
   de: { title: "Infoboxen im Bild", intro: "Wähl aus, was im Bild stehen soll. Zieh jede Box an ihren Platz und ändere die Größe am Punkt. Vorschau und Live-Bild haben je eine eigene Anordnung.",
-    preview: "Vorschau", live: "Live-Bild", cards: "Boxen", learning: "Status des Nachtbilds", clock: "Uhrzeit und Datum", name: "Kameraname", video: "Videodaten",
+    preview: "Vorschau", live: "Live-Bild", cards: "Boxen", learning: "Status des Nachtbilds", clock: "Uhrzeit und Datum", name: "Kameraname", video: "Videodaten", flow: "Bildfluss",
     learningHint: "Lernt noch, wird schon benutzt, ist fertig oder hat ein Problem.",
-    videoHint: "Im Live-Bild auch, welches Video der Kamera gesendet wird: Low, Medium oder High.",
+    videoHint: "Im Live-Bild auch, welches Video der Kamera gesendet wird (Low, Medium oder High), was für diese Verbindung eingestellt ist und welche Größe das Gerät angefragt hat.",
+    flowHint: "Ein Zeiger, der einmal pro Sekunde im Kreis läuft. Springt er, fehlen Bilder.",
     size: "Größe: ", byday: "Auch tagsüber im Live-Bild zeigen",
     dayHint: "Tagsüber muss das Video dafür hier neu kodiert statt kopiert werden: etwa 1,3 Prozessorkerne eines Raspberry Pi 4, solange ein Live-Bild offen ist, und 960 × 1280 mit 15 fps statt 1200 × 1600 mit 30 fps.",
     dayChip: "Tagsüber muss das Video dafür hier neu kodiert statt kopiert werden. Das meiste davon macht der Videochip deines Raspberry Pi, mit 30 fps. Solange jemand zusieht, kostet das mit dem Medium-Video der Kamera (960 × 1280, braucht den UniFi-OS-API-Schlüssel) etwa 0,4 Prozessorkerne und mit High (1200 × 1600) etwa zwei Drittel eines Kerns.",
@@ -109,8 +111,9 @@ const state = /*STATE*/ null;
 // As in hap/overlay.py: lengths for a picture whose shorter side is 360.
 const UNIT = 360, MARGIN = 10;
 const [MIN, MAX] = state.scale;
-const KINDS = ["learning", "clock", "name", "video"];
-const START = { learning: { x: 0, y: 1 }, clock: { x: 1, y: 0 }, name: { x: 0, y: 0 }, video: { x: 1, y: 1 } };
+const KINDS = ["learning", "clock", "name", "video", "flow"];
+const has = (view, kind) => view === "live" || kind !== "flow"; // a preview does not move
+const START = { learning: { x: 0, y: 1 }, clock: { x: 1, y: 0 }, name: { x: 0, y: 0 }, video: { x: 1, y: 1 }, flow: { x: 1, y: 0.5 } };
 const VIEWS = { preview: 1, live: 0.8 }; // and the size cards start with
 const places = {};
 const shown = {};
@@ -186,6 +189,7 @@ function draw() {
   for (const kind of KINDS) {
     $(`show-${kind}`).checked = shown[view].has(kind);
     $(`show-${kind}`).disabled = !items[view][kind];
+    $(`show-${kind}`).parentElement.hidden = !has(view, kind);
   }
   for (const b of $("tabs").children) b.setAttribute("aria-pressed", String(b.dataset.v === view));
   $("daybox").hidden = view !== "live";
@@ -287,7 +291,7 @@ async function load() {
     await photo.decode();
     if (old) URL.revokeObjectURL(old);
     if (!items.live.learning) {
-      await Promise.all(Object.keys(VIEWS).flatMap((v) => KINDS.map((kind) => loadCard(v, kind))));
+      await Promise.all(Object.keys(VIEWS).flatMap((v) => KINDS.filter((kind) => has(v, kind)).map((kind) => loadCard(v, kind))));
     }
     $("editor").hidden = false;
     $("retry").hidden = true;

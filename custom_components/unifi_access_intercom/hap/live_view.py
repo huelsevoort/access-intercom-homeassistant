@@ -154,6 +154,10 @@ class LiveView:
         # in seconds since the controller asked for it.
         self._moments: dict[str, float] = {}
         self._from_buffer = False
+        # Pictures per second, and how many did not get to the sender after the
+        # start; None until the chip's program reports them.
+        self._fps: float | None = None
+        self._missed: int | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._restarts = 0
         self._started = self._loop.time()
@@ -246,6 +250,8 @@ class LiveView:
             "from_buffer": self._from_buffer,
             "seconds_until": self._moments,
             "kbps": self._kbps(),
+            "fps": self._fps,
+            "pictures_missed": self._pictures_missed(),
             "chip": list(self._pace),
         }
 
@@ -254,6 +260,10 @@ class LiveView:
         if self._making is not Making.CHIP or self._bandwidth is None:
             return None
         return self._bandwidth.kbps
+
+    def _pictures_missed(self) -> int | None:
+        # What was left out until the video was live may not be reported yet.
+        return None if self._missed is None else max(0, self._missed)
 
     def _asked_for(self) -> str:
         config = self._config
@@ -297,6 +307,8 @@ class LiveView:
         if self._making is Making.CHIP and not shared.encoder.tones:
             look = NEUTRAL
         if self._making is not Making.COPY:
+            if self._making is Making.CHIP:
+                self._limit_bitrate()
             height, layer = await self._cards()
             needed = self._making is Making.NIGHT or (
                 self._making is Making.CHIP and look.tone_for_chip() is not None
@@ -317,6 +329,7 @@ class LiveView:
                 and self._source != shared.sources().low,
                 night=self._making is Making.NIGHT,
                 bands=layer.bands if layer else (),
+                sheet=layer.sheet if layer else None,
                 look=look,
             )
         args = live_args(
@@ -343,16 +356,10 @@ class LiveView:
                 source, smaller = high, height
             reader, writer = os.pipe()
             pipe = (reader, os.fdopen(writer, "wb", 0))
-        most = chip_kbps(height)
-        if self._bandwidth is None:
-            away = self._connection is Connection.AWAY
-            first = CHIP_FIRST_KBPS_AWAY if away else CHIP_FIRST_KBPS
-            self._bandwidth = Bandwidth(first, most)
-        self._bandwidth.most = most
         command = chip_command(
             source,
             self._config,
-            kbps=self._bandwidth.kbps,
+            kbps=self._limit_bitrate().kbps,
             gain_db=shared.gain_db(),
             restarts=self._restarts,
             ffmpeg=shared.ffmpeg,
@@ -362,6 +369,17 @@ class LiveView:
             hasty=shared.hasty,
         )
         return Launch(command, layer, pipe)
+
+    def _limit_bitrate(self) -> Bandwidth:
+        """Send no more than this channel is worth, and little at first."""
+        sources = self._shared.sources()
+        most = chip_kbps(HEIGHTS[sources.rank(self._source)])
+        if self._bandwidth is None:
+            away = self._connection is Connection.AWAY
+            first = CHIP_FIRST_KBPS_AWAY if away else CHIP_FIRST_KBPS
+            self._bandwidth = Bandwidth(first, most)
+        self._bandwidth.most = most
+        return self._bandwidth
 
     async def _cards(self) -> tuple[int, LiveLayer | None]:
         """Return the height of the encoded video, and its info cards if any."""
@@ -375,13 +393,31 @@ class LiveView:
             if self._source == sources.high:
                 height = NIGHT_HIGH_HEIGHT
         size = (height * 3 // 4, height)  # all channels are portrait 3:4
-        facts = VideoFacts(fps, size, channel=self._channel_name())
-        layer = kind(lambda at: self._shared.cards(View.LIVE, at, facts), size)
+        layer = kind(
+            lambda at: self._shared.cards(View.LIVE, at, self._video(fps, size)), size
+        )
         try:
             return height, layer if await layer.async_prepare() else None
         except Exception:
             _LOGGER.exception("The live view goes without info cards")
             return height, None
+
+    def _video(self, fps: int, size: tuple[int, int]) -> VideoFacts:
+        """Return what the cards can say about the video now."""
+        config = self._config
+        asked = int(config.get("width") or 0), int(config.get("height") or 0)
+        reception = self._reception
+        return VideoFacts(
+            fps if self._fps is None else round(self._fps),
+            size,
+            kbps=self._kbps(),
+            channel=self._channel_name(),
+            asked=asked if all(asked) else None,
+            connection=str(self._connection),
+            quality=str(self._shared.quality.chosen(self._connection)),
+            missing=self._pictures_missed(),
+            lost=max(0, reception.lost) if reception and reception.reports else None,
+        )
 
     def _channel_name(self) -> str:
         sources = self._shared.sources()
@@ -499,14 +535,20 @@ class LiveView:
 
     def _take_pace(self, report: str) -> None:
         """Keep a report of ``chip.py``."""
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(ValueError, KeyError):
             told = json.loads(report)
             if news := told.get("news"):
-                self._told(str(news))
-            else:
-                self._pace.append(told)
+                self._told(str(news), told.get("left_out", 0))
+                return
+            self._pace.append(told)
+            missed = told["missing"] + told["left_out"]
+            self._missed = (self._missed or 0) + missed
+            self._fps = round(told["out"][0] / told["seconds"], 1)
 
-    def _told(self, news: str) -> None:
+    def _told(self, news: str, left_out: int) -> None:
+        if news == "live":
+            # Those are in the reports too, but the start is meant to be fast.
+            self._missed = (self._missed or 0) - left_out
         seconds = round(self._loop.time() - self._started, 2)
         self._moments.setdefault(news, seconds)
         if news == "first" and self._adapting is None and not self._stopped:

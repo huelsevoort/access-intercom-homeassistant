@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from fractions import Fraction
 from itertools import cycle, pairwise
 from pathlib import Path
@@ -765,6 +765,78 @@ def test_messages_may_come_in_pieces() -> None:
     assert not data
 
 
+def _turns() -> list[Any]:
+    return [np.full((8, 8, 3), grey, np.uint8) for grey in (0, 255)]
+
+
+def test_a_dial_may_come_in_pieces() -> None:
+    message = chip.dial_message(20, 40, _turns())
+    data = bytearray()
+    for byte in message:
+        assert chip.read_dial(data) is None
+        data.append(byte)
+    data += chip.KEYFRAME_MESSAGE
+    dial = chip.read_dial(data)
+    assert dial is not None
+    assert dial[:3] == (20, 40, 8)
+    assert data == chip.KEYFRAME_MESSAGE
+    assert [int(turn[0][0, 0]) for turn in dial.turns] == [16, 235]
+    assert [turn[1].shape for turn in dial.turns] == [(4, 4)] * 2
+
+
+def test_the_dial_goes_on_with_every_picture(
+    run: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chip, "BEHIND", 3 * FRAMES)  # show them all
+    x, y = 48, 16
+    code, out = run(video(), chip.dial_message(x, y, _turns()))
+    assert code == 0
+    shown = [int(picture[y + 4, x + 4]) for _, picture in frames(out)]
+    assert len(shown) == FRAMES
+    # At 25 pictures a second a 30th of a second is left out now and then.
+    assert min(shown) < 40
+    assert max(shown) > 210
+
+
+@pytest.mark.parametrize(
+    ("times", "steps"),
+    [
+        # As even as a camera is, then one picture less.
+        ((0, 33, 67, 98, 135, 166, 233, 267), [0, 1, 2, 3, 4, 5, 7, 8]),
+        # With 15 a second every other step is seen.
+        ((0, 67, 133, 200, 267), [0, 2, 4, 6, 8]),
+    ],
+)
+def test_the_dial_jumps_where_a_picture_is_missing(
+    times: Sequence[int], steps: list[int]
+) -> None:
+    beat = chip.Beat()
+    assert [beat.next(5000 + ms) for ms in times] == steps
+
+
+def test_a_dial_outside_of_the_picture_is_left_out() -> None:
+    dial = chip.read_dial(bytearray(chip.dial_message(90, 20, _turns())))
+    assert dial is not None
+    painter = chip.Painter()
+    painter.turn(dial)
+    planes = _planes()
+    painter.paint(planes, 0)
+    assert planes[0].min() == planes[0].max() == 100
+
+
+def test_counts_what_the_camera_did_not_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    pace = chip.Pace()
+    monkeypatch.setattr(chip, "PACE_S", 0)
+    taken = [i * 33 + i % 3 for i in range(60)]
+    for ms in (*taken[:30], *taken[31:40], *taken[43:]):
+        pace.came(ms)
+    first, second = (
+        json.loads((pace.report(7) or "").removeprefix(chip.PACE)) for _ in range(2)
+    )
+    assert (first["missing"], first["left_out"]) == (4, 7)
+    assert (second["missing"], second["left_out"]) == (0, 0)
+
+
 def _planes(grey: int = 100) -> tuple[Any, ...]:
     shapes = ((128, 96), (64, 48), (64, 48))
     values = (grey, 128, 128)
@@ -775,7 +847,7 @@ def test_colours_and_corners() -> None:
     painter = chip.Painter()
     painter.load([bitmap((255, 0, 0, 255))], *SIZE)
     luma, blue, red = planes = _planes()
-    painter.paint(planes)
+    painter.paint(planes, 0)
     # Red in BT.709 with limited range.
     assert (luma[80, 40], blue[40, 20], red[40, 20]) == (63, 102, 240)
     assert luma[64, 16] == 100  # the corner shows the video
@@ -786,15 +858,15 @@ def test_the_video_shines_through() -> None:
     painter = chip.Painter()
     painter.load([bitmap((0, 0, 0, 128))], *SIZE)
     planes = _planes(200)
-    painter.paint(planes)
+    painter.paint(planes, 0)
     assert planes[0][80, 40] == 108
     # Not worked out again for every picture.
     planes = _planes(16)
-    painter.paint(planes)
+    painter.paint(planes, 0)
     assert planes[0][80, 40] == 108
     for _ in range(chip.BLEND_EVERY):
         planes = _planes(16)
-        painter.paint(planes)
+        painter.paint(planes, 0)
     assert planes[0][80, 40] == 16
 
 
@@ -802,9 +874,9 @@ def test_cards_are_cut_at_the_edge() -> None:
     painter = chip.Painter()
     painter.load([bitmap(at=(80, 112)), bitmap(at=(96, 0))], *SIZE)
     planes = _planes()
-    painter.paint(planes)
+    painter.paint(planes, 0)
     assert planes[0][127, 95] == 16
     painter.load([], *SIZE)
     planes = _planes()
-    painter.paint(planes)
+    painter.paint(planes, 0)
     assert planes[0].min() == 100
