@@ -87,7 +87,8 @@ class Scene:
             picture = np.full((motion.HEIGHT, motion.WIDTH), 110, np.uint8)
             if person:
                 row, column = person
-                picture[row - 30 : row, column + i % 2 : column + 10 + i % 2] = 60
+                left = column + i % 2 * 2
+                picture[row - 30 : row, left : left + 10] = 60
             self.detector.feed(picture.tobytes())
             self.clock.now += 1 / motion.FPS
 

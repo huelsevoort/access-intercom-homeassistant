@@ -12,6 +12,7 @@ doorbells.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -176,7 +177,7 @@ class Seen(NamedTuple):
     @property
     def moves(self) -> bool:
         """Whether it moves, unlike the light of a lamp that went on."""
-        return self.moved >= MOVES * float(np.count_nonzero(self.mask)) ** 0.5
+        return self.moved >= MOVES * math.sqrt(np.count_nonzero(self.mask))
 
 
 class Presence:
