@@ -547,6 +547,9 @@ async def test_live_view_snapshot_and_talkback(
         "failed": 0,
         "quick": 0,
         "sources": {"protect": 1, "buffer": 1},
+        "rings": 0,
+        "protect_s": homekit_diag["camera_pictures"]["protect_s"],
+        "protect_error": None,
     }
     assert homekit_diag["video_buffer"]["running"]
     assert homekit_diag["video_buffer"]["bytes"] > 0
