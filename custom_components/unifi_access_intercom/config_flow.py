@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from ipaddress import ip_address
-from typing import Any, override
+from typing import Any, Final, override
 
 import probatio
 from homeassistant.config_entries import (
@@ -86,6 +86,12 @@ from .protect_camera import async_check_protect_key
 from .stream_url import InvalidStreamError, async_validate_stream
 
 _LOGGER = logging.getLogger(__name__)
+
+# How often, and how far apart, Access has to be silent at its old address before
+# the token goes to a new one: longer than an update of the console takes.
+SILENT_CHECKS: Final = 20
+SILENT_GAP_S: Final = 60.0
+_FOLLOWING: Final = f"{DOMAIN}_following"
 
 STEP_DISCOVERY_SCHEMA = probatio.Schema(
     {
@@ -169,6 +175,65 @@ STEP_CAMERA_SCHEMA = probatio.Schema(
 )
 
 
+@callback
+def _async_follow(hass: HomeAssistant, entry: ConfigEntry, console: Console) -> None:
+    """Move an entry to the console's new address, if it really moved.
+
+    A console has an address in every VLAN, so the configured one is only
+    replaced once Access no longer answers there. Host names stay: DNS follows
+    the console by itself.
+    """
+    old = entry.data[CONF_HOST]
+    if old == console.host or entry.data[CONF_PORT] != DEFAULT_PORT:
+        return
+    try:
+        ip_address(old)
+    except ValueError:
+        return
+    following: set[tuple[str, str]] = hass.data.setdefault(_FOLLOWING, set())
+    move = entry.entry_id, console.host
+    if move in following:
+        return
+    following.add(move)
+
+    async def follow() -> None:
+        try:
+            await _async_follow_if_silent(hass, entry, console)
+        finally:
+            following.discard(move)
+
+    hass.async_create_background_task(follow(), "unifi_access_intercom new address")
+
+
+async def _async_follow_if_silent(
+    hass: HomeAssistant, entry: ConfigEntry, console: Console
+) -> None:
+    """Wait until the console is gone from its old address for good.
+
+    Whoever is in the network can say to be the console, and the token opens the
+    Door. While the console restarts, nobody would contradict.
+    """
+    old = entry.data[CONF_HOST]
+    for _ in range(SILENT_CHECKS):
+        if await async_has_access(hass, old):
+            return
+        await asyncio.sleep(SILENT_GAP_S)
+    now = await async_console_at(hass, console.host)
+    if (
+        now is None
+        or now.mac != console.mac
+        or entry.data[CONF_HOST] != old
+        or hass.config_entries.async_get_entry(entry.entry_id) is None
+    ):
+        return
+    data = {**entry.data, CONF_HOST: console.host}
+    if (stream := entry.data.get(CONF_RTSPS_URL)) and URL(stream).host == old:
+        data[CONF_RTSPS_URL] = str(URL(stream).with_host(console.host))
+    _LOGGER.info("UniFi Access moved from %s to %s", old, console.host)
+    hass.config_entries.async_update_entry(entry, data=data)
+    hass.config_entries.async_schedule_reload(entry.entry_id)
+
+
 class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     """Set up one config entry per Access controller."""
 
@@ -235,29 +300,6 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                 return entry
         return None
 
-    async def _async_follow(self, entry: ConfigEntry, console: Console) -> None:
-        """Move an entry to the console's new address.
-
-        A console has an address in every VLAN, so the configured one is only
-        replaced once Access no longer answers there. Host names stay: DNS
-        follows the console by itself.
-        """
-        old = entry.data[CONF_HOST]
-        if old == console.host or entry.data[CONF_PORT] != DEFAULT_PORT:
-            return
-        try:
-            ip_address(old)
-        except ValueError:
-            return
-        if await async_has_access(self.hass, old):
-            return
-        data = {**entry.data, CONF_HOST: console.host}
-        if (stream := entry.data.get(CONF_RTSPS_URL)) and URL(stream).host == old:
-            data[CONF_RTSPS_URL] = str(URL(stream).with_host(console.host))
-        _LOGGER.info("UniFi Access moved from %s to %s", old, console.host)
-        self.hass.config_entries.async_update_entry(entry, data=data)
-        self.hass.config_entries.async_schedule_reload(entry.entry_id)
-
     async def async_step_ssdp(
         self, discovery_info: SsdpServiceInfo
     ) -> ConfigFlowResult:
@@ -285,7 +327,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         if console is None:
             return self.async_abort(reason="no_access")
         if entry := await self._async_known_entry(console):
-            await self._async_follow(entry, console)
+            _async_follow(self.hass, entry, console)
             return self.async_abort(reason="already_configured")
         await self.async_set_unique_id(console.unique_id)
         self._abort_if_unique_id_configured()
