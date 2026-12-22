@@ -610,6 +610,22 @@ async def test_night_look(
     assert "goes without the day's detail" in caplog.text
 
 
+async def test_night_look_filters_only_the_last_two_seconds(
+    make: Make, buffer: TsPrebuffer, clock: Clock, fake_ffmpeg: Path
+) -> None:
+    """The keyframe before them can be 5 s older; filtering all that takes long."""
+    buffer.feed(KEY + NEXT * 9)
+    clock.now += 3
+    buffer.feed(NEXT)
+    pictures = make(dark=lambda: True)
+    assert (await pictures.to_learn_from(960))[1]
+    assert look(calls(fake_ffmpeg)[-1]).startswith("scale=")
+    buffer.feed(NEXT * 95)  # 105 are complete, the newest still arrives
+    clock.now += 3
+    assert (await pictures.to_learn_from(960))[1]
+    assert look(calls(fake_ffmpeg)[-1]).startswith("select='gte(n,75)',scale=")
+
+
 async def test_failed_night_filter_still_leaves_a_picture(
     make: Make,
     buffer: TsPrebuffer,

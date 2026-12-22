@@ -69,6 +69,8 @@ STREAMS: Final = 3
 # The first number of what a further stream has in the accessory database, times
 # its index. All the rest together has about a hundred.
 STREAM_IID: Final = 1000
+# A controller starts a live view right after it was set up, or never.
+UNSTARTED_S: Final = 60.0
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -486,7 +488,21 @@ class IntercomDoorbell(Camera):
         is_ipv6: bool,
         controller_address: str,
     ) -> TalkbackReceiverProtocol:
-        """Receive the controller's voice on the event loop, without a thread."""
+        """Receive the controller's voice on the event loop, without a thread.
+
+        This is where HAP-python sets up a live view. It keeps those that never
+        start, each with an open port, so they are forgotten here.
+        """
+        now = self.driver.loop.time()
+        for other_id, other in list(self.sessions.items()):
+            receiver = other.get("audio_backchannel")
+            if (
+                "live" not in other
+                and isinstance(receiver, TalkbackReceiver)
+                and now - receiver.opened_at > UNSTARTED_S
+            ):
+                receiver.stop()
+                del self.sessions[other_id]
         return TalkbackReceiver(
             self.driver.loop,
             srtp_key_and_salt,
