@@ -124,7 +124,6 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.call_targets = CallTargets(
             hass, entry, lambda: self.connected and self.last_update_success
         )
-<<<<<<< HEAD
         self.rings = RingSource(
             hass,
             entry,
@@ -133,9 +132,6 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             self.call_targets,
             self.async_set_firmware,
         )
-=======
-        self.rings = RingTracker(hass, entry)
->>>>>>> origin/main
         self.lock_rules: dict[str, LockRule] = {}
         # What each Door last pushed about its lock rule.
         self._pushed_rules: dict[str, str] = {}
