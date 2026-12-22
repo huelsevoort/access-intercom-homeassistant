@@ -71,7 +71,7 @@ Check the sensors **PIN entry** and **QR code** on the Intercom's device page. T
 
 ## Open an issue
 
-Download the diagnostics from the menu of the integration and attach them to your [issue](https://github.com/huelsevoort/access-intercom-homeassistant/issues). They contain the state and counters of each part, and a journal of the last 200 events with connections, Rings, webhook, video streams, live views and recordings. A restart of Home Assistant empties the journal, so download it first.
+Download the diagnostics from the menu of the integration and attach them to your [issue](https://github.com/huelsevoort/access-intercom-homeassistant/issues). They contain the state and counters of each part, how often each kind of message came from the controller, and a journal of the last 200 events with connections, Rings, webhook, video streams, live views and recordings. A restart of Home Assistant empties the journal, so download it first.
 
 The token, the UniFi OS API key, the host, the key of the camera stream, the webhook id, the paths of the pictures, the setup codes and all names are left out. Device ids, which can be MAC addresses, are replaced by made-up ones that differ in every download. Please still look through the file before you post it. The normal Home Assistant log is not cleaned like this and can contain the address of your console.
 
