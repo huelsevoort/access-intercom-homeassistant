@@ -48,7 +48,7 @@ from .ffmpeg import (
     stop_process,
     tlv_int,
 )
-from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
+from .live import CHECK_S, LiveView, Reception, TalkbackReceiver, UdpListener
 from .night import EARLY_FAILURE_S, Making, NightView
 from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View, draw_on_jpeg
 from .prebuffer import TsPrebuffer
@@ -162,6 +162,8 @@ class DoorbellStatus:
     live_failed: int = 0
     live_abandoned: int = 0
     talkback_packets: int = 0
+    # The newest live view, open or not.
+    last_live: LiveView | None = None
     snapshots: int = 0
     snapshots_failed: int = 0
     # Answered with an older picture because the new one took too long.
@@ -419,7 +421,9 @@ class IntercomDoorbell(Camera):
         source = self._source_for(stream_config, making)
         live = LiveView(source, dict(stream_config), now, making=making)
         session_info["live"] = live
+        live.reception = Reception.of(live.config)
         live.rtcp = self._listen_rtcp(live)
+        self.status.last_live = live
         receiver = session_info.get("audio_backchannel")
         if isinstance(receiver, TalkbackReceiver):
             receiver.on_heard = lambda: self._heard(live)
@@ -519,7 +523,7 @@ class IntercomDoorbell(Camera):
             _LOGGER.warning("Live view could not start: %s", err)
             self.hooks.note("Live view could not start")
             return False
-        channel = self._channel_name(live.source)
+        channel = live.channel = self._channel_name(live.source)
         if layer is not None and live.process.stdin is not None:
             self._spawn(layer.async_feed(live.process.stdin))
             channel += " (info cards)"
@@ -538,7 +542,7 @@ class IntercomDoorbell(Camera):
             listener = UdpListener(
                 self.driver.loop,
                 str(live.config["address"]),
-                lambda _data: self._heard(live),
+                lambda data: self._reported(live, data),
                 int(live.config["v_port"]),
             )
         except OSError as err:
@@ -546,6 +550,11 @@ class IntercomDoorbell(Camera):
             return None
         listener.start()
         return listener
+
+    def _reported(self, live: LiveView, data: bytes) -> None:
+        self._heard(live)
+        if live.reception is not None:
+            live.reception.packet(data)
 
     def _heard(self, live: LiveView) -> None:
         live.heard = self.driver.loop.time()
@@ -576,7 +585,7 @@ class IntercomDoorbell(Camera):
         """
         started = self.driver.loop.time()
         assert proc.stderr is not None  # noqa: S101 - PIPE above
-        reason = await read_errors(proc.stderr)
+        reason = await read_errors(proc.stderr, live.take_pace)
         code = await proc.wait()
         if live.process is not proc:
             return  # stopped by us

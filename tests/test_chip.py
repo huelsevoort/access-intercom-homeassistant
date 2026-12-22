@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import json
 import os
 import select
 import sys
@@ -232,6 +233,31 @@ def pictures_of(flv: bytes) -> list[chip.Coded]:
     reader = chip.FlvReader()
     reader.room[: len(flv)] = flv
     return [c._replace(data=bytes(c.data)) for c in reader.feed(len(flv))]
+
+
+def test_reports_how_the_video_flows(
+    run: Any, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(chip, "PACE_S", 0)
+    assert run(video())[0] == 0
+    lines = capfd.readouterr().err.splitlines()
+    reports = [json.loads(line.removeprefix(chip.PACE)) for line in lines]
+    assert reports
+    # One less than there are pictures: these are the times between them.
+    assert sum(report["in"][0] for report in reports) == FRAMES - 1
+    assert sum(report["out"][0] for report in reports) == FRAMES - 1
+    assert sum(report["took"][0] for report in reports) == FRAMES
+    middle, most, longest = next(r["took"] for r in reports if r["took"][0])[1:]
+    assert 0 <= middle <= most <= longest
+
+
+def test_pictures_have_the_time_to_show_them() -> None:
+    flv = bytearray(video())
+    first = pictures_of(bytes(flv))[0]
+    # The same picture, to be shown 40 ms after it is decoded.
+    at = flv.index(bytes((0x17, 1, 0, 0, 0)))
+    flv[at + 2 : at + 5] = (40).to_bytes(3)
+    assert pictures_of(bytes(flv))[0].ms == first.ms + 40
 
 
 def test_starts_with_a_keyframe(kernel: FakeKernel) -> None:

@@ -25,9 +25,14 @@ from custom_components.unifi_access_intercom.hap.accessory import (
     IntercomDoorbell,
     SnapshotError,
 )
-from custom_components.unifi_access_intercom.hap.ffmpeg import Sources, live_args
+from custom_components.unifi_access_intercom.hap.ffmpeg import (
+    Sources,
+    live_args,
+    read_errors,
+)
 from custom_components.unifi_access_intercom.hap.live import (
     LiveView,
+    Reception,
     TalkbackReceiver,
     UdpListener,
 )
@@ -105,6 +110,70 @@ def open_session(
             **config,
         },
     )
+
+
+def report(*, lost: int, share: int, jitter: int) -> bytes:
+    """What a controller reports about the video, then asks for a keyframe."""
+    block = (5).to_bytes(4) + bytes([share]) + lost.to_bytes(3, signed=True)
+    block += bytes(4) + jitter.to_bytes(4) + bytes(8)
+    return (
+        b"\x81\xc9\0\x07" + bytes(4) + block + b"\x81\xce\0\x02" + bytes(4) + bytes(4)
+    )
+
+
+async def test_diagnostics_say_how_the_video_arrives(
+    doorbell: IntercomDoorbell,
+) -> None:
+    _, session, config = open_session(
+        doorbell,
+        v_srtp_key=base64.b64encode(KEY).decode(),
+        v_max_bitrate=(2000).to_bytes(2, "little"),
+    )
+    assert await doorbell.start_stream(session, config)
+    running = doorbell.status.last_live
+    assert running is session["live"]
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for data in (
+            phone.protect_rtcp(report(lost=7, share=64, jitter=2700)),
+            phone.protect_rtcp(report(lost=9, share=0, jitter=900)),
+            b"\x81\xc9 nothing one could read",
+        ):
+            sock.sendto(data, ("127.0.0.1", config["v_port"]))
+        await until(lambda: running.reception.unreadable == 1)
+    running.take_pace('{"seconds": 5.0}')
+    running.take_pace("nonsense")
+    facts = running.facts()
+    assert facts == {
+        "asked_for": "640x360@30",
+        "asked_for_kbps": 2000,
+        "channel": "low",
+        "video": "copy",
+        "restarts": 0,
+        "received": {
+            "reports": 2,
+            "unreadable": 1,
+            "packets_lost": 9,
+            "worst_loss_percent": 25,
+            "jitter_ms": 10,
+            "worst_jitter_ms": 30,
+            "keyframe_requests": 2,
+        },
+        "chip": [{"seconds": 5.0}],
+    }
+    await doorbell.stop_stream(session)
+
+
+def test_reports_that_are_cut_off() -> None:
+    reception = Reception(KEY)
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+    reception.packet(phone.protect_rtcp(b"\x81\xc9\0\x07" + bytes(12)))
+    assert reception.reports == reception.unreadable == 0
+    assert Reception.of({}) is None
 
 
 async def test_live_view_ends_once_the_iphone_is_gone(
@@ -437,3 +506,13 @@ def test_a_restarted_stream_is_not_taken_for_a_replay(
                 while sock.recv(2048):
                     pass
             sock.settimeout(10)
+
+
+async def test_reports_of_the_chip_are_no_errors() -> None:
+    stream = asyncio.StreamReader()
+    for part in (b"first\npace 1\npa", b"ce 2\nlast"):
+        stream.feed_data(part)
+    stream.feed_eof()
+    paces: list[str] = []
+    assert await read_errors(stream, paces.append) == "first | last"
+    assert paces == ["1", "2"]
