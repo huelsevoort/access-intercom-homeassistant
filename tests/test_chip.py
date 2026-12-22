@@ -99,7 +99,7 @@ def run(
 
 
 def frames(flv: bytes) -> list[tuple[int, Any]]:
-    with av.open(io.BytesIO(flv), format="flv") as container:
+    with av.open(io.BytesIO(flv), "r", format="flv") as container:
         return [
             (round(frame.time * 1000), frame.to_ndarray(format="yuv420p"))
             for frame in container.decode(video=0)

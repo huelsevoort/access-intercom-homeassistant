@@ -216,7 +216,7 @@ async def test_chip_gets_the_cards_only_when_they_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     times = iter(range(100))
-    monkeypatch.setattr(drawing.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     def cards(_at: float) -> list[Placed]:
         second = next(times)
@@ -387,15 +387,15 @@ async def test_the_chip_draws_cards_into_the_full_picture(
         assert args[:4] == ["--fps", "30", "--kbps", str(kbps)]
         assert source in args
         assert cards > 1000
-    assert not doorbell.hooks.night.active
+        assert doorbell.hooks.night
+        assert not doorbell.hooks.night.active
 
 
-@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.usefixtures("socket_enabled", "chip_log")
 @pytest.mark.parametrize("code", [0, 1])
 async def test_a_broken_chip_never_costs_the_live_view(
     doorbell: IntercomDoorbell,  # noqa: F811
     notes: list[str],  # noqa: F811
-    chip_log: Path,
     monkeypatch: pytest.MonkeyPatch,
     code: int,
 ) -> None:
@@ -406,16 +406,16 @@ async def test_a_broken_chip_never_costs_the_live_view(
     doorbell.sessions["s"] = session
     assert await doorbell.start_stream(session, LIVE_CONFIG)
     live = session["live"]
-    assert chip_log
+    assert (night := doorbell.hooks.night)
     if code:
         await until(lambda: live.restarts)
         await until(lambda: notes[-1].endswith("from the high channel"))
         assert live.making is Making.COPY
-        assert doorbell.hooks.night.paused
+        assert night.paused
         await doorbell.stop_stream(session)
     else:  # it is the camera that has nothing more to send
         await until(lambda: "s" not in doorbell.sessions)
-        assert not doorbell.hooks.night.paused
+        assert not night.paused
 
 
 async def test_by_day_only_if_wanted() -> None:
