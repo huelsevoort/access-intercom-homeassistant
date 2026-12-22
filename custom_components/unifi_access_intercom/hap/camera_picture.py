@@ -43,8 +43,8 @@ _LOGGER = logging.getLogger(__name__)
 # The Home app gives up on a picture after 5 s; answer before that, with the
 # last one if need be. The new one may take longer and is there next time.
 ANSWER_S: Final = 4.5
-# After a Ring no older picture will do. If the good one is not there by now, a
-# quick one is made next to it.
+# If there is no older picture that will do, such as after a Ring, and the good
+# one is not there by now, a quick one is made next to it.
 QUICK_AFTER_S: Final = 2.5
 FFMPEG_TIMEOUT: Final = 15.0
 # Protect answers at once or not in time for the Home app.
@@ -90,12 +90,42 @@ class Preview(NamedTuple):
 
 
 @dataclass(slots=True)
+class Durations:
+    """How long previews took, with the wait for a free place."""
+
+    count: int = 0
+    total_s: float = 0
+    longest_s: float = 0
+    longest_wait_s: float = 0
+    # The Home app did not wait for these.
+    late: int = 0
+
+    def add(self, took_s: float, waited_s: float) -> None:
+        """Note one more."""
+        self.count += 1
+        self.total_s += took_s
+        self.longest_s = max(self.longest_s, took_s)
+        self.longest_wait_s = max(self.longest_wait_s, waited_s)
+        self.late += took_s > ANSWER_S
+
+    def as_dict(self) -> dict[str, float]:
+        """Return them for diagnostics."""
+        return {
+            "count": self.count,
+            "average_s": round(self.total_s / max(1, self.count), 2),
+            "longest_s": round(self.longest_s, 2),
+            "longest_wait_s": round(self.longest_wait_s, 2),
+            "late": self.late,
+        }
+
+
+@dataclass(slots=True)
 class PictureStatus:
     """What diagnostics show about the camera's pictures."""
 
     made: int = 0
     failed: int = 0
-    # Quick ones after a Ring, because the good one took too long.
+    # Quick ones, because the good one took too long and no older one would do.
     quick: int = 0
     # Where they came from: buffer (its last keyframe, or seconds of it at
     # night), buffer_now (decoded up to now), protect, protect_small or stream.
@@ -105,6 +135,9 @@ class PictureStatus:
     # How long Protect took the last time, and why it had no picture then.
     protect_s: float | None = None
     protect_error: str | None = None
+    # Previews as the camera sees them, and those with the night look.
+    plain_previews: Durations = field(default_factory=Durations)
+    night_previews: Durations = field(default_factory=Durations)
 
     def as_dict(self) -> dict[str, object]:
         """Return them for diagnostics."""
@@ -116,6 +149,8 @@ class PictureStatus:
             "rings": self.rings,
             "protect_s": self.protect_s,
             "protect_error": self.protect_error,
+            "plain_previews": self.plain_previews.as_dict(),
+            "night_previews": self.night_previews.as_dict(),
         }
 
 
@@ -174,6 +209,7 @@ class _Making:
     """A picture on its way; ``begun`` once it has a place."""
 
     task: asyncio.Task[_Taken]
+    asked: float
     begun: float | None = None
 
 
@@ -275,8 +311,8 @@ class CameraPicture:
     async def preview(self, width: int, height: int, *, tile: bool = False) -> Preview:
         """Return what Apple Home shows for a doorbell, in time for it.
 
-        That is a new picture, else one of up to 90 s ago. After a Ring it is
-        a quick one instead, without the night look.
+        That is a new picture, else one of up to 90 s ago. If there is none,
+        or somebody rang since, it is a quick one without the night look.
 
         A ``tile`` shows only the middle of the portrait picture. Apple first
         shrinks what it gets until it fits in 640x360, which leaves 270 pixels
@@ -290,7 +326,7 @@ class CameraPicture:
         making = self._start(wish)
         tasks = {making.task}
         left = ANSWER_S
-        if older is None and self._clock() - self._rang_at < STALE_S:
+        if older is None:
             await asyncio.wait(tasks, timeout=QUICK_AFTER_S)
             left -= QUICK_AFTER_S
             # By day the quick one is no quicker, unless this one still waits.
@@ -372,7 +408,7 @@ class CameraPicture:
         ):
             return making
         self._check_running()
-        making = _Making(self._spawn(self._make(wish)))
+        making = _Making(self._spawn(self._make(wish)), self._clock())
         self._making[wish] = making
         making.task.add_done_callback(lambda task: self._done(wish, making, task))
         return making
@@ -383,6 +419,13 @@ class CameraPicture:
             del self._making[wish]
         if task.cancelled() or task.exception() is not None or making.begun is None:
             return
+        if wish.look is _Look.PREVIEW:
+            taken = task.result()
+            status = self.status
+            previews = (
+                status.night_previews if taken.filtered else status.plain_previews
+            )
+            previews.add(self._clock() - making.asked, making.begun - making.asked)
         kept = self._kept.get(wish)
         if kept is not None and kept.begun > making.begun:
             return  # one that began after a Ring was faster
@@ -415,7 +458,7 @@ class CameraPicture:
         # Runs only after ``_start`` has noted it.
         making = self._making[wish]
         if wish.look is _Look.QUICK:
-            # Somebody is at the door and the time is almost up.
+            # The time is almost up.
             making.begun = self._clock()
             return await self._make_preview(wish)
         plain = wish.look is _Look.PLAIN
