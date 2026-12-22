@@ -39,8 +39,8 @@ PREBUFFER_MS: Final = 4000
 # What a recording really goes back, at least. The hub asks for it a moment
 # after the motion was found, and motion is found a moment after it began; with
 # the advertised 4 s, clips started with the person already at the door. With
-the way to the keyframe before, it is 5 to 10 s. Not more: Scrypted, which also
-sends up to 10 s, notes that hubs hang up on too much of it at once.
+# the way to the keyframe before, it is 5 to 10 s. Not more: Scrypted, which also
+# sends up to 10 s, notes that hubs hang up on too much of it at once.
 REPLAY_S: Final = 5.0
 # Keep that plus a GOP and a bit (the Intercom: ~5 s, irregular).
 KEEP_S: Final = REPLAY_S + 7
