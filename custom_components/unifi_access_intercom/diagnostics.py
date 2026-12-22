@@ -105,7 +105,10 @@ async def async_get_config_entry_diagnostics(
     """Return what helps debugging without anything secret or personal."""
     coordinator = entry.runtime_data
     topology = coordinator.data
-    webhook, fallback = coordinator.webhook, coordinator.fallback
+    rings = coordinator.rings.as_diagnostics()
+    if error := rings["webhook_error"]:
+        # Library errors can quote the controller's address.
+        rings["webhook_error"] = redact(error).replace(entry.data[CONF_HOST], REDACTED)
     pseudo = _Pseudonyms()
     state = {
         "topology": {
@@ -132,22 +135,7 @@ async def async_get_config_entry_diagnostics(
         "token_rejections": coordinator.token_rejections,
         "last_update_success": coordinator.last_update_success,
         "traffic": _plain(coordinator.traffic()),
-        "rings": {
-            # Library errors can quote the controller's address.
-            "webhook_error": (
-                redact(webhook.error).replace(entry.data[CONF_HOST], REDACTED)
-                if webhook and webhook.error
-                else None
-            ),
-            "webhook_confirmed": bool(fallback and fallback.confirmed),
-            "webhook_deliveries": webhook.deliveries if webhook else 0,
-            "webhook_events": dict(sorted(webhook.events.items())) if webhook else {},
-            "webhook_rejected": webhook.rejected if webhook else 0,
-            "webhook_last_delivery": _plain(webhook.last_delivery if webhook else None),
-            "log_fallback_polling": bool(fallback and fallback.active),
-            "log_reads": fallback.polls if fallback else 0,
-            "log_read_failures": fallback.failures if fallback else 0,
-        },
+        "rings": _plain(rings),
         "lock_rules": {
             pseudo(door_id): _record(rule)
             for door_id, rule in coordinator.lock_rules.items()

@@ -28,13 +28,11 @@ from unifi_access_intercom import (
     AccessMethods,
     DeviceKind,
     DeviceUpdate,
-    DoorbellIncoming,
     EmergencyStatus,
     EventStream,
     LocationUpdate,
     LockRule,
     LogAdded,
-    LogRing,
     SettingUpdate,
     Topology,
     UnifiAccessAuthenticationError,
@@ -46,12 +44,10 @@ from unifi_access_intercom import (
 from .call_targets import CallTargets
 from .const import DOMAIN
 from .journal import async_get_journal
-from .rings import RingEvent, RingEventType, RingTracker
+from .ring_source import RingSource
 
 if TYPE_CHECKING:
-    from .fallback import RingFallback
     from .homekit import HomeKitDoorbells
-    from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -128,14 +124,19 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.call_targets = CallTargets(
             hass, entry, lambda: self.connected and self.last_update_success
         )
-        self.rings = RingTracker(hass, entry)
+        self.rings = RingSource(
+            hass,
+            entry,
+            client,
+            self.journal,
+            self.call_targets,
+            self.async_set_firmware,
+        )
         self.lock_rules: dict[str, LockRule] = {}
         # What each Door last pushed about its lock rule.
         self._pushed_rules: dict[str, str] = {}
         self.emergency: EmergencyStatus | None = None
         self.access_methods: dict[str, AccessMethods] = {}
-        self.webhook: RingWebhook | None = None
-        self.fallback: RingFallback | None = None
         self.homekit: HomeKitDoorbells | None = None
         self.site_intercom_id: str | None = None
         # Firmware by device id, from the log at setup and then from events.
@@ -203,8 +204,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             except UnifiAccessError as err:
                 _LOGGER.debug("Hourly read failed: %s", err)
                 self.journal.add("connection", "the hourly read failed")
-        if self.webhook is not None:
-            await self.webhook.async_ensure()
+        await self.rings.async_check()
 
     # ------------------------------------------------------- token checks ---
 
@@ -348,64 +348,6 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             # Listeners include the device sync, which writes sw_version.
             self.async_update_listeners()
 
-    @callback
-    def async_handle_ring_start(self, ring: DoorbellIncoming, at: datetime) -> None:
-        """Fire a Ring from the webhook and learn the Call target's name.
-
-        ``at`` is the controller's time of the delivery.
-        """
-        if ring.request_id is None:
-            return
-        if ring.call_target_id and ring.call_target_name:
-            self.call_targets.async_learn_from_ring(
-                ring.call_target_id, ring.call_target_name
-            )
-        known = self.call_targets.get(ring.call_target_id or "")
-        if self.rings.async_ring(
-            RingEvent(
-                type=RingEventType.RING,
-                intercom_id=ring.device_id or (known.intercom_id if known else None),
-                request_id=ring.request_id,
-                call_target_id=ring.call_target_id,
-                call_target_name=known.name if known else ring.call_target_name,
-                capture_path=ring.capture_path,
-            ),
-            at,
-        ):
-            self.journal.add("ring", "rang (webhook)")
-
-    @callback
-    def async_handle_log_ring(
-        self, ring: LogRing, *, max_age: timedelta | None = None
-    ) -> bool:
-        """Fire a Ring found in the log; return whether the webhook missed it.
-
-        One older than ``max_age`` is only noted: the visitor is gone.
-        """
-        if ring.call_target_id and ring.call_target_name:
-            self.call_targets.async_learn_from_ring(
-                ring.call_target_id, ring.call_target_name
-            )
-        known = self.call_targets.get(ring.call_target_id or "")
-        event = RingEvent(
-            type=RingEventType.RING,
-            intercom_id=ring.intercom_id or (known.intercom_id if known else None),
-            request_id=ring.log_id,
-            call_target_id=ring.call_target_id,
-            call_target_name=known.name if known else ring.call_target_name,
-            capture_path=None,
-        )
-        now = dt_util.utcnow()
-        at = ring.published or now
-        if self.rings.is_known(event, at):
-            return False
-        age = f"{(now - at).total_seconds():.0f} s"
-        if max_age is not None and now - at > max_age:
-            self.journal.add("ring", f"found in the log after {age}, too late to ring")
-            return True
-        self.journal.add("ring", f"rang (log, after {age})")
-        return self.rings.async_ring(event, at)
-
     def traffic(self) -> dict[str, Any]:
         """Return how requests and the event stream went, for diagnostics."""
         stream = self._stream
@@ -468,8 +410,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 async_dispatcher_send(
                     self.hass, access_signal(self.config_entry), event.access
                 )
-            elif event.maybe_missed_ring and self.fallback is not None:
-                self.fallback.async_ring_missed()
+            elif event.maybe_missed_ring:
+                self.rings.async_ring_missed()
 
     @callback
     def _handle_setting_update(self, event: SettingUpdate) -> None:
@@ -593,10 +535,9 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.config_entry.async_create_background_task(
             self.hass, self.async_refresh(), "unifi_access_intercom resync"
         )
-        if self.webhook is not None:
-            self.config_entry.async_create_background_task(
-                self.hass, self.webhook.async_ensure(), "unifi_access_intercom webhook"
-            )
+        self.config_entry.async_create_background_task(
+            self.hass, self.rings.async_check(), "unifi_access_intercom webhook"
+        )
 
     @callback
     def async_cancel_grace(self) -> None:
