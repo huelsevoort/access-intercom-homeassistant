@@ -142,6 +142,18 @@ async def test_a_live_view_that_ends_by_itself_frees_the_stream(
     assert doorbell.status.live.failed == 1
 
 
+async def test_a_new_session_with_the_same_id_survives_the_end_of_the_old(
+    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rtp")
+    session_id, session, config = open_session(doorbell)
+    assert await doorbell.start_stream(session, config)
+    renewed = doorbell.sessions[session_id] = {"id": session_id, "stream_idx": 0}
+    await until(lambda: doorbell.status.live.failed)
+    await asyncio.sleep(0.1)
+    assert doorbell.sessions[session_id] is renewed
+
+
 async def test_a_live_view_that_cannot_start_leaves_nothing_behind(
     doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
 ) -> None:

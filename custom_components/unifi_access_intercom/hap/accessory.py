@@ -367,12 +367,11 @@ class IntercomDoorbell(Camera):
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
         """Start a live view; it runs itself from here on."""
-        session_id = session_info["id"]
         receiver = session_info.get("audio_backchannel")
         live = LiveView(
             self._live,
             stream_config,
-            lambda: self._live_ended(session_id),
+            lambda: self._live_ended(session_info),
             receiver if isinstance(receiver, TalkbackReceiver) else None,
         )
         session_info["live"] = live
@@ -406,10 +405,12 @@ class IntercomDoorbell(Camera):
         if live is not None:
             await live.stop()
 
-    def _live_ended(self, session_id: UUID) -> None:
+    def _live_ended(self, session_info: dict[str, Any]) -> None:
         """Let the controller open a new live view after one ended by itself."""
-        session_info = self.sessions.pop(session_id, None)
-        if session_info is not None:
+        session_id = session_info["id"]
+        # The controller may have set up a new one with the same id meanwhile.
+        if self.sessions.get(session_id) is session_info:
+            del self.sessions[session_id]
             self.set_streaming_available(session_info["stream_idx"])
 
     @override
