@@ -25,6 +25,7 @@ from typing import Any, Final, NamedTuple
 from .crop import Crop, crop_jpeg, cut_middle
 from .ffmpeg import (
     JPEG_INPUT,
+    NIGHT_FPS,
     TS_INPUT,
     Sources,
     input_args,
@@ -61,8 +62,10 @@ SHARP: Final = 2
 # Width to height of the Intercom's portrait picture.
 CAMERA_ASPECT: Final = 3 / 4
 CAMERA_HEIGHT: Final = 1600
-# A night picture averages at least this much of the video buffer.
+# A night picture averages at least this much of the video buffer. More makes it
+# no cleaner, only slower: what comes from the keyframe before is passed over.
 NIGHT_S: Final = 2.0
+NIGHT_PICTURES: Final = round(NIGHT_S * NIGHT_FPS)
 # Buffered video that is decoded up to now starts at a keyframe this old, so
 # that the keyframe is complete.
 NEWEST_S: Final = 0.5
@@ -567,7 +570,13 @@ class CameraPicture:
         needed = min(CAMERA_HEIGHT, round(height / crop.height)) if crop else height
         night = night and self._dark()
         if night and (data := self._recent(NIGHT_S)):
-            args = night_snapshot_args(list(TS_INPUT), needed, frames=True, look=look)
+            args = night_snapshot_args(
+                list(TS_INPUT),
+                needed,
+                frames=True,
+                skip=max(0, pictures_in(data) - NIGHT_PICTURES),
+                look=look,
+            )
             try:
                 return _Taken(await self._run(args, data), "buffer", filtered=True)
             except PictureError as err:

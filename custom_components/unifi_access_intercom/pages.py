@@ -3,7 +3,8 @@
 Home Assistant's forms cannot show a picture to arrange things on. So the
 options flow links to such a page and waits. The page saves the choice
 itself, so it counts even if the dialog missed it (a phone suspends the app
-behind the browser). A random token that ends with the flow protects it.
+behind the browser). A random token that ends with the flow, or after
+``LIFETIME``, protects it.
 
 An external step would open the page by itself, but the options dialog of
 Home Assistant shows those empty (2026.10).
@@ -17,6 +18,7 @@ import logging
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -31,6 +33,7 @@ from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .entity import site_intercom
@@ -43,20 +46,20 @@ _LOGGER = logging.getLogger(__name__)
 
 PAGE_URL: Final = "/api/unifi_access_intercom/{page}/{token}"
 IMAGE_TIMEOUT: Final = 20.0
+# Home Assistant keeps a flow whose dialog just vanished (a closed tab, a phone
+# that sleeps) until it restarts. Its page must not work for that long.
+LIFETIME: Final = timedelta(hours=2)
 _SESSIONS: Final = f"{DOMAIN}_pages"
 HEADERS: Final = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
-_PAGE_HEADERS: Final = {
-    **HEADERS,
-    "Content-Security-Policy": (
-        "default-src 'none'; img-src 'self' blob:; connect-src 'self'; "
-        "style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    ),
-}
+_POLICY: Final = (
+    "default-src 'none'; img-src 'self' blob:; connect-src 'self'; "
+    "style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +72,7 @@ class PageSession:
     options: Mapping[str, object] = field(default_factory=dict)
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     saved: asyncio.Event = field(default_factory=asyncio.Event)
+    opened: datetime = field(default_factory=dt_util.utcnow)
 
     @property
     def url(self) -> str:
@@ -110,12 +114,19 @@ def async_save(
 
 
 async def async_page(hass: HomeAssistant, file: Path, state: object) -> web.Response:
-    """Return a page with its state filled in."""
+    """Return a page with its state filled in.
+
+    The page runs in Home Assistant's own origin, next to the owner's login. So a
+    name in the state must not end the script, and no other script may run.
+    """
     page = await hass.async_add_executor_job(file.read_text, "utf-8")
+    nonce = secrets.token_urlsafe(16)
+    page = page.replace("<script>", f'<script nonce="{nonce}">')
+    script_safe = json.dumps(state).replace("<", r"\u003c")
     return web.Response(
-        text=page.replace("/*STATE*/ null", json.dumps(state)),
+        text=page.replace("/*STATE*/ null", script_safe),
         content_type="text/html",
-        headers=_PAGE_HEADERS,
+        headers={**HEADERS, "Content-Security-Policy": _POLICY.format(nonce=nonce)},
     )
 
 
@@ -144,7 +155,7 @@ async def async_full_image(
 
 
 class PageView(HomeAssistantView):
-    """Something that only an open session may see."""
+    """Something that only an open session may see, and not forever."""
 
     # A browser window carries no login; the token protects it.
     requires_auth = False
@@ -153,7 +164,11 @@ class PageView(HomeAssistantView):
     def session(self, request: web.Request, token: str) -> PageSession:
         """Return the session of this page; 404 if there is none."""
         session = _sessions(request.app[KEY_HASS]).get(token)
-        if session is None or session.page != self.page:
+        if (
+            session is None
+            or session.page != self.page
+            or dt_util.utcnow() - session.opened > LIFETIME
+        ):
             raise web.HTTPNotFound
         return session
 

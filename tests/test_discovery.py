@@ -23,7 +23,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from unifi_access_intercom import UnifiAccessAuthenticationError
 from unifi_discovery import AIOUnifiScanner
 
-from custom_components.unifi_access_intercom import discovery
+from custom_components.unifi_access_intercom import config_flow, discovery
 from custom_components.unifi_access_intercom.const import DOMAIN
 from custom_components.unifi_access_intercom.discovery import Console
 
@@ -323,12 +323,56 @@ async def test_entry_follows_the_console_to_a_new_address(
     entry = _entry(rtsps_url=RTSPS_URL.replace("192.0.2.1:", f"{HOST}:"))
     entry.add_to_hass(hass)
     network.add(NEW_HOST, MAC)
-    with patch.object(hass.config_entries, "async_schedule_reload") as reload:
+    with (
+        patch.object(config_flow, "SILENT_GAP_S", 0),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
         result = await _dhcp(hass, NEW_HOST)
+        # A second device gives the console away at the same time.
+        await _dhcp(hass, NEW_HOST)
+        await hass.async_block_till_done(wait_background_tasks=True)
     assert result["reason"] == "already_configured"
     assert entry.data["host"] == NEW_HOST
     assert entry.data["rtsps_url"] == f"rtsps://{NEW_HOST}:7441/streamkey0000000"
     reload.assert_called_once_with(entry.entry_id)
+
+
+@pytest.mark.parametrize("change", ["restarted", "gone", "other", "removed"])
+async def test_the_token_goes_to_no_other_address_too_soon(
+    hass: HomeAssistant, network: FakeNetwork, change: str
+) -> None:
+    """Anybody in the network can say to be the console while that restarts."""
+    entry = _entry()
+    entry.add_to_hass(hass)
+    network.add(NEW_HOST, MAC)
+    asked = 0
+
+    async def has_access(_hass: HomeAssistant, host: str) -> bool:
+        nonlocal asked
+        assert host == entry.data["host"] == HOST
+        asked += 1
+        if asked == 5:
+            match change:
+                case "restarted":
+                    network.add(HOST, MAC)
+                case "gone":
+                    del network.consoles[NEW_HOST]
+                case "other":
+                    network.add(NEW_HOST, "02:00:00:00:00:02")
+                case "removed":
+                    await hass.config_entries.async_remove(entry.entry_id)
+        return host in network.consoles
+
+    with (
+        patch.object(config_flow, "SILENT_GAP_S", 0),
+        patch.object(config_flow, "async_has_access", has_access),
+        patch.object(hass.config_entries, "async_schedule_reload") as reload,
+    ):
+        await _dhcp(hass, NEW_HOST)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.data["host"] == HOST
+    reload.assert_not_called()
+    assert asked == (5 if change == "restarted" else config_flow.SILENT_CHECKS)
 
 
 @pytest.mark.parametrize(

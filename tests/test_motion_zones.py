@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -329,6 +330,35 @@ async def test_page_saves_zones_and_turns_detection_on(
     assert entry.options == {CONF_MOTION_DETECTION: True}
     await hass.async_block_till_done()
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_zone_name_cannot_become_part_of_the_page(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    mock_stream: StreamList,
+    hass_client_no_auth: ClientSessionGenerator,
+) -> None:
+    name = "</script><script>alert(1)</script>"
+    entry = await setup_entry(
+        hass, {CONF_MOTION_SETUP: {"zones": [zone("include", LEFT, name)]}}
+    )
+    web = await hass_client_no_auth()
+    policies = set()
+    for _ in range(2):
+        _, url = await open_zones(hass, entry)
+        page = await web.get(url)
+        text = await page.text()
+        assert text.count("<script") == text.count("</script>") == 1
+        state = re.search(r"const state = (.*);\n", text)
+        assert state is not None
+        assert json.loads(state[1])["setup"]["zones"][0]["name"] == name
+        # Only the page's own script may run, and nobody can guess its mark.
+        nonce = re.search(r'<script nonce="([^"]{20,})">', text)
+        assert nonce is not None
+        policy = page.headers["Content-Security-Policy"]
+        assert f"script-src 'nonce-{nonce[1]}';" in policy
+        policies.add(policy)
+    assert len(policies) == 2
 
 
 async def test_page_needs_a_loaded_entry(

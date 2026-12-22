@@ -314,17 +314,24 @@ def encoded_video_args(  # noqa: PLR0913
 
 
 def night_snapshot_args(
-    input_: list[str], height: int, *, frames: bool, look: Look = NEUTRAL
+    input_: list[str],
+    height: int,
+    *,
+    frames: bool,
+    skip: int = 0,
+    look: Look = NEUTRAL,
 ) -> list[str]:
     """Make filtered JPEGs of the requested height; the last one counts.
 
     With ``frames`` the input is the last seconds of the stream, and each
     picture is cleaner than the one before it; else it is a single picture.
+    The first ``skip`` of them are passed over.
     """
     filters = night_look(look, still=not frames)
+    first = f"select='gte(n,{skip})'," if skip else ""
     return [
         *("-hide_banner", "-loglevel", "error", *input_, "-an"),
-        *("-vf", f"scale=-2:{min(height, NIGHT_HEIGHT)},{filters}"),
+        *("-vf", f"{first}scale=-2:{min(height, NIGHT_HEIGHT)},{filters}"),
         *("-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "-"),
     ]
 

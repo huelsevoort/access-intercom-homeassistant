@@ -7,10 +7,12 @@ import json
 import re
 import shutil
 import subprocess
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.camera import async_get_image
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -31,6 +33,7 @@ from custom_components.unifi_access_intercom.const import (
 from custom_components.unifi_access_intercom.hap import ffmpeg
 from custom_components.unifi_access_intercom.hap.camera_picture import PictureError
 from custom_components.unifi_access_intercom.hap.crop import Crop
+from custom_components.unifi_access_intercom.pages import LIFETIME
 
 from .conftest import RTSPS_URL, USER_INPUT
 from .test_hap import HIGH, calls, fake_ffmpeg  # noqa: F401 - fixture
@@ -220,6 +223,25 @@ async def test_page_ends_with_its_dialog(
     assert (await web.get(url)).status == 200
     hass.config_entries.options.async_abort(flow_id)
     assert (await web.get(url)).status == 404
+    assert (await web.post(url, json={"crop": CROP})).status == 404
+    assert CONF_PREVIEW_CROP not in entry.options
+
+
+async def test_a_forgotten_page_expires(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    hass_client_no_auth: ClientSessionGenerator,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Home Assistant keeps a flow whose dialog just vanished, until it restarts."""
+    entry = await setup_entry(hass)
+    _, url = await open_page(hass, entry)
+    web = await hass_client_no_auth()
+    freezer.tick(LIFETIME - timedelta(seconds=1))
+    assert (await web.get(url)).status == 200
+    freezer.tick(2)
+    assert (await web.get(url)).status == 404
+    assert (await web.get(f"{url}/image")).status == 404
     assert (await web.post(url, json={"crop": CROP})).status == 404
     assert CONF_PREVIEW_CROP not in entry.options
 
