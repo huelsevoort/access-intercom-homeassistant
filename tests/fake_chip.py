@@ -229,7 +229,7 @@ class Toner:
         self.name = "toner"
         self.fd = os.open(os.devnull, os.O_RDWR)
         self.size = 0
-        self.line = self.height = 0
+        self.width = self.line = self.height = 0
         self.memories: list[Any] = []
         self.queued: deque[Any] = deque()
         self.done: deque[int] = deque()
@@ -246,7 +246,7 @@ class Toner:
 
     def set_format(self, fmt: chip.FlatFormat) -> None:
         fmt.width += self.kernel.odd
-        self.line, self.height = fmt.line, fmt.height
+        self.width, self.line, self.height = fmt.width, fmt.line, fmt.height
         self.size = fmt.size = fmt.line * fmt.height * 3 // 2
 
     def request(self, request: chip.Request) -> None:
@@ -320,7 +320,10 @@ class FakeKernel:
         self.broken: int | None = None
 
     def tone(self) -> None:
-        """Do what was measured on a Pi 4: matrix, rounded down, then curve."""
+        """Do what was measured on a Pi 4: matrix, rounded down, then curve.
+
+        Before that, the picture gets the size of the result.
+        """
         raw, toned = self.toner_in, self.toner_out
         while raw.on and toned.on and raw.queued and toned.queued:
             source, place = raw.queued.popleft()
@@ -334,10 +337,20 @@ class FakeKernel:
                     strict=True,
                 )
             ):
+                rows, columns = (
+                    np.arange(there) * here // there
+                    for here, there in (
+                        (raw.height, toned.height),
+                        (raw.width, toned.width),
+                    )
+                )
+                if row:
+                    rows, columns = rows[::2] // 2, columns[::2] // 2
+                old = old[rows[:, None], columns]  # noqa: PLW2901
                 share = matrix[1 + row * 8] / matrix[2 + row * 8]
                 moved = np.floor(old * share * 8 + matrix[19 + row] / 32).clip(0, 255)
                 bent = np.interp(moved * 257, curve[1:34], curve[34:]) / 257
-                new[:] = bent.astype(np.uint8)
+                new[:, : bent.shape[1]] = bent.astype(np.uint8)
             raw.done.append(source)
             toned.done.append(target)
 

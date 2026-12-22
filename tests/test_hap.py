@@ -37,6 +37,7 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     input_args,
     live_args,
     night_look,
+    prebuffer_args,
     recording_args,
     snapshot_args,
     tlv_int,
@@ -500,9 +501,9 @@ def test_pipe_keeps_its_size_where_it_cannot_grow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read, write = os.pipe()
-    assert pull._enlarge(read) == pull.PIPE_SIZE
+    assert pull.enlarge(read) == pull.PIPE_SIZE
     monkeypatch.setattr(pull, "PIPE_SIZE", -1)
-    assert pull._enlarge(read) == pull.DEFAULT_PIPE_SIZE
+    assert pull.enlarge(read) == pull.DEFAULT_PIPE_SIZE
     os.close(read)
     os.close(write)
 
@@ -547,6 +548,73 @@ def test_prebuffer_replays_from_the_last_keyframe_before_the_window() -> None:
     buffer.unsubscribe(replay)
     buffer.unsubscribe(replay)
     assert buffer.size == 9 * 188
+
+
+async def test_a_live_view_starts_from_the_newest_keyframe() -> None:
+    clock = Clock()
+    buffer = TsPrebuffer(HIGH, keep_s=12, clock=clock)
+    buffer.feed(PAT + PMT + NEXT)
+    assert not buffer.flowing  # without a keyframe there is nothing to see
+    buffer.feed(KEY + SOUND + NEXT)
+    clock.now += 1
+    buffer.feed(NEXT + KEY + MORE)
+    assert buffer.flowing
+    clock.now += 3
+    assert not buffer.flowing
+
+    reader, writer = os.pipe()
+    pouring = asyncio.create_task(buffer.pour(os.fdopen(writer, "wb", 0)))
+    await until(lambda: buffer.pull.watched)
+    buffer.feed(NEXT + SOUND)
+    expected = PAT + PMT + KEY + MORE + NEXT + SOUND
+    await asyncio.sleep(0.05)
+    assert os.read(reader, 1 << 20) == expected
+    # The reader has seen enough: with the next block it ends.
+    os.close(reader)
+    buffer.feed(NEXT)
+    await asyncio.wait_for(pouring, 5)
+    assert not buffer.pull.watched
+    assert not buffer._replays
+
+    # It also ends with the buffer, and with more on its way than a pipe holds.
+    buffer.feed(KEY + MORE * 20_000)
+    for ends in (True, False):
+        reader, writer = os.pipe()
+        pouring = asyncio.create_task(buffer.pour(os.fdopen(writer, "wb", 0)))
+        await until(lambda: buffer.pull.watched)
+        if ends:
+            os.close(reader)
+        else:
+            await buffer.stop()
+            await asyncio.to_thread(_drain, reader)
+        await asyncio.wait_for(pouring, 5)
+        assert not buffer.pull.watched
+
+
+def _drain(pipe: int) -> None:
+    while os.read(pipe, 1 << 20):
+        pass
+    os.close(pipe)
+
+
+@pytest.mark.usefixtures("fake_ffmpeg")
+async def test_a_watched_stream_is_read_more_often(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    real = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        pauses.append(delay)
+        await real(0.001)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    stream = Pull("Test", lambda: prebuffer_args(HIGH), lambda _: None)
+    stream.start()
+    await until(lambda: pull.POLL_S in pauses)
+    stream.watched = 1
+    await until(lambda: pull.WATCHED_POLL_S in pauses)
+    await stream.stop()
 
 
 def test_prebuffer_takes_blocks_cut_anywhere() -> None:

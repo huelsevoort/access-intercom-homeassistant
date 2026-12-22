@@ -64,6 +64,15 @@ Apple Home says how large a picture it wants, and the live view follows that. Th
 
 The night picture never gets larger than 960x1280, because the processor filters it. **Download diagnostics** shows under `last_live` what the newest live view was taken for (`connection`, `other_network`, `audio_packet_ms`) and which `channel` it got.
 
+### Fast start
+
+The Intercom sends a complete picture only about every five seconds, and in between only what changed. A new viewer cannot show anything until the next complete one arrives. If the Raspberry Pi's video chip makes the live view, for [info cards](#info-cards) or [picture settings](#picture-settings) by day, it does not have to wait:
+
+- While HomeKit recording is on, Home Assistant keeps the last seconds of the High channel in memory. The live view starts with the last complete picture from there. That picture can be a few seconds old, so the video runs in fast motion until it is live, for about two seconds at most. The sound begins once the connection to the Intercom is up.
+- The video starts with 2 Mbit/s, or 1 Mbit/s when away, so that the first picture gets through quickly. It then doubles every second until the picture is as sharp as it gets. If the iPhone reports lost packets, the bitrate goes down and is then raised only slowly.
+
+The night picture and the copied video without cards still wait for the next complete picture. **Download diagnostics** shows under `last_live` whether a live view started this way (`from_buffer`), after how many seconds the first picture was sent and the video was live (`seconds_until`), and the bitrate it has now (`kbps`).
+
 ### Recording
 
 The doorbell supports HomeKit Secure Video. A recording begins about 5 to 10 seconds before the event and ends after 3 minutes at the latest. The Home hub examines the video and keeps only clips in which it sees motion, so a Ring with nobody in the picture leaves no clip.

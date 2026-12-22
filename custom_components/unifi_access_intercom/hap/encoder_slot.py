@@ -77,7 +77,9 @@ class EncoderSlot:
         # all the work for info cards; False until the probes say so.
         self.hardware = False
         self.chip = False
-        # Whether the chip can also give the video a look.
+        # Whether its picture processor works, which makes pictures smaller. And
+        # whether that also gives the video a look, as the owner wants it.
+        self.scales = False
         self.tones = False
         self._probed = asyncio.Event()
         self._probed.set()  # unless a probe runs
@@ -107,8 +109,10 @@ class EncoderSlot:
             self.hardware = bool(encoded)
             # They write nothing themselves, and end with an error if the chip
             # did not do its part.
-            self.tones = self._look and await self._chip_does(PROBE_LOOK)
-            self.chip = self.tones or (self._always and await self._chip_does(NEUTRAL))
+            if self._look or self._always:
+                self.scales = await self._chip_does(PROBE_LOOK)
+            self.tones = self._look and self.scales
+            self.chip = self.scales or (self._always and await self._chip_does(NEUTRAL))
         finally:
             self._probed.set()
         _LOGGER.debug(

@@ -13,14 +13,18 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import IO, Any, Final, NamedTuple
 
-from .chip import KEYFRAME_MESSAGE
+from .bandwidth import Bandwidth
+from .chip import KEYFRAME_MESSAGE, bitrate_message
 from .encoder_slot import EARLY_FAILURE_S, EncoderSlot, Making
 from .ffmpeg import (
+    CHIP_FIRST_KBPS,
+    CHIP_FIRST_KBPS_AWAY,
     CHIP_FPS,
     DAY_FPS,
     HEIGHTS,
@@ -29,6 +33,7 @@ from .ffmpeg import (
     NIGHT_HIGH_HEIGHT,
     Sources,
     chip_command,
+    chip_kbps,
     encoded_video_args,
     live_args,
     read_errors,
@@ -38,6 +43,7 @@ from .ffmpeg import (
 from .live import Reception, TalkbackReceiver, UdpListener
 from .look import NEUTRAL, Look
 from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
+from .prebuffer import TsPrebuffer
 from .quality import AS_ASKED, Connection, LiveQuality, packet_ms
 from .talkback import SessionOpener, TalkbackForwarder
 
@@ -55,6 +61,8 @@ CHECK_S: Final = 10.0
 PACES: Final = 12
 # A keyframe is large: not more of them than this, however often one is wanted.
 REFRESH_S: Final = 0.5
+# How often the bitrate follows how the video arrives.
+ADAPT_S: Final = 1.0
 
 
 @dataclass(slots=True)
@@ -83,6 +91,8 @@ class LiveShared:
     sources: Callable[[], Sources]
     # Shared with the other doorbells too; this one never encodes.
     encoder: EncoderSlot = field(default_factory=lambda: EncoderSlot(lambda: False))
+    # The last seconds of the high channel, while recording is on.
+    buffer: TsPrebuffer | None = None
     gain_db: Callable[[], float] = lambda: 12.0
     cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
         lambda _view, _time, _facts: ()
@@ -94,6 +104,17 @@ class LiveShared:
     note: Callable[[str], None] = lambda _text: None
     ffmpeg: str = "ffmpeg"
     counters: LiveCounters = field(default_factory=LiveCounters)
+
+
+class Launch(NamedTuple):
+    """How the video of a live view is started."""
+
+    # Program and arguments.
+    command: list[str]
+    # The info cards.
+    layer: LiveLayer | None
+    # A pipe for what the video buffer has, and who reads it.
+    pipe: tuple[int, IO[bytes]] | None = None
 
 
 class LiveView:
@@ -126,6 +147,11 @@ class LiveView:
         self._channel = ""
         self._reception = Reception.of(self._config)
         self._pace: deque[object] = deque(maxlen=PACES)
+        self._bandwidth: Bandwidth | None = None
+        # When the first picture was sent and when the video was the one of now,
+        # in seconds since the controller asked for it.
+        self._moments: dict[str, float] = {}
+        self._from_buffer = False
         self._process: asyncio.subprocess.Process | None = None
         self._restarts = 0
         self._started = self._loop.time()
@@ -135,6 +161,7 @@ class LiveView:
         self._refreshed = 0
         self._rtcp: UdpListener | None = None
         self._timer: asyncio.TimerHandle | None = None
+        self._adapting: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._stopped = False
         self._stopping = asyncio.Lock()
@@ -214,8 +241,17 @@ class LiveView:
             "restarts": self._restarts,
             "received": self._reception.facts() if self._reception else None,
             "keyframes_on_request": self._refreshed,
+            "from_buffer": self._from_buffer,
+            "seconds_until": self._moments,
+            "kbps": self._kbps(),
             "chip": list(self._pace),
         }
+
+    def _kbps(self) -> int | None:
+        """Return what the chip sends now; of the camera's own video nobody knows."""
+        if self._making is not Making.CHIP or self._bandwidth is None:
+            return None
+        return self._bandwidth.kbps
 
     def _asked_for(self) -> str:
         config = self._config
@@ -251,9 +287,9 @@ class LiveView:
 
     # --------------------------------------------------------------- ffmpeg ---
 
-    async def _command(self) -> tuple[list[str], LiveLayer | None]:
-        """Program and arguments, and the info cards."""
+    async def _launch(self) -> Launch:
         height, layer = 0, None
+        self._from_buffer = False
         shared = self._shared
         look = shared.look()
         if self._making is Making.CHIP and not shared.encoder.tones:
@@ -266,18 +302,9 @@ class LiveView:
             if layer is None and not needed:
                 # Without cards there is no reason to encode by day.
                 self._copy_instead()
-        gain_db = shared.gain_db()
         if self._making is Making.CHIP:
-            command = chip_command(
-                self._source,
-                self._config,
-                height=height,
-                gain_db=gain_db,
-                restarts=self._restarts,
-                ffmpeg=shared.ffmpeg,
-                look=look,
-            )
-            return command, layer
+            return self._launch_chip(height, look, layer)
+        gain_db = shared.gain_db()
         video = None
         if self._making is not Making.COPY:
             video = encoded_video_args(
@@ -297,7 +324,41 @@ class LiveView:
             restarts=self._restarts,
             video=video,
         )
-        return [shared.ffmpeg, *args], layer
+        return Launch([shared.ffmpeg, *args], layer)
+
+    def _launch_chip(self, height: int, look: Look, layer: LiveLayer | None) -> Launch:
+        """Start with what the video buffer has, if it runs.
+
+        It has the high channel. For a smaller one the chip makes that smaller.
+        """
+        shared = self._shared
+        source, smaller, pipe = self._source, 0, None
+        high = shared.sources().high
+        if shared.buffer is not None and (source == high or shared.encoder.scales):
+            self._from_buffer = shared.buffer.flowing
+        if self._from_buffer:
+            if source != high:
+                source, smaller = high, height
+            reader, writer = os.pipe()
+            pipe = (reader, os.fdopen(writer, "wb", 0))
+        most = chip_kbps(height)
+        if self._bandwidth is None:
+            away = self._connection is Connection.AWAY
+            first = CHIP_FIRST_KBPS_AWAY if away else CHIP_FIRST_KBPS
+            self._bandwidth = Bandwidth(first, most)
+        self._bandwidth.most = most
+        command = chip_command(
+            source,
+            self._config,
+            kbps=self._bandwidth.kbps,
+            gain_db=shared.gain_db(),
+            restarts=self._restarts,
+            ffmpeg=shared.ffmpeg,
+            look=look,
+            height=smaller,
+            start=pipe[0] if pipe else None,
+        )
+        return Launch(command, layer, pipe)
 
     async def _cards(self) -> tuple[int, LiveLayer | None]:
         """Return the height of the encoded video, and its info cards if any."""
@@ -329,17 +390,8 @@ class LiveView:
 
     async def _start_ffmpeg(self) -> bool:
         try:
-            command, layer = await self._command()
-            # The chip is also asked for keyframes there.
-            talks = layer is not None or self._making is Making.CHIP
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=(
-                    asyncio.subprocess.PIPE if talks else asyncio.subprocess.DEVNULL
-                ),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            command, layer, pipe = await self._launch()
+            process = await self._run(command, layer, pipe)
         except (OSError, ValueError) as err:
             _LOGGER.warning("Live view could not start: %s", err)
             self._shared.note("Live view could not start")
@@ -353,6 +405,34 @@ class LiveView:
         self._spawn(self._watch(process))
         self._tell(cards=layer is not None)
         return True
+
+    async def _run(
+        self,
+        command: list[str],
+        layer: LiveLayer | None,
+        pipe: tuple[int, IO[bytes]] | None,
+    ) -> asyncio.subprocess.Process:
+        # The chip is also asked for keyframes there.
+        talks = layer is not None or self._making is Making.CHIP
+        reader, writer = pipe or (None, None)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE if talks else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                pass_fds=() if reader is None else (reader,),
+            )
+        except BaseException:
+            if writer is not None:
+                writer.close()
+            raise
+        finally:
+            if reader is not None:
+                os.close(reader)
+        if writer is not None and self._shared.buffer is not None:
+            self._spawn(self._shared.buffer.pour(writer))
+        return process
 
     def _tell(self, *, cards: bool) -> None:
         """Note what is sent from which channel."""
@@ -405,7 +485,17 @@ class LiveView:
     def _take_pace(self, report: str) -> None:
         """Keep a report of ``chip.py``."""
         with contextlib.suppress(ValueError):
-            self._pace.append(json.loads(report))
+            told = json.loads(report)
+            if news := told.get("news"):
+                self._told(str(news))
+            else:
+                self._pace.append(told)
+
+    def _told(self, news: str) -> None:
+        seconds = round(self._loop.time() - self._started, 2)
+        self._moments.setdefault(news, seconds)
+        if news == "first" and self._adapting is None and not self._stopped:
+            self._adapting = self._loop.call_later(ADAPT_S, self._adapt)
 
     # ----------------------------------------------------------- controller ---
 
@@ -431,14 +521,28 @@ class LiveView:
     def _refresh(self) -> None:
         """Send a keyframe now; without one, a lost packet stops the picture."""
         now = self._loop.time()
-        if self._making is not Making.CHIP or now - self._refreshed_at < REFRESH_S:
-            return
-        if self._process is None or (pipe := self._process.stdin) is None:
-            return
-        if not pipe.is_closing():
+        if now - self._refreshed_at >= REFRESH_S and self._tell_chip(KEYFRAME_MESSAGE):
             self._refreshed_at = now
             self._refreshed += 1
-            pipe.write(KEYFRAME_MESSAGE)
+
+    def _adapt(self) -> None:
+        """Send as much as arrives."""
+        self._adapting = self._loop.call_later(ADAPT_S, self._adapt)
+        lost = self._reception.take_loss() if self._reception else None
+        if self._bandwidth is not None:
+            before = self._bandwidth.kbps
+            if (kbps := self._bandwidth.adapt(lost)) != before:
+                self._tell_chip(bitrate_message(kbps))
+
+    def _tell_chip(self, message: bytes) -> bool:
+        """Send ``chip.py`` a message; False if it does not make this video."""
+        if self._making is not Making.CHIP or self._process is None:
+            return False
+        pipe = self._process.stdin
+        if pipe is None or pipe.is_closing():
+            return False
+        pipe.write(message)
+        return True
 
     def _heard(self) -> None:
         self._heard_at = self._loop.time()
@@ -482,6 +586,9 @@ class LiveView:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        if self._adapting is not None:
+            self._adapting.cancel()
+            self._adapting = None
         if self._rtcp is not None:
             self._rtcp.close()
             self._rtcp = None

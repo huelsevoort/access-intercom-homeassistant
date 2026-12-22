@@ -50,6 +50,9 @@ def video(size: tuple[int, int] = SIZE, grey: int = 200, start: int = 400) -> by
         for index in range(FRAMES):
             picture = np.full((size[1] * 3 // 2, size[0]), 128, np.uint8)
             picture[: size[1]] = grey
+            # Something that moves at the right, so that no two are the same.
+            noise = np.random.default_rng(index).integers(80, 120, (size[1], 16))
+            picture[: size[1], -16:] = noise
             frame = av.VideoFrame.from_ndarray(picture, format="yuv420p")
             frame.time_base = Fraction(1, 1000)
             frame.pts = start + index * 40
@@ -161,7 +164,7 @@ def test_lines_are_as_long_as_the_encoder_wants(run: Any) -> None:
     assert code == 0
     last = frames(out)[-1][1]
     assert last.shape == (192, 90)
-    assert np.abs(last[:128].astype(int) - 200).max() < 4
+    assert np.abs(last[:128, :64].astype(int) - 200).max() < 4
 
 
 @pytest.mark.parametrize(
@@ -201,7 +204,7 @@ def test_the_picture_gets_its_tone_before_the_cards(run: Any) -> None:
     shown = frames(out)
     assert [ms for ms, _ in shown] == [400 + index * 40 for index in range(FRAMES)]
     last = shown[-1][1].astype(int)
-    assert abs(last[:60, :96] - (16 + 219 * look.tone(64 / 219))).max() < 4
+    assert abs(last[:60, :72] - (16 + 219 * look.tone(64 / 219))).max() < 4
     # Grey stays grey, and a black card black.
     assert abs(last[128:] - 128).max() < 3
     assert abs(last[70:90, 20:60] - 16).max() < 4
@@ -303,6 +306,140 @@ def test_without_a_chip(
     assert "no video chip" in capfd.readouterr().err
 
 
+# ------------------------------------------------- start from the buffer ---
+
+
+def stored(flv: bytes) -> bytes:
+    """The same video as the buffer has it, with other times."""
+    out = io.BytesIO()
+    with (
+        av.open(io.BytesIO(flv), "r", format="flv") as source,
+        av.open(out, "w", format="mpegts") as target,
+    ):
+        stream = target.add_stream_from_template(source.streams.video[0])
+        for packet in source.demux(video=0):
+            if packet.size:
+                packet.stream = stream
+                target.mux(packet)
+    return out.getvalue()
+
+
+def test_the_buffer_has_the_same_pictures(monkeypatch: pytest.MonkeyPatch) -> None:
+    whole = pictures_of(video())
+    data = stored(video())
+    reader = chip.TsReader()
+    pieces: list[chip.Coded] = []
+    for at in range(0, len(data), 1000):
+        pieces += reader.feed(data[at : at + 1000])
+    # The last one is complete only when another one follows.
+    assert [(c.ms, c.key) for c in pieces] == [(c.ms - 400, c.key) for c in whole[:-1]]
+    for piece, coded in zip(pieces, whole, strict=False):
+        assert piece.data[-chip.Splice._END :] == coded.data[-chip.Splice._END :]
+    # The clock starts over after 26 hours.
+    monkeypatch.setattr(reader, "_first", 0x1FFFFFFFF - 89)
+    assert reader._time(bytes((0x21, 0, 1, 0, 1))) == 1
+
+
+def picture(number: int, *, key: bool = False, ms: int = 0) -> chip.Coded:
+    return chip.Coded(ms or number * 40, key, bytes((number,)) * 40)
+
+
+def spliced(steps: str) -> tuple[list[tuple[int, int]], chip.Splice]:
+    """Feed pictures by number: b1 from the buffer, c1 from the camera, K keyframe."""
+    splice = chip.Splice()
+    out = []
+    for step in steps.split():
+        number = int(step[1:])
+        if step[0] == "b":
+            shown = splice.buffer(picture(number))
+        else:
+            # The camera's times are others.
+            coded = picture(number, key=step[0] == "K", ms=number * 40 + 7000)
+            shown = splice.camera(coded)
+        out += [(c.data[0], c.ms) for c in shown]
+    return out, splice
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        # The camera is ahead of the buffer, has the same, or is behind.
+        "b1 b2 c4 c5 b3 b4 c6 c7 b5",
+        "b1 b2 b3 c3 b4 c4 c5 c6 c7",
+        "b1 b2 b3 b4 b5 c3 c4 c5 b6 c6 c7",
+        # What it had before the buffer started is of no use.
+        "c0 b1 c1 b2 c2 c3 c4 c5 c6 c7",
+        "c0 c1 c2 c3 b1 c4 c5 c6 c7",
+    ],
+)
+def test_the_camera_takes_over_without_a_gap(steps: str) -> None:
+    out, splice = spliced(steps)
+    assert out == [(i, i * 40) for i in range(1, 8)]
+    assert splice.done
+
+
+def test_a_camera_that_shows_something_else_takes_over_at_a_keyframe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chip, "UNMATCHED", 3)
+    out, splice = spliced("b1 b2 c11 c12 c13 b3 c14")
+    assert [number for number, _ in out] == [1, 2, 3]
+    assert not splice.done
+    out, splice = spliced("b1 b2 c11 K12 c13 b3 c14")
+    assert [number for number, _ in out] == [1, 2, 12, 13, 14]
+    assert [ms for _, ms in out] == [40, 80, 140, 180, 220]
+    assert splice.done
+
+
+@pytest.mark.parametrize("height", [0, 64])
+def test_a_view_starts_with_the_buffer(
+    run: Any, capfd: pytest.CaptureFixture[str], height: int
+) -> None:
+    source, target = os.pipe()
+    data = stored(video())
+    # Ten pictures, then the camera has to be there.
+    starts = [
+        at
+        for at in range(0, len(data), chip.TS_PACKET)
+        if data[at + 1] & 0x5F == 0x41 and not data[at + 2]
+    ]
+    os.write(target, data[: starts[10]])
+    code, out = run(
+        video(),
+        chip.bitrate_message(4000),
+        *("--start", str(source), "--height", str(height)),
+    )
+    os.close(target)
+    assert code == 0
+    pictures = frames(out)
+    assert len(pictures) == FRAMES
+    times = [ms for ms, _ in pictures]
+    assert times[0] == 0
+    assert times == sorted(set(times))
+    size = (64, 48) if height else SIZE[::-1]
+    for _, shown in pictures:
+        assert shown.shape == (size[0] * 3 // 2, size[1])
+        assert np.abs(shown[: size[0], :32].astype(int) - 200).max() < 4
+    assert '"live"' in capfd.readouterr().err
+    with pytest.raises(OSError, match="Bad file"):
+        os.fstat(source)
+
+
+def test_a_buffer_that_ends_leaves_the_rest_to_the_camera(
+    run: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chip, "UNMATCHED", FRAMES)
+    source, target = os.pipe()
+    os.write(target, stored(video(grey=80)))
+    os.close(target)
+    code, out = run(video(), b"", "--start", str(source))
+    assert code == 0
+    shown = [int(picture[20, 40]) for _, picture in frames(out)]
+    assert abs(shown[0] - 80) < 4
+    # From the camera's last keyframe on.
+    assert [abs(level - 200) < 4 for level in shown[-13:]] == [False, *[True] * 12]
+
+
 # ------------------------------------------------------------------- chip ---
 
 
@@ -322,7 +459,9 @@ def test_reports_how_the_video_flows(
     monkeypatch.setattr(chip, "PACE_S", 0)
     assert run(video())[0] == 0
     lines = capfd.readouterr().err.splitlines()
-    reports = [json.loads(line.removeprefix(chip.PACE)) for line in lines]
+    told = [json.loads(line.removeprefix(chip.PACE)) for line in lines]
+    assert [line["news"] for line in told if "news" in line] == ["first", "live"]
+    reports = [line for line in told if "news" not in line]
     assert reports
     # One less than there are pictures: these are the times between them.
     assert sum(report["in"][0] for report in reports) == FRAMES - 1
@@ -346,6 +485,17 @@ def test_pictures_leave_as_evenly_as_they_were_taken() -> None:
     assert slow.due(40, 0.1) == pytest.approx(0.1 + chip.MAX_HOLD_S)
     waits = [slow.due(i * 40, i * 0.04 + 0.06) - i * 0.04 for i in range(2, 300)]
     assert waits[-1] == pytest.approx(0.06)
+
+
+def test_pictures_in_fast_motion_are_shown_when_they_are_sent() -> None:
+    clock = chip.Clock()
+    # Five that are 200 ms apart leave every 40 ms, then it is live.
+    times = [(i * 200, 5 + i * 0.04) for i in range(5)]
+    times += [(800 + i * 40, 5.16 + i * 0.04) for i in range(1, 5)]
+    assert [clock.time(ms, due) for ms, due in times] == list(range(0, 360, 40))
+    # One that is late has its own time, and none is shown before another.
+    assert clock.time(1000, 6) == 360
+    assert clock.time(1000, 6) == 361
 
 
 def test_pictures_have_the_time_to_show_them() -> None:
@@ -379,6 +529,54 @@ def test_limits(kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch) -> None:
     huge = chip.Coded(0, key=True, data=bytes(chip.CODED_SIZE + 1))
     with pytest.raises(chip.ChipError, match="too large"):
         unit.decode(huge)
+
+
+def test_a_video_that_is_behind_catches_up(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coded = pictures_of(video())
+    unit = chip.Chip("/dev/decoder", "/dev/encoder", fps=30, kbps=1, catch_up=True)
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    # The chip is busy, so they pile up.
+    monkeypatch.setattr(unit, "_put", lambda _coded: False)
+    for picture in coded[: chip.BEHIND - 1]:
+        unit.decode(picture)
+    assert not unit.behind
+    unit.decode(coded[chip.BEHIND])
+    assert unit.behind
+    # A keyframe is a short cut.
+    unit.decode(coded[12])
+    assert [c.ms for c in unit._waiting] == [coded[12].ms]
+    for picture in coded[13:]:
+        unit.decode(picture)
+    monkeypatch.undo()
+    kernel.install(monkeypatch)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    unit._feed()
+    came = []
+    for _ in range(60):
+        came += [c.ms for c in _work(unit, kernel)]
+        now[0] += chip.FAST_GAP_S / 2
+    # First every other one, since they come out twice as fast as that. The
+    # last ones are all shown.
+    assert came[:3] == [coded[i].ms for i in (12, 14, 16)]
+    assert came[-2:] == [coded[i].ms for i in (22, 23)]
+    assert not unit.behind
+    assert not unit.busy
+
+
+def test_the_bitrate_changes_while_it_runs(kernel: FakeKernel) -> None:
+    unit = make_chip()
+    unit.set_bitrate(1000)  # before anything is set up
+    assert kernel.encoder.controls == {}
+    unit.decode(pictures_of(video())[0])
+    _work(unit, kernel)
+    assert kernel.encoder.controls[chip.BITRATE] == 1_000_000
+    unit.set_bitrate(2500)
+    assert kernel.encoder.controls[chip.BITRATE] == 2_500_000
+    kernel.broken = chip.SET_CONTROL  # a driver that does not take it
+    unit.set_bitrate(3000)
 
 
 def _work(unit: chip.Chip, kernel: FakeKernel) -> list[chip.Coded]:
@@ -501,6 +699,24 @@ def test_structures_match_the_kernel() -> None:
 
 
 # ------------------------------------------------------------------ cards ---
+
+
+def test_a_bitrate_may_come_in_pieces(
+    run: Any, monkeypatch: pytest.MonkeyPatch, kernel: FakeKernel
+) -> None:
+    monkeypatch.setattr(chip, "PIPE_SIZE", 3)
+    monkeypatch.setattr(chip.FlvReader, "room", property(lambda _self: memoryview(b"")))
+    got: list[int] = []
+    monkeypatch.setattr(chip.Chip, "set_bitrate", lambda _self, kbps: got.append(kbps))
+    source, target = os.pipe()
+    message = chip.bitrate_message(70_000) + chip.cards_message([])
+    os.write(target, message + chip.bitrate_message(500))
+    os.close(target)
+    with os.fdopen(source, "rb", 0) as cards:
+        relay = chip.Relay(make_chip(), cards, cards, cards)
+        while relay._show():
+            pass
+    assert got == [70_000, 500]
 
 
 def test_messages_may_come_in_pieces() -> None:
