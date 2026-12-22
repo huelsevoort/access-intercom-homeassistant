@@ -1131,8 +1131,16 @@ def test_motion_ignores_a_lamp() -> None:
     yard = Yard(9)
     lit = yard.empty.copy()
     lit[50:75, 0:12] += 11
+    random = np.random.default_rng(2)
+
+    def flicker() -> Any:
+        """A few pixels change now and then."""
+        change = np.zeros(lit.shape)
+        change[50:75, 0:12] = 6 * (random.random((25, 12)) < 0.03)
+        return change
+
     for _ in range(2):
-        yard.watch(63, lambda _second: lit)
+        yard.watch(63, lambda _second: lit + flicker())
         yard.watch(60, lambda _second: yard.empty)
     assert yard.seen == []
     # Somebody who comes in its light is seen.

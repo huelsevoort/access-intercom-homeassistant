@@ -32,9 +32,10 @@ FINE: Final = 4
 # So many of the last pictures must show it (a raindrop shows in one).
 RECENT: Final = 4
 RECENT_NEEDED: Final = 3
-# So many pixels of a spot must change from picture to picture for it to move.
-# More than noise does, less than somebody far away.
-MOVES: Final = 6
+# So many pixels of a spot must change from picture to picture for it to move,
+# times the root of its size: something that moves changes along its outline.
+# The flicker of a lamp's light changes up to 1.4 times that (measured at night).
+MOVES: Final = 2.0
 # It must do so as often within these pictures (2 s); somebody may be slow.
 MOVING: Final = 10
 
@@ -175,7 +176,7 @@ class Seen(NamedTuple):
     @property
     def moves(self) -> bool:
         """Whether it moves, unlike the light of a lamp that went on."""
-        return self.moved >= MOVES
+        return self.moved >= MOVES * float(np.count_nonzero(self.mask)) ** 0.5
 
 
 class Presence:
