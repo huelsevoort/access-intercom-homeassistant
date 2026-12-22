@@ -10,10 +10,10 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from unifi_access_intercom import AccessLogEntry, AccessMethod
 
+from .call_targets import call_targets_signal
 from .coordinator import (
     UnifiAccessIntercomConfigEntry,
     access_signal,
-    call_targets_signal,
 )
 from .entity import (
     UnifiAccessIntercomEntity,

@@ -31,6 +31,8 @@ To add a doorbell:
 
 The notification disappears once the doorbell is paired and returns if you remove it from Apple Home. For the next flat, repeat the steps. A Call target can have one HomeKit doorbell.
 
+To let a doorbell ring for another Call target, open its menu on the page of the integration and select **Reconfigure**. The pairing and the name in Apple Home stay. If its Call target disappears from the Intercom's directory, the doorbell keeps its video and recordings but no longer rings, and Home Assistant shows a repair notice.
+
 ## What you get in Apple Home
 
 ### Rings

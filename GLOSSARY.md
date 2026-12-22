@@ -21,7 +21,7 @@ A door in UniFi Access that an **Intercom** can release, with its lock and door 
 _Avoid_: Lock (as a synonym for the whole door), gate
 
 **Call target**:
-An entry in the **Intercom**'s directory that a visitor selects to ring. It rings its own set of recipients (**Intercom Viewers** and/or Access app users), not necessarily one Access user.
+An entry in the directory of one or more **Intercoms** that a visitor selects to ring. It rings its own set of recipients (**Intercom Viewers** and/or Access app users), not necessarily one Access user.
 _Avoid_: Directory person, recipient, receiver, door guard
 
 **Ring**:
