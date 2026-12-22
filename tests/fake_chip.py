@@ -421,8 +421,13 @@ class FakeKernel:
         return fd
 
     def tone(self, processor: list[Toner]) -> None:
-        """Make all sizes of the pictures that are there."""
+        """Make all sizes of the pictures that are there.
+
+        On a Pi 4, nothing comes if only the second size is wanted.
+        """
         outs = [each for each in processor if each.name != "in" and each.on]
+        if all(each.name != "out0" for each in outs):
+            return
         raw = next(each for each in processor if each.name == "in")
         while raw.on and outs and raw.queued and all(out.queued for out in outs):
             source, memory = raw.queued.popleft()

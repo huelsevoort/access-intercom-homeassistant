@@ -118,8 +118,11 @@ MOST_INSIDE: Final = 4
 # The processor gets fewer, or it would be late all the time once it was slow.
 MOST_WAITING: Final = 2
 # It is only good for small pictures. Next to the chip's work for 1200x1600, a
-# Pi 4 made 6 pictures a second of 960x1280.
+# Pi 4 made 6 pictures a second of 960x1280. And it only makes 15 a second: so
+# many milliseconds have to be between two of them.
 SOFT_PIXELS: Final = 200_000
+SOFT_FPS: Final = 15
+SOFT_GAP_MS: Final = 50
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
@@ -1314,6 +1317,8 @@ class Toned:
         self._queue.start()
         # When to show the pictures inside; they come out in this order.
         self._times: deque[int] = deque()
+        # Results that somebody works with.
+        self._away: set[int] = set()
 
     @property
     def busy(self) -> bool:
@@ -1333,11 +1338,20 @@ class Toned:
         """Return buffer and time of a finished picture."""
         if (done := self._queue.take()) is None:
             return None
+        self._away.add(done.buffer)
         return done.buffer, self._times.popleft()
 
     def free(self, index: int) -> None:
         """Take back the memory of a result."""
+        self._away.discard(index)
         self._queue.put(index)
+
+    def ignore(self) -> None:
+        """Take back all results: nobody wants this size, or not any more."""
+        while self.busy and self.take():
+            pass
+        for index in sorted(self._away):
+            self.free(index)
 
     def close(self) -> None:
         """Give all memory back; nobody may use it any more."""
@@ -1366,7 +1380,8 @@ class Toner:
     brightness, so the matrix moves the colours to where it leaves grey grey.
     Measured on a Pi 4: 6 ms per picture of the full size, hardly any work for
     the processor, and it knows neither sharpening nor denoising here. In the
-    same time it also makes the picture smaller, and that in two sizes.
+    same time it also makes the picture smaller, and that in two sizes. The
+    second one never comes without the first, so that is made as well then.
     """
 
     # The matrix works in steps of 1/8, its offsets in 1/32 of a brightness.
@@ -1376,37 +1391,54 @@ class Toner:
     _FRACTION: Final = 1 << 16
 
     def __init__(
-        self, paths: Sequence[str], tone: Tone, raw: Shape, count: int, memory: int
+        self,
+        paths: Sequence[str],
+        tone: Tone,
+        raw: Shape,
+        source: Source,
+        shapes: Sequence[Shape],
     ) -> None:
-        """Get ready for ``count`` pictures; ``memory`` says whose they are."""
+        """Get ready for the ``raw`` pictures; ``shapes`` are of its results."""
         self._in = os.open(paths[0], _OPEN)
         self._paths = paths[1:]
+        self._shapes = shapes
         self._tone = tone
-        self._raw = Queue(self._in, FLAT_OUTPUT, memory)
+        self._raw = Queue(self._in, FLAT_OUTPUT, source.memory)
         self._size = self._raw.set_flat_format(*raw)
         # They would stay from the last time, so always both.
         self._control(MATRIX, self._matrix())
         self._control(CURVE, self._curve())
-        self._raw.allocate(count)
+        self._raw.allocate(source.count)
         self.maps = self._raw.maps
         self.outs: dict[int, Toned] = {}
+        self._wanted: set[int] = set()
         self._waiting: deque[Picture] = deque()
         self._used: list[int] = []
         self._runs = False
 
-    def open(self, out: int, shape: Shape) -> Toned:
+    def open(self, out: int) -> Toned:
         """Make another size from the next picture on."""
-        self._settle()
-        self.outs[out] = toned = Toned(self._paths[out], shape)
+        if out not in self.outs:
+            self._settle()
+        for each in range(out + 1):
+            if each not in self.outs:
+                self.outs[each] = Toned(self._paths[each], self._shapes[each])
         if not self._runs:
             self._raw.start()
             self._runs = True
-        return toned
+        self._wanted.add(out)
+        return self.outs[out]
 
     def close(self, out: int) -> None:
-        """Do not make this size any more."""
+        """Do not make this size any more, unless the second one needs it."""
+        self._wanted.discard(out)
+        last = max(self._wanted, default=-1)
+        if out < last:
+            self.outs[out].ignore()
+            return
         self._settle()
-        self.outs.pop(out).close()
+        for each in [each for each in self.outs if each > last]:
+            self.outs.pop(each).close()
         self._push()
 
     def _settle(self) -> None:
@@ -1463,6 +1495,8 @@ class Toner:
 
     def used(self) -> list[int]:
         """Return the pictures that are not needed any more."""
+        for out in self.outs.keys() - self._wanted:
+            self.outs[out].ignore()
         self._push()
         used, self._used = [*self._used, *self._taken()], []
         return used
@@ -1623,9 +1657,10 @@ class Encoder(Encoding):
 class SoftEncoder(Encoding):
     """The processor as an encoder, for a size the chip has no memory for.
 
-    That is the smallest one, if the chip makes both others. For 360x480 with
-    30 pictures per second it takes about 6 % of a Pi 4: 1 ms to read a picture
-    out of the chip's memory and 6.5 to encode it. A thread does both, so the
+    That is the smallest one, if the chip makes both others. For 360x480 it
+    takes 1 ms to read a picture out of the chip's memory and 6.5 to encode it,
+    and up to twice as long next to all the rest. With 30 pictures per second
+    that was 11 % of a Pi 4, so it only makes 15. A thread does both, so the
     other sizes do not wait for it.
     """
 
@@ -1634,7 +1669,8 @@ class SoftEncoder(Encoding):
     def __init__(self, toned: Toned, *, fps: int, kbps: int) -> None:
         """Start the thread."""
         super().__init__(toned)
-        self._fps, self._kbps = fps, kbps
+        self._fps, self._kbps = min(fps, SOFT_FPS), kbps
+        self._last_ms = -SOFT_GAP_MS
         self._fresh = False
         self._jobs: SimpleQueue[tuple[int, int] | None] = SimpleQueue()
         # Pictures that are read, videos that are ready, and what went wrong.
@@ -1663,13 +1699,16 @@ class SoftEncoder(Encoding):
         """Move on what is finished; yield what is encoded."""
         if _news(ready, self._toned.fd) and (toned := self._toned.take()):
             index, ms = toned
-            if self.inside < MOST_WAITING:
+            wanted = ms - self._last_ms >= SOFT_GAP_MS
+            if wanted:
+                self._last_ms = ms
+            if wanted and self.inside < MOST_WAITING:
                 self._painter.paint(self._planes[index], ms)
                 self.taken += 1
                 self._jobs.put(toned)
             else:
                 self._toned.free(index)
-                self.left_out += 1
+                self.left_out += wanted
         if ready.get(self._bell):
             os.eventfd_read(self._bell)
         while self._read:
@@ -2528,13 +2567,16 @@ class Relay:
         processor, out = level.place
         if (toner := self._toners.get(processor)) is None:
             source = self._source
-            toner = Toner(
-                *(toners()[processor], self._tone, raw, source.count, source.memory)
-            )
+            shapes = [
+                _smaller(raw, each.height)
+                for each in self._levels.values()
+                if each.place[0] == processor
+            ]
+            toner = Toner(toners()[processor], self._tone, raw, source, shapes)
             self._toners[processor] = toner
             if isinstance(source, Filtered):
                 source.maps = toner.maps
-        toned = toner.open(out, _smaller(raw, level.height))
+        toned = toner.open(out)
         try:
             encoder: Encoding
             if soft:

@@ -11,7 +11,7 @@ import select
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
 from itertools import count, cycle, pairwise
@@ -664,6 +664,41 @@ def test_every_size_is_made_while_somebody_watches(
     assert not [line for line in news(capfd) if "gone" in line]
 
 
+def test_the_second_size_of_a_picture_processor_goes_on_without_the_first(
+    kernel: FakeKernel,
+) -> None:
+    relay = making((128, 64, 32), always=False)
+    coded = cycle(pictures_of(video()))
+    times = count(400, 40)
+
+    def play(*heights: int) -> dict[int, int]:
+        """Return how many pictures of each size came."""
+        for level in relay._levels.values():
+            level.audience.always = level.height in heights
+        relay._arrange()
+        came: Counter[int] = Counter()
+        for _ in range(12):
+            relay._decode(next(coded)._replace(ms=next(times)))
+            for _ in range(4):
+                came.update({h: len(all_) for h, all_ in step(relay, kernel).items()})
+        return dict(+came)
+
+    # More than there is memory for, so it comes back all the time.
+    assert play(32) == {32: 12}
+    assert play(64, 32) == {64: 12, 32: 12}
+    assert play(32) == {32: 12}
+    assert play(128, 32) == {128: 12, 32: 12}
+    assert play(128, 64, 32) == {128: 12, 64: 12, 32: 12}
+    assert play(128, 64) == {128: 12, 64: 12}
+    assert play(32) == {32: 12}
+    # Nothing is made that nobody needs any more.
+    made = [each for each in kernel.processors["1"] if each.on]
+    assert [each.name for each in made] == ["in", "out0", "out1"]
+    assert play(128) == {128: 12}
+    made = [each for each in kernel.processors["1"] if each.on]
+    assert [each.name for each in made] == ["in"]
+
+
 def test_a_size_there_is_no_room_for_costs_nobody_else_the_video(
     kernel: FakeKernel, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -725,7 +760,7 @@ def test_the_processor_makes_what_the_chip_has_no_room_for(
     relay = making((128, 64, 32), always=False)
     tight(relay)
     coded = cycle(pictures_of(video()))
-    times = count(400, 40)
+    times = count(400, 60)  # so far apart that the processor takes them all
     shown: list[chip.Coded] = []
 
     def play(*heights: int, pictures: int = 3) -> None:
@@ -847,7 +882,8 @@ def test_the_processor_leaves_out_what_it_cannot_do_in_time(
     relay = making((128, 64))
     tight(relay)
     relay._levels[64].audience.always = True
-    for each in pictures_of(video())[:4]:
+    # They are 40 ms apart, so it wants every second one.
+    for each in pictures_of(video())[:8]:
         relay._decode(each)
         step(relay, kernel)
         step(relay, kernel)

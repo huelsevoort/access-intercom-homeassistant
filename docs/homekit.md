@@ -55,7 +55,7 @@ On a Raspberry Pi 4, all of them show the same [info cards](#info-cards), [pictu
 
 - The video chip can make High, Medium and Low at the same time, for example High at home, Medium on the way and Low on a watch. It decodes the Intercom's High channel once and makes every quality of it that somebody is watching.
 - It makes each quality once, however many devices watch it. Each further device only costs the sending, about 0.05 of a processor core.
-- The chip has little memory of its own. High and Medium fit into it at the same time, as Medium has 720x960 pixels with the chip. If Low is wanted as well, the processor makes that one, which takes about 6 % of the Raspberry Pi. If neither can make a quality, the device gets one that is already there.
+- The chip has little memory of its own. High and Medium fit into it at the same time, as Medium has 720x960 pixels with the chip. If Low is wanted as well, the processor makes that one, with 15 pictures per second instead of 30. If neither can make a quality, the device gets one that is already there.
 - Devices with the same quality share the bitrate. If one of them loses packets, the bitrate goes down for all of them until its connection has recovered.
 - The first device can stop watching without interrupting the others.
 
