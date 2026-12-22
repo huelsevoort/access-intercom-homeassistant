@@ -843,8 +843,11 @@ class Relay:
         # What still comes in, and who takes it.
         self._camera = camera.fileno()
         self._inputs = {self._camera: self._video, cards.fileno(): self._show}
-        # When the chip last did something or had nothing to do.
+        # When the last picture came out, and when the first one went in after
+        # it. The chip may keep a picture until it gets the next: only silence
+        # after new ones is a hang, a pause of the camera is none.
         self._heard = time.monotonic()
+        self._asked: float | None = None
 
     def run(self) -> None:
         """Run until the camera's video ends."""
@@ -861,11 +864,11 @@ class Relay:
                 else:
                     del self._inputs[source]
             self._send(ready)
-            silent = time.monotonic() - self._heard
-            if self._chip.busy and silent >= STALL_S:
+            now = time.monotonic()
+            if self._asked is not None and now - self._asked >= STALL_S:
                 msg = "the video chip does not answer"
                 raise ChipError(msg)
-            if ended and silent >= DRAIN_S:
+            if ended and now - self._heard >= DRAIN_S:
                 return
 
     def _show(self, block: bytes) -> None:
@@ -875,15 +878,16 @@ class Relay:
 
     def _video(self, block: bytes) -> None:
         for coded in self._reader.feed(block):
-            if not self._chip.busy:
-                self._heard = time.monotonic()
             self._chip.decode(coded)
+            if self._asked is None and self._chip.busy:
+                self._asked = time.monotonic()
 
     def _send(self, ready: dict[int, int]) -> None:
         for coded in self._chip.work(ready):
             self._sender.write(self._writer.wrap(coded))
             self._sender.flush()
             self._heard = time.monotonic()
+            self._asked = None
 
 
 def main(argv: Sequence[str]) -> int:

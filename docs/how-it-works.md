@@ -111,9 +111,13 @@ The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-c
 | Night picture from the Medium channel (with a UniFi OS API key) | 176 % | 1.30 times real time |
 | Night picture from the High channel | 214 % | 1.12 times real time |
 | Night picture and info cards | 237 % | 0.88 times real time |
-| Info cards by day | 129 % | keeps up |
+| Info cards by day, without the video chip | 129 % | keeps up |
 
-The High channel barely keeps up, so the integration uses 768x1024 there. The night picture with info cards does not keep up at this size, so it is a fifth smaller. We have not measured the smaller size on the Raspberry Pi yet. A night preview takes about 1.6 seconds.
+The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds.
+
+The third row was measured with one layer over the whole picture. Now only the lines that have cards are laid over it, which is a fraction of that work.
+
+By day, the video chip of the Raspberry Pi takes over: it decodes and encodes the video, and the pictures never leave its memory. A small program of its own (`hap/chip.py`) hands them from one part of the chip to the other and writes only the pixels of the cards. We have not measured the last two points on the Raspberry Pi yet.
 
 ## Device page
 

@@ -62,7 +62,7 @@
   </picture>
 </p>
 
-The night picture and the info cards for Apple Home are off at first, because they can keep one to two cores of a Raspberry Pi 4 busy while someone is watching. [All measurements](docs/how-it-works.md#performance).
+The night picture and the info cards for Apple Home are off at first. The night picture keeps up to two cores of a Raspberry Pi 4 busy while someone is watching. The info cards by day leave the work to its video chip. [All measurements](docs/how-it-works.md#performance).
 
 ## Installation (HACS)
 

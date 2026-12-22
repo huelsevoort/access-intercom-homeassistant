@@ -7,6 +7,7 @@ import io
 import os
 import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Iterator
 from fractions import Fraction
@@ -173,6 +174,34 @@ def test_a_silent_chip_ends_the_program(
     monkeypatch.setattr(chip, "STALL_S", 0.1)
     assert run(video())[0] == 1
     assert "does not answer" in capfd.readouterr().err
+
+
+def test_a_pause_of_the_camera_is_no_failure(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chip, "STALL_S", 0.1)
+    flv = video()
+    (camera_out, camera_in), (sender_out, sender_in) = os.pipe(), os.pipe()
+    cards_out, cards_in = os.pipe()
+    unit = make_chip()
+    # The chip keeps one picture until it gets the next.
+    monkeypatch.setattr(chip.Chip, "busy", True)
+
+    def camera() -> None:
+        os.write(camera_in, flv[: len(flv) // 2])
+        time.sleep(0.5)
+        os.write(camera_in, flv[len(flv) // 2 :])
+        os.close(camera_in)
+
+    feeder = threading.Thread(target=camera)
+    feeder.start()
+    pipes = os.fdopen(camera_out, "rb"), os.fdopen(sender_in, "wb")
+    with pipes[0], pipes[1], os.fdopen(cards_out, "rb") as cards:
+        chip.Relay(unit, *pipes, cards).run()
+    feeder.join()
+    with os.fdopen(sender_out, "rb") as sent:
+        assert len(pictures_of(sent.read())) == FRAMES
+    os.close(cards_in)
 
 
 def test_without_a_chip(
