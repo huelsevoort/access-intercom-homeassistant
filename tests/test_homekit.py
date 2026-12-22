@@ -41,7 +41,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 )
 from unifi_access_intercom import UnifiAccessError
 
-from custom_components.unifi_access_intercom import homekit as homekit_module
+from custom_components.unifi_access_intercom import protect_camera
 from custom_components.unifi_access_intercom.const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
@@ -453,7 +453,7 @@ async def test_door_follows_the_topology_and_counts_as_motion(
     assert not acc.status.motion_sources
 
 
-async def test_live_view_snapshot_and_talkback(  # noqa: PLR0915
+async def test_live_view_snapshot_and_talkback(
     hass: HomeAssistant,
     named_targets: MagicMock,
     mock_stream: StreamList,
@@ -490,9 +490,8 @@ async def test_live_view_snapshot_and_talkback(  # noqa: PLR0915
             hass,
             homekit_entry(port=free_port(), protect=True, options={CONF_AUDIO_GAIN: 6}),
         )
-    assert homekit.camera_id == CAMERA_ID
-    assert homekit.sources is not None
-    assert homekit.sources.medium == "rtsps://192.0.2.1:7441/medium"
+    assert homekit.as_diagnostics()["protect_camera_found"]
+    assert homekit.protect.sources.medium == "rtsps://192.0.2.1:7441/medium"
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
     config = {
         "address": "127.0.0.1",
@@ -614,7 +613,7 @@ async def test_protect_is_asked_again_until_it_answers(
         port=free_port(), protect=True, options={CONF_MOTION_DETECTION: True}
     )
     homekit = await setup(hass, entry)
-    assert homekit.protect_error == "ProtectAuthError"
+    assert homekit.as_diagnostics()["protect_error"] == "ProtectAuthError"
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
     assert acc.hooks.open_talkback is not None
     for hook in (acc.hooks.open_talkback, acc.hooks.fetch_image):
@@ -637,8 +636,8 @@ async def test_protect_is_asked_again_until_it_answers(
         json={"low": "rtsps://192.0.2.1:7441/low", "medium": "http://no"},
     )
     await later(hass, freezer, 121)
-    assert homekit.protect_error is None
-    assert homekit.camera_id == CAMERA_ID
+    assert homekit.as_diagnostics()["protect_error"] is None
+    assert homekit.as_diagnostics()["protect_camera_found"]
     assert acc.sources.low == "rtsps://192.0.2.1:7441/low"
     assert homekit._motion_source() == acc.sources.low
     assert homekit.motion is not None
@@ -670,7 +669,7 @@ async def test_diagnostics_hide_addresses_and_ids(
     homekit = await setup(hass, entry)
     # The log at home still says what could not be reached.
     assert error in caplog.text
-    assert homekit.protect_error == "ProtectError"
+    assert homekit.as_diagnostics()["protect_error"] == "ProtectError"
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
     assert any("Protect API failed" in line for line in diagnostics["journal"])
     dumped = json.dumps(diagnostics, default=str)
@@ -687,10 +686,10 @@ async def test_slow_protect_does_not_hold_up_the_start(
     async def hang(*_: object) -> None:
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(homekit_module, "PROTECT_START_S", 0.05)
+    monkeypatch.setattr(protect_camera, "START_S", 0.05)
     monkeypatch.setattr(ProtectClient, "find_camera", hang)
     homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
-    assert homekit.protect_error == "ProtectError"
+    assert homekit.as_diagnostics()["protect_error"] == "ProtectError"
     assert SUBENTRY_ID in homekit.doorbells
 
 
@@ -723,8 +722,8 @@ async def test_protect_without_the_intercom(
 ) -> None:
     aioclient_mock.get(f"{PROTECT}/cameras", json=[])
     homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
-    assert homekit.protect_error == "intercom_not_found"
-    assert homekit.camera_id is None
+    assert homekit.as_diagnostics()["protect_error"] == "intercom_not_found"
+    assert not homekit.as_diagnostics()["protect_camera_found"]
 
 
 async def test_lost_stream_raises_one_issue(
@@ -842,7 +841,7 @@ async def test_unload_stops_waiting_for_the_port(
     await later(hass, freezer, 3600)
     assert not homekit.doorbells
     # A late failure starts no new wait either.
-    homekit._retry("protect", 0, AsyncMock())
+    homekit._retry("port", 0, AsyncMock())
     assert not homekit._retries
 
 
@@ -939,9 +938,8 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
     )
     assert homekit.night is not None
-    assert homekit.sources is not None
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
-    homekit.sources = acc.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
+    homekit.protect.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
     first: dict[str, Any] = {"id": "first"}
     second: dict[str, Any] = {"id": "second"}
     with night_time():
@@ -982,7 +980,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         await asyncio.sleep(0.5)
         await acc.stop_stream(first)
         # Without the medium channel the picture is smaller, to keep up.
-        acc.sources = Sources(RTSPS_URL)
+        homekit.protect.sources = Sources(RTSPS_URL)
         assert await acc.start_stream(first, LIVE_CONFIG)
         await asyncio.sleep(0.5)
         await acc.stop_stream(first)

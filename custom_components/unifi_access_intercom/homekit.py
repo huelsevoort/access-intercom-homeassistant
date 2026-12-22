@@ -29,11 +29,9 @@ from astral.sun import elevation
 from homeassistant.components import network, persistent_notification, zeroconf
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.config_entries import ConfigSubentry
-from homeassistant.const import CONF_HOST
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import sun
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
@@ -45,7 +43,6 @@ from pyhap.loader import get_loader
 from unifi_access_intercom import AccessLogEntry, Device, Door, UnifiAccessError
 
 from .call_targets import call_targets_signal
-from .config_flow import InvalidStreamError, normalize_stream_url
 from .const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
@@ -54,9 +51,7 @@ from .const import (
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
-    CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
-    CONF_VERIFY_SSL,
     DEFAULT_AUDIO_GAIN,
     DEFAULT_MOTION_SENSITIVITY,
     DOMAIN,
@@ -68,7 +63,6 @@ from .crop import entry_crop
 from .day_detail import DayDetail, scene_file
 from .entity import access_chain_doors, serial_number, site_intercom
 from .hap.accessory import AccessoryInfo, DoorbellHooks, SnapshotError
-from .hap.ffmpeg import Sources
 from .hap.motion import MotionDetector
 from .hap.night import NightView
 from .hap.prebuffer import TsPrebuffer
@@ -76,7 +70,7 @@ from .hap.pull import Pull
 from .hap.recorder import KEEP_S
 from .hap.server import DoorbellServer
 from .overlay import InfoCards
-from .protect import ProtectAuthError, ProtectClient, ProtectError
+from .protect_camera import ProtectCamera
 from .rings import RingEvent, RingEventType, ring_signal
 
 if TYPE_CHECKING:
@@ -93,14 +87,9 @@ QR_URL: Final = "/api/unifi_access_intercom/homekit_qr/{subentry_id}"
 DARK_SUN_ELEVATION: Final = -6.0
 # After a Ring the yard is probably empty again, the floodlight still on.
 EMPTY_AFTER_S: Final = 45.0
-# Protect may be down when Home Assistant starts (console update, power cut):
-# do not hold up the start for long, ask again later with growing pauses.
-PROTECT_START_S: Final = 8.0
+# A doorbell whose port is taken is started again, with growing pauses.
 RETRY_MIN_S: Final = 30.0
 RETRY_MAX_S: Final = 1800.0
-# Only tell the owner about a rejected API key after this many tries: the
-# console answers 401 for a while when it updates.
-AUTH_ATTEMPTS: Final = 3
 _FIRMWARE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 
@@ -215,20 +204,18 @@ class HomeKitDoorbells:
         self.entry = entry
         self.coordinator = coordinator
         self.doorbells: dict[str, Doorbell] = {}
-        self.sources: Sources | None = None
         self.motion: MotionDetector | None = None
         self.night: NightView | None = None
         self.day_detail: DayDetail | None = None
         self.info_cards = InfoCards(hass, entry)
-        self.camera_id: str | None = None
-        self.protect_error: str | None = None
-        self._protect: ProtectClient | None = None
         self._unsubs: list[Callable[[], None]] = []
         self._door_open: bool | None = None
         self._prebuffer: TsPrebuffer | None = None
         self._note = coordinator.journal.note("homekit")
+        self.protect = ProtectCamera(
+            hass, entry, self._camera_mac, self._handle_channels, self._note
+        )
         self._retries: dict[str, CALLBACK_TYPE] = {}
-        self._protect_failures = 0
         self._stopped = False
         self._outages: set[str] = set()
         self._port_issues: set[str] = set()
@@ -275,15 +262,7 @@ class HomeKitDoorbells:
                     translation_key="homekit_no_camera",
                 )
             return
-        self.sources = Sources(high=url)
-        if self.entry.data.get(CONF_PROTECT_API_KEY):
-            try:
-                async with asyncio.timeout(PROTECT_START_S):
-                    await self._async_read_protect(url)
-            except TimeoutError:
-                self._protect_failed(ProtectError("timeout"))
-        else:
-            self._delete_issue("protect_key")
+        await self.protect.async_start()
         if not subentries and not self._motion_wanted():
             return
         if subentries:
@@ -364,8 +343,8 @@ class HomeKitDoorbells:
 
     def _motion_source(self) -> str:
         """Return the smallest channel known now."""
-        assert self.sources is not None  # noqa: S101 - set before motion starts
-        return self.sources.low or self.sources.medium or self.sources.high
+        sources = self.protect.sources
+        return sources.low or sources.medium or sources.high
 
     # ----------------------------------------------------- self-recovery ---
 
@@ -411,89 +390,29 @@ class HomeKitDoorbells:
         self._outages.add(what)
         self._create_issue("stream_lost", reason=reason)
 
-    async def _async_read_protect(self, url: str) -> None:
-        """Find the Intercom in Protect: camera id and its other channels."""
+    def _camera_mac(self) -> str | None:
+        """Return what Protect knows the Intercom by."""
         intercom = self.intercom
-        if intercom is None:
-            return
-        protect = ProtectClient(
-            async_get_clientsession(
-                self.hass, verify_ssl=self.entry.data[CONF_VERIFY_SSL]
-            ),
-            self.entry.data[CONF_HOST],
-            self.entry.data[CONF_PROTECT_API_KEY],
-        )
-        try:
-            camera_id = await protect.find_camera(
-                serial_number(intercom) or intercom.id
-            )
-            streams = await protect.rtsps_streams(camera_id) if camera_id else {}
-        except ProtectError as err:
-            self._protect_failed(err)
-            return
-        self._protect_failures = 0
-        self._delete_issue("protect_key")
-        if camera_id is None:
-            self.protect_error = "intercom_not_found"
-            self._note("Protect does not list the Intercom")
-            return
-        self.protect_error = None
-        self._protect = protect
-        self.camera_id = camera_id
-        channels: dict[str, str] = {}
-        for channel, raw in streams.items():
-            try:
-                channels[channel] = normalize_stream_url(raw)
-            except InvalidStreamError:
-                continue
-        before = self.sources
-        self.sources = Sources(
-            high=url, medium=channels.get("medium"), low=channels.get("low")
-        )
-        for doorbell in self.doorbells.values():
-            doorbell.server.accessory.sources = self.sources
-        self._note(f"Protect lists the Intercom, channels: {', '.join(channels)}")
-        if self.motion is not None and self.sources != before:
-            # Go on with the small channel.
+        return (serial_number(intercom) or intercom.id) if intercom else None
+
+    async def _handle_channels(self) -> None:
+        """Go on with the small channel; the doorbells ask by themselves."""
+        if self.motion is not None:
             await self.motion.stop()
             self.motion.start()
-
-    def _protect_failed(self, err: ProtectError) -> None:
-        """Go on without Protect for now and ask again later."""
-        if self._protect_failures == 0:
-            _LOGGER.warning(
-                "Protect API: %s; Talkback and the small channels are off until it "
-                "answers",
-                err,
-            )
-        self._note(f"Protect API failed: {err.kind}")
-        self.protect_error = type(err).__name__
-        self._protect_failures += 1
-        if (
-            isinstance(err, ProtectAuthError)
-            and self._protect_failures >= AUTH_ATTEMPTS
-        ):
-            self._create_issue("protect_key")
-        self._retry(
-            "protect",
-            self._protect_failures - 1,
-            partial(self._async_read_protect, self.entry.data[CONF_RTSPS_URL]),
-        )
 
     async def _async_start_doorbell(
         self, subentry: ConfigSubentry, failures: int = 0
     ) -> None:
         """Serve one doorbell; if its port is taken, try again later."""
-        assert self.sources is not None  # noqa: S101
         intercom = self.intercom
         subentry_id = subentry.subentry_id
         port = int(subentry.data[CONF_HOMEKIT_PORT])
         has_lock = bool(subentry.data.get(CONF_HOMEKIT_LOCK, True))
-        has_protect = bool(self.entry.data.get(CONF_PROTECT_API_KEY))
         hooks = DoorbellHooks(
             unlock=self._unlock if has_lock else None,
-            open_talkback=self._talkback if has_protect else None,
-            fetch_image=self.async_fetch_image if has_protect else None,
+            open_talkback=self.protect.talkback if self.protect.configured else None,
+            fetch_image=self.protect.snapshot if self.protect.configured else None,
             gain_db=self._gain,
             crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,
@@ -504,7 +423,7 @@ class HomeKitDoorbells:
         )
         server = DoorbellServer(
             name=subentry.title,
-            sources=self.sources,
+            sources=lambda: self.protect.sources,
             address=await network.async_get_source_ip(self.hass),
             port=port,
             persist_file=persist_file(self.hass, self.entry.entry_id, subentry_id),
@@ -576,6 +495,7 @@ class HomeKitDoorbells:
     async def async_stop(self) -> None:
         """Stop everything; state files stay (idempotent)."""
         self._stopped = True
+        self.protect.async_stop()
         for unsub in (*self._unsubs, *self._retries.values()):
             unsub()
         self._unsubs.clear()
@@ -732,21 +652,6 @@ class HomeKitDoorbells:
             _LOGGER.warning("HomeKit could not unlock the Door", exc_info=True)
             raise
 
-    async def _talkback(self) -> tuple[str, int]:
-        if self._protect is None or self.camera_id is None:
-            msg = "Protect has not answered yet"
-            raise ProtectError(msg)
-        target = await self._protect.talkback(self.camera_id)
-        self._note("Talkback session opened")
-        return target
-
-    async def async_fetch_image(self) -> bytes:
-        """Return the whole current picture from Protect."""
-        if self._protect is None or self.camera_id is None:
-            msg = "Protect has not answered yet"
-            raise ProtectError(msg)
-        return await self._protect.snapshot(self.camera_id)
-
     # ------------------------------------------------------- diagnostics ---
 
     def _scene_state(self) -> dict[str, object] | None:
@@ -766,7 +671,6 @@ class HomeKitDoorbells:
     def as_diagnostics(self) -> dict[str, object]:
         """State of the doorbells, without codes, keys or addresses."""
         now = dt_util.utcnow().timestamp()
-        sources = self.sources
         doorbells = []
         for doorbell in self.doorbells.values():
             acc = doorbell.server.accessory
@@ -802,14 +706,7 @@ class HomeKitDoorbells:
                 }
             )
         return {
-            "channels": {
-                "high": bool(sources and sources.high),
-                "medium": bool(sources and sources.medium),
-                "low": bool(sources and sources.low),
-            },
-            "protect_api_key": bool(self.entry.data.get(CONF_PROTECT_API_KEY)),
-            "protect_camera_found": self.camera_id is not None,
-            "protect_error": self.protect_error,
+            **self.protect.as_diagnostics(),
             "motion_detection": self.motion is not None,
             "night_picture": (
                 {

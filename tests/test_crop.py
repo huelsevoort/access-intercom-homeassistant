@@ -36,7 +36,7 @@ from custom_components.unifi_access_intercom.protect import ProtectError
 
 from .conftest import RTSPS_URL, USER_INPUT
 from .test_hap import HIGH, calls, fake_ffmpeg  # noqa: F401 - fixture
-from .test_hap_live import doorbell, notes  # noqa: F401 - fixtures
+from .test_hap_live import channels, doorbell, notes  # noqa: F401 - fixtures
 
 CAMERA = "camera.front_door"
 CROP = {"x": 0.0, "y": 0.25, "width": 1.0, "height": 0.5}
@@ -306,11 +306,11 @@ async def test_where_the_page_gets_its_picture(
     stream = AsyncMock(return_value=None)
     with (
         patch.object(pages_module, "async_get_stream_image", stream),
-        patch.object(homekit, "async_fetch_image", AsyncMock(return_value=b"jpeg")),
+        patch.object(homekit.protect, "snapshot", AsyncMock(return_value=b"jpeg")),
     ):
         assert await (await web.get(f"{url}/image")).read() == b"jpeg"
         stream.assert_not_awaited()
-        homekit.async_fetch_image.side_effect = ProtectError("offline")
+        homekit.protect.snapshot.side_effect = ProtectError("offline")
         assert (await web.get(f"{url}/image")).status == 503
         stream.assert_awaited_once()
     with (
