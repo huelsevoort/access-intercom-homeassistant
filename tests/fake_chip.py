@@ -261,16 +261,16 @@ class FakeKernel:
         class Poll:
             def __init__(self) -> None:
                 self.real = real_poll()
-                self.fake: list[Device] = []
+                self.fake: list[tuple[Device, int]] = []
 
             def register(self, fd: int, events: int) -> None:
                 if fd in kernel.devices:
-                    self.fake.append(kernel.devices[fd])
+                    self.fake.append((kernel.devices[fd], events))
                 else:
                     self.real.register(fd, events)
 
             def poll(self, timeout: float) -> list[tuple[int, int]]:
-                fake = [(d.fd, d.ready()) for d in self.fake if d.ready()]
+                fake = [(d.fd, got) for d, e in self.fake if (got := d.ready() & e)]
                 return fake + self.real.poll(0 if fake else timeout)
 
         def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:

@@ -5,12 +5,14 @@ from __future__ import annotations
 import ctypes
 import io
 import os
+import select
 import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Iterator
 from fractions import Fraction
+from itertools import cycle
 from pathlib import Path
 from typing import Any
 
@@ -227,7 +229,9 @@ def make_chip() -> chip.Chip:
 
 
 def pictures_of(flv: bytes) -> list[chip.Coded]:
-    return list(chip.FlvReader().feed(flv))
+    reader = chip.FlvReader()
+    reader.room[: len(flv)] = flv
+    return [c._replace(data=bytes(c.data)) for c in reader.feed(len(flv))]
 
 
 def test_starts_with_a_keyframe(kernel: FakeKernel) -> None:
@@ -256,7 +260,8 @@ def test_limits(kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _work(unit: chip.Chip, kernel: FakeKernel) -> list[chip.Coded]:
     devices = (kernel.decoder, kernel.encoder)
-    return list(unit.work({d.fd: d.ready() for d in devices if d.ready()}))
+    ready = {d.fd: d.ready() for d in devices if d.ready()}
+    return [c._replace(data=bytes(c.data)) for c in unit.work(ready)]
 
 
 def test_broken_pictures_are_left_out(kernel: FakeKernel) -> None:
@@ -264,12 +269,61 @@ def test_broken_pictures_are_left_out(kernel: FakeKernel) -> None:
     coded = pictures_of(video())
     kernel.flags.append(chip.BROKEN)
     unit.decode(coded[0])
+    assert not _work(unit, kernel)  # now it knows the size
+    assert unit.busy
     assert not _work(unit, kernel)
     assert not unit.busy
     unit.decode(coded[1])
     assert not _work(unit, kernel)
     assert unit.busy
     assert [c.ms for c in _work(unit, kernel)] == [440]
+
+
+def test_an_error_of_the_chip_ends_it(kernel: FakeKernel) -> None:
+    unit = make_chip()
+    with pytest.raises(chip.ChipError, match="reports an error"):
+        list(unit.work({kernel.encoder.fd: select.POLLERR}))
+
+
+def test_the_reader_takes_blocks_of_any_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    flv = video()
+    whole = pictures_of(flv)
+    # So little room that the rest of a block has to move to the front.
+    monkeypatch.setattr(chip, "PIPE_SIZE", 4000)
+    monkeypatch.setattr(chip, "CODED_SIZE", 3000)
+    reader = chip.FlvReader()
+    pieces: list[chip.Coded] = []
+    at = 0
+    for size in cycle((1, 700, 5, 2500)):
+        block = flv[at : at + size]
+        reader.room[: len(block)] = block
+        pieces += [c._replace(data=bytes(c.data)) for c in reader.feed(len(block))]
+        at += size
+        if not block:
+            break
+    assert len(pieces) == FRAMES
+    assert pieces == whole
+    # A length that no picture has.
+    reader.room[:11] = bytes((9, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0))
+    with pytest.raises(chip.ChipError, match="too large"):
+        list(reader.feed(11))
+
+
+def test_the_writer_waits_for_a_keyframe() -> None:
+    writer = chip.FlvWriter()
+    start = chip.START_CODE
+    inter = chip.Coded(0, key=False, data=start + b"\x41abc")
+    assert not writer.wrap(inter)
+    assert not writer.wrap(chip.Coded(0, key=True, data=start + b"\x65abc"))
+    head = start + b"\x67\x64\0\x28\xaa" + start + b"\x68\xee"
+    first = b"".join(
+        writer.wrap(chip.Coded(40, key=True, data=head + start + b"\x65k"))
+    )
+    assert first.startswith(b"FLV")
+    assert b"".join(writer.wrap(inter)).endswith(b"\0\0\0\4\x41abc\0\0\0\x18")
+    # One with short start codes is taken apart.
+    short = chip.Coded(80, key=False, data=start[1:] + b"\x41a" + start[1:] + b"\x41b")
+    assert b"\0\0\0\2\x41a\0\0\0\2\x41b" in b"".join(writer.wrap(short))
 
 
 def test_another_size_ends_it(kernel: FakeKernel) -> None:

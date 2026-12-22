@@ -32,7 +32,7 @@ import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import IO, Any, Final, NamedTuple
+from typing import IO, Final, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -123,27 +123,43 @@ class _Patch:
         self.at = at
         self._over = value * alpha
         self._through = 1 - alpha
-        visible = alpha > 0
-        # Only the rounded corners need a mask; the rows between are copied.
-        full = np.flatnonzero(visible.all(axis=1))
-        first, last = (int(full[0]), int(full[-1]) + 1) if full.size else (0, 0)
-        self._middle = slice(first, last)
-        self._ends = [
-            (rows, visible[rows]) for rows in (slice(0, first), slice(last, None))
-        ]
         self._drawn: Plane = np.zeros(value.shape, np.uint8)
+        # Only the four rounded corners need a mask, everything else is copied.
+        visible = alpha > 0
+        top, bottom = _span(visible.all(axis=1))
+        ends = np.concatenate((visible[:top], visible[bottom:]))
+        left, right = _span(ends.all(axis=0))
+        self._solid = [
+            (slice(top, bottom), slice(None)),
+            (slice(0, top), slice(left, right)),
+            (slice(bottom, None), slice(left, right)),
+        ]
+        self._corners = [
+            ((rows, columns), visible[rows, columns])
+            for rows in (slice(0, top), slice(bottom, None))
+            for columns in (slice(0, left), slice(right, None))
+        ]
 
     def blend(self, plane: Plane) -> None:
         """Work out how the card looks over this picture."""
-        mixed = plane[self.at] * self._through + self._over
-        self._drawn = np.rint(mixed).astype(np.uint8)
+        # In one go: reading the chip's memory byte by byte is slow.
+        below = plane[self.at].copy()
+        mixed = below * self._through + self._over
+        np.rint(mixed, out=self._drawn, casting="unsafe")
 
     def write(self, plane: Plane) -> None:
         """Write the card as last worked out."""
-        target = plane[self.at]
-        target[self._middle] = self._drawn[self._middle]
-        for rows, visible in self._ends:
-            np.copyto(target[rows], self._drawn[rows], where=visible)
+        target, drawn = plane[self.at], self._drawn
+        for part in self._solid:
+            target[part] = drawn[part]
+        for part, visible in self._corners:
+            np.copyto(target[part], drawn[part], where=visible)
+
+
+def _span(full: NDArray[np.bool] | np.bool) -> tuple[int, int]:
+    """Return where the full rows or columns start and end."""
+    at = np.flatnonzero(full)
+    return (int(at[0]), int(at[-1]) + 1) if at.size else (0, 0)
 
 
 class Painter:
@@ -218,57 +234,74 @@ class Coded(NamedTuple):
 
     ms: int
     key: bool
-    data: bytes
+    data: bytes | memoryview
 
 
 class FlvReader:
-    """Takes the pictures out of ffmpeg's FLV."""
+    """Takes the pictures out of ffmpeg's FLV, without copying them."""
 
     def __init__(self) -> None:
         """Expect the file header first."""
-        self._data = bytearray()
+        self._data = memoryview(bytearray(2 * CODED_SIZE + PIPE_SIZE))
+        self._start = self._end = 0
         self._at_start = True
         self._headers = b""
 
-    def feed(self, data: bytes) -> Iterator[Coded]:
-        """Take a block and yield the pictures that are complete."""
-        self._data += data
+    @property
+    def room(self) -> memoryview:
+        """Where the next block goes."""
+        if self._start and len(self._data) - self._end < PIPE_SIZE:
+            rest = bytes(self._data[self._start : self._end])
+            self._data[: len(rest)] = rest
+            self._start, self._end = 0, len(rest)
+        return self._data[self._end :]
+
+    def feed(self, count: int) -> Iterator[Coded]:
+        """Take the bytes now in ``room`` and yield the pictures that are complete.
+
+        A picture is only good until the next one is asked for.
+        """
+        self._end += count
         if self._at_start:
-            if len(self._data) < len(_FLV_HEADER):
+            if self._end < len(_FLV_HEADER):
                 return
-            if self._data[:3] != b"FLV":
+            if bytes(self._data[:3]) != b"FLV":
                 msg = "ffmpeg sent no FLV"
                 raise ValueError(msg)
-            del self._data[: len(_FLV_HEADER)]
+            self._start = len(_FLV_HEADER)
             self._at_start = False
-        while len(self._data) >= _FLV_TAG:
-            end = _FLV_TAG + int.from_bytes(self._data[1:4])
-            if len(self._data) < end + 4:
+        while (at := self._start + _FLV_TAG) <= self._end:
+            size = int.from_bytes(self._data[self._start + 1 : self._start + 4])
+            if size > CODED_SIZE:
+                msg = "a picture is too large for the video chip"
+                raise ChipError(msg)
+            if at + size + 4 > self._end:
                 return
-            tag = bytes(self._data[:end])
-            del self._data[: end + 4]
+            tag, self._start = self._data[self._start : at + size], at + size + 4
             if (coded := self._picture(tag)) is not None:
                 yield coded
+        if self._start == self._end:
+            self._start = self._end = 0
 
-    def _picture(self, tag: bytes) -> Coded | None:
+    def _picture(self, tag: memoryview) -> Coded | None:
         if tag[0] != _FLV_VIDEO:
             return None
         frame, kind = tag[_FLV_TAG], tag[_FLV_TAG + 1]
         body = tag[_FLV_TAG + 5 :]
         if kind == 0:
-            self._headers = _headers(body)
+            self._headers = _headers(bytes(body))
         if kind != 1:
             return None
-        key = frame >> 4 == 1
-        nals = []
+        # A length is in front of every part; a start code is as long.
         at = 0
         while at < len(body):
             size = int.from_bytes(body[at : at + 4])
-            nals.append(body[at + 4 : at + 4 + size])
+            body[at : at + 4] = START_CODE
             at += 4 + size
-        data = b"".join(START_CODE + nal for nal in nals)
         ms = int.from_bytes(tag[4:7]) | tag[7] << 24
-        return Coded(ms, key, self._headers + data if key else data)
+        if frame >> 4 == 1:
+            return Coded(ms, key=True, data=self._headers + body)
+        return Coded(ms, key=False, data=body)
 
 
 def _headers(avcc: bytes) -> bytes:
@@ -292,18 +325,28 @@ class FlvWriter:
         """Start with the file header."""
         self._started = False
 
-    def wrap(self, coded: Coded) -> bytes:
-        """Return a picture as FLV; nothing before the first keyframe."""
-        nals = [nal for nal in _split(coded.data) if nal]
+    def wrap(self, coded: Coded) -> list[bytes | memoryview]:
+        """Return a picture as FLV, in parts; nothing before the first keyframe."""
+        if not coded.key and coded.data[:4] == START_CODE:
+            if not self._started:
+                return []
+            # The rest is one piece: ffmpeg finds further start codes itself.
+            size = len(coded.data) - 4
+            head = bytes((_AVC_INTER, 1, 0, 0, 0)) + size.to_bytes(4)
+            return _tag(coded.ms, head, coded.data[4:])
+        nals = [nal for nal in _split(bytes(coded.data)) if nal]
         headers = {nal[0] & 0x1F: nal for nal in nals if nal[0] & 0x1F in (_SPS, _PPS)}
-        out = b""
+        out: list[bytes | memoryview] = []
         if not self._started:
             if len(headers) < 2:  # noqa: PLR2004 - an SPS and a PPS
-                return b""
+                return []
             sps, pps = headers[_SPS], headers[_PPS]
             config = b"\1" + sps[1:4] + b"\xff\xe1" + len(sps).to_bytes(2) + sps
             config += b"\1" + len(pps).to_bytes(2) + pps
-            out = _FLV_HEADER + _tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)) + config)
+            out = [
+                _FLV_HEADER,
+                *_tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config),
+            ]
             self._started = True
         body = b"".join(
             len(nal).to_bytes(4) + nal
@@ -311,7 +354,7 @@ class FlvWriter:
             if nal[0] & 0x1F not in (_SPS, _PPS)
         )
         frame = _AVC_KEY if coded.key else _AVC_INTER
-        return out + _tag(coded.ms, bytes((frame, 1, 0, 0, 0)) + body)
+        return out + _tag(coded.ms, bytes((frame, 1, 0, 0, 0)), body)
 
 
 def _split(data: bytes) -> list[bytes]:
@@ -319,10 +362,11 @@ def _split(data: bytes) -> list[bytes]:
     return [nal.removesuffix(b"\0") for nal in data.split(START_CODE[1:])]
 
 
-def _tag(ms: int, body: bytes) -> bytes:
-    head = bytes((_FLV_VIDEO,)) + len(body).to_bytes(3)
-    head += (ms & 0xFFFFFF).to_bytes(3) + bytes((ms >> 24 & 0xFF, 0, 0, 0))
-    return head + body + (len(head) + len(body)).to_bytes(4)
+def _tag(ms: int, head: bytes, body: bytes | memoryview) -> list[bytes | memoryview]:
+    size = len(head) + len(body)
+    tag = bytes((_FLV_VIDEO,)) + size.to_bytes(3)
+    tag += (ms & 0xFFFFFF).to_bytes(3) + bytes((ms >> 24 & 0xFF, 0, 0, 0))
+    return [tag + head, body, (_FLV_TAG + size).to_bytes(4)]
 
 
 # ------------------------------------------------------------------- V4L2 ---
@@ -532,7 +576,12 @@ class Queue:
         self._memory = memory
         self.count = 0
         self.queued = 0
-        self.maps: list[mmap.mmap] = []
+        self.maps: list[memoryview] = []
+        # One for all calls: they are many, and the chip copies it.
+        self._plane = BufferPlane()
+        self._buffer = Buffer(
+            queue=kind, memory=memory, planes=ctypes.pointer(self._plane), length=1
+        )
 
     def format(self) -> Format:
         """Return the current format."""
@@ -567,11 +616,10 @@ class Queue:
         if self._memory != MMAP:
             return
         for index in range(self.count):
-            plane = BufferPlane()
-            fcntl.ioctl(self._fd, QUERY_BUFFER, self._buffer(index, plane))
-            self.maps.append(
-                mmap.mmap(self._fd, plane.length, offset=plane.place & 0xFFFFFFFF)
-            )
+            self._buffer.index = index
+            fcntl.ioctl(self._fd, QUERY_BUFFER, self._buffer)
+            size, offset = self._plane.length, self._plane.place & 0xFFFFFFFF
+            self.maps.append(memoryview(mmap.mmap(self._fd, size, offset=offset)))
 
     def export(self, index: int) -> int:
         """Return a dmabuf of a buffer, for the other half of the chip."""
@@ -587,34 +635,23 @@ class Queue:
         self, index: int, used: int = 0, ms: int = 0, *, dmabuf: int = 0, size: int = 0
     ) -> None:
         """Hand a buffer to the chip."""
-        plane = BufferPlane(used=used, length=size, place=dmabuf)
-        buffer = self._buffer(index, plane)
-        buffer.field = 1
+        plane, buffer = self._plane, self._buffer
+        plane.used, plane.length, plane.place = used, size, dmabuf
+        buffer.index, buffer.flags, buffer.field = index, 0, 1
         buffer.seconds, buffer.micros = ms // 1000, ms % 1000 * 1000
         fcntl.ioctl(self._fd, QUEUE_BUFFER, buffer)
         self.queued += 1
 
-    def finished(self) -> Iterator[Done]:
-        """Take back the buffers the chip has finished with."""
-        while True:
-            plane = BufferPlane()
-            buffer = self._buffer(0, plane)
-            try:
-                fcntl.ioctl(self._fd, TAKE_BUFFER, buffer)
-            except BlockingIOError:
-                return
-            self.queued -= 1
-            ms = round(buffer.seconds * 1000 + buffer.micros / 1000)
-            yield Done(buffer.index, plane.used, ms, buffer.flags)
-
-    def _buffer(self, index: int, plane: BufferPlane) -> Buffer:
-        return Buffer(
-            index=index,
-            queue=self._kind,
-            memory=self._memory,
-            planes=ctypes.pointer(plane),
-            length=1,
-        )
+    def take(self) -> Done | None:
+        """Take back a buffer that the chip has finished with, None without one."""
+        buffer = self._buffer
+        try:
+            fcntl.ioctl(self._fd, TAKE_BUFFER, buffer)
+        except BlockingIOError:
+            return None
+        self.queued -= 1
+        ms = buffer.seconds * 1000 + (buffer.micros + 500) // 1000
+        return Done(buffer.index, self._plane.used, ms, buffer.flags)
 
 
 def find_device(name: str, root: Path = DEVICES) -> str | None:
@@ -660,7 +697,7 @@ class Chip:
         self._coded.set_format(H264, size=CODED_SIZE)
         self._coded.allocate(CODED_BUFFERS)
         self._coded.start()
-        self._free = deque(range(self._coded.count))
+        self._unused = list(range(self._coded.count))
         self._pictures = Queue(self._decoder, CAPTURE)
         self._painted = Queue(self._encoder, OUTPUT, DMABUF)
         self._result = Queue(self._encoder, CAPTURE)
@@ -680,53 +717,68 @@ class Chip:
         self._synced = self._synced or coded.key
         if not self._synced:
             return
-        self._waiting.append(coded)
-        if len(self._waiting) > MAX_WAITING:
-            msg = "the video chip does not keep up"
-            raise ChipError(msg)
         self._feed()
+        if self._waiting or not self._put(coded):
+            self._waiting.append(coded._replace(data=bytes(coded.data)))
+            if len(self._waiting) > MAX_WAITING:
+                msg = "the video chip does not keep up"
+                raise ChipError(msg)
 
     def _feed(self) -> None:
-        while self._waiting and self._free:
-            coded, index = self._waiting.popleft(), self._free.popleft()
-            if len(coded.data) > len(self._coded.maps[index]):
-                msg = "a picture is too large for the video chip"
-                raise ChipError(msg)
-            self._coded.maps[index][: len(coded.data)] = coded.data
-            self._coded.put(index, len(coded.data), coded.ms)
-            self._taken += 1
+        while self._waiting and self._put(self._waiting[0]):
+            self._waiting.popleft()
+
+    def _put(self, coded: Coded) -> bool:
+        """Give a picture to the decoder, unless all buffers are in use."""
+        if not self._unused:
+            if (done := self._coded.take()) is None:
+                return False
+            self._unused.append(done.buffer)
+        size = len(coded.data)
+        if size > CODED_SIZE:
+            msg = "a picture is too large for the video chip"
+            raise ChipError(msg)
+        index = self._unused.pop()
+        self._coded.maps[index][:size] = coded.data
+        self._coded.put(index, size, coded.ms)
+        self._taken += 1
+        return True
 
     def watch(self, poll: select.poll) -> None:
-        """Say what the chip may have news about."""
+        """Say what the chip may have news about.
+
+        Only pictures that come out: buffers that went in are taken back when
+        they are needed. That halves the work here.
+        """
         # A side without any buffer reports an error for ever: leave it out.
         if self._coded.queued or self._pictures.queued:
-            poll.register(
-                self._decoder, select.POLLIN | select.POLLOUT | select.POLLPRI
-            )
-        if self._painted.queued or self._result.queued:
-            poll.register(self._encoder, select.POLLIN | select.POLLOUT)
+            poll.register(self._decoder, select.POLLIN | select.POLLPRI)
+        if self._result.queued:
+            poll.register(self._encoder, select.POLLIN)
 
     def work(self, ready: dict[int, int]) -> Iterator[Coded]:
-        """Move everything on that is finished; yield the encoded pictures."""
-        if self._decoder in ready:
-            if ready[self._decoder] & select.POLLPRI:
-                self._take_event()
-            for done in self._coded.finished():
-                self._free.append(done.buffer)
+        """Move on what is finished; yield an encoded picture if there is one.
+
+        It is only good until the iterator goes on.
+        """
+        decoder, encoder = ready.get(self._decoder, 0), ready.get(self._encoder, 0)
+        if (decoder | encoder) & select.POLLERR:
+            msg = "the video chip reports an error"
+            raise ChipError(msg)
+        if decoder & select.POLLPRI:
+            self._take_event()
+        if decoder:
             self._feed()
-        if not self._pictures.count:
-            return
-        if self._encoder in ready:
-            for done in self._painted.finished():
-                self._pictures.put(done.buffer)
-        if self._decoder in ready:
-            self._paint()
-        if self._encoder in ready:
-            for done in self._result.finished():
-                data = self._result.maps[done.buffer][: done.used]
-                self._result.put(done.buffer)
-                self.made += 1
-                yield Coded(done.ms, bool(done.flags & KEYFRAME), data)
+        if decoder & select.POLLIN and (done := self._pictures.take()):
+            self._paint(done)
+        if encoder & select.POLLIN and (done := self._result.take()):
+            # The encoder works in order: only the last one can still be in use.
+            while self._painted.queued > 1 and (old := self._painted.take()):
+                self._pictures.put(old.buffer)
+            self.made += 1
+            data = self._result.maps[done.buffer][: done.used]
+            yield Coded(done.ms, bool(done.flags & KEYFRAME), data)
+            self._result.put(done.buffer)
 
     def _take_event(self) -> None:
         event = Event()
@@ -734,20 +786,19 @@ class Chip:
         if event.event == SOURCE_CHANGE:
             self._size_known()
 
-    def _paint(self) -> None:
-        for done in self._pictures.finished():
-            if done.flags & BROKEN or not done.used:
-                self._pictures.put(done.buffer)
-                self._taken -= 1
-                continue
-            self._painter.paint(self._planes[done.buffer])
-            self._painted.put(
-                done.buffer,
-                self._picture_size,
-                done.ms,
-                dmabuf=self._dmabufs[done.buffer],
-                size=self._picture_size,
-            )
+    def _paint(self, done: Done) -> None:
+        if done.flags & BROKEN or not done.used:
+            self._pictures.put(done.buffer)
+            self._taken -= 1
+            return
+        self._painter.paint(self._planes[done.buffer])
+        self._painted.put(
+            done.buffer,
+            self._picture_size,
+            done.ms,
+            dmabuf=self._dmabufs[done.buffer],
+            size=self._picture_size,
+        )
 
     def _size_known(self) -> None:
         """Set up everything that depends on the size of the pictures."""
@@ -804,7 +855,7 @@ class Chip:
             fcntl.ioctl(self._encoder, SET_CONTROL, Control(id=control, value=value))
 
 
-def _planes(memory: mmap.mmap, line: int, height: int) -> tuple[Plane, ...]:
+def _planes(memory: memoryview, line: int, height: int) -> tuple[Plane, ...]:
     """Return brightness and the two colours of a picture in the chip's memory."""
     data = np.frombuffer(memory, np.uint8)
     luma, chroma = line * height, line // 2 * (height // 2)
@@ -824,8 +875,17 @@ def _die_with_parent() -> None:
     ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
 
 
-def _spawn(command: Sequence[str], **pipes: Any) -> subprocess.Popen[bytes]:  # noqa: ANN401
-    return subprocess.Popen(command, preexec_fn=_die_with_parent, **pipes)  # noqa: S603, PLW1509
+def _spawn(
+    command: Sequence[str], stdin: int, stdout: int | None = None
+) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(  # noqa: S603
+        command,
+        preexec_fn=_die_with_parent,  # noqa: PLW1509
+        # Room for a whole keyframe, so that neither side waits for the other.
+        pipesize=PIPE_SIZE,
+        stdin=stdin,
+        stdout=stdout,
+    )
 
 
 class Relay:
@@ -836,13 +896,13 @@ class Relay:
     ) -> None:
         """``cards`` brings messages for ``read_cards``."""
         self._chip = chip
-        self._sender = sender
+        self._sender = sender.fileno()
         self._reader = FlvReader()
         self._writer = FlvWriter()
         self._message = bytearray()
         # What still comes in, and who takes it.
-        self._camera = camera.fileno()
-        self._inputs = {self._camera: self._video, cards.fileno(): self._show}
+        self._camera, self._cards = camera.fileno(), cards.fileno()
+        self._inputs = {self._camera: self._video, self._cards: self._show}
         # When the last picture came out, and when the first one went in after
         # it. The chip may keep a picture until it gets the next: only silence
         # after new ones is a hang, a pause of the camera is none.
@@ -859,9 +919,7 @@ class Relay:
                 poll.register(source, select.POLLIN)
             ready = dict(poll.poll((DRAIN_S if ended else STALL_S) * 1000))
             for source in self._inputs.keys() & ready.keys():
-                if block := os.read(source, PIPE_SIZE):
-                    self._inputs[source](block)
-                else:
+                if not self._inputs[source]():
                     del self._inputs[source]
             self._send(ready)
             now = time.monotonic()
@@ -871,21 +929,25 @@ class Relay:
             if ended and now - self._heard >= DRAIN_S:
                 return
 
-    def _show(self, block: bytes) -> None:
+    def _show(self) -> int:
+        block = os.read(self._cards, PIPE_SIZE)
         self._message += block
         while (cards := read_cards(self._message)) is not None:
             self._chip.show(cards)
+        return len(block)
 
-    def _video(self, block: bytes) -> None:
-        for coded in self._reader.feed(block):
+    def _video(self) -> int:
+        count = os.readinto(self._camera, self._reader.room)
+        for coded in self._reader.feed(count):
             self._chip.decode(coded)
             if self._asked is None and self._chip.busy:
                 self._asked = time.monotonic()
+        return count
 
     def _send(self, ready: dict[int, int]) -> None:
         for coded in self._chip.work(ready):
-            self._sender.write(self._writer.wrap(coded))
-            self._sender.flush()
+            if parts := self._writer.wrap(coded):
+                os.writev(self._sender, parts)
             self._heard = time.monotonic()
             self._asked = None
 
@@ -902,10 +964,8 @@ def main(argv: Sequence[str]) -> int:
         print("no video chip", file=sys.stderr)  # noqa: T201
         return 1
     # ffmpeg takes a second to connect: start it before anything else.
-    camera = _spawn(
-        commands[1:middle], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
-    )
-    sender = _spawn(commands[middle + 1 :], stdin=subprocess.PIPE)
+    camera = _spawn(commands[1:middle], subprocess.DEVNULL, subprocess.PIPE)
+    sender = _spawn(commands[middle + 1 :], subprocess.PIPE)
     assert camera.stdout is not None  # noqa: S101
     assert sender.stdin is not None  # noqa: S101
     try:
