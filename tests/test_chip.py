@@ -184,6 +184,7 @@ def test_without_a_chip(
     (tmp_path / "video11").mkdir()
     (tmp_path / "video11" / "name").write_text(f"{chip.ENCODER}\n")
     assert chip.find_device(chip.ENCODER, tmp_path) == "/dev/video11"
+    assert not chip.present()
     monkeypatch.setattr(chip, "find_device", lambda _name: None)
     assert chip.main(["--fps", "30", "--kbps", "1", "--", "a", "--", "b"]) == 1
     assert "no video chip" in capfd.readouterr().err

@@ -625,6 +625,11 @@ def find_device(name: str, root: Path = DEVICES) -> str | None:
     return None
 
 
+def present() -> bool:
+    """Say whether this machine has the video chip of a Raspberry Pi."""
+    return None not in (find_device(DECODER), find_device(ENCODER))
+
+
 class ChipError(Exception):
     """The chip does not do what it should."""
 

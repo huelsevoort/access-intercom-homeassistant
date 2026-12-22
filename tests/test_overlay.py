@@ -21,6 +21,7 @@ from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
+from custom_components.unifi_access_intercom import overlay as module
 from custom_components.unifi_access_intercom import pages as pages_module
 from custom_components.unifi_access_intercom.const import (
     CONF_AUDIO_GAIN,
@@ -543,6 +544,7 @@ async def test_place_on_the_page(
         "layout": None,
         "crop": None,
         "night": True,
+        "chip": False,
         "scale": [0.5, 2.5],
         "unit": 4,
     }
@@ -568,6 +570,25 @@ async def test_place_on_the_page(
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_OVERLAY] == LAYOUT
     assert (await web.get(f"{url}/card/live/clock")).status == 404
+
+
+async def test_page_knows_the_video_chip(
+    hass: HomeAssistant,
+    mock_client: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Not needed so far: it is enough that there is one.
+    entry = await setup_entry(hass, {CONF_NIGHT_PICTURE: True})
+    monkeypatch.setattr(module, "present", lambda: True)
+    assert await module._async_has_chip(hass, entry)
+    homekit = _homekit(entry)
+    homekit.night.chip = False
+    assert await module._async_has_chip(hass, entry)
+    # Cards by day are on: what counts is whether it worked.
+    hass.config_entries.async_update_entry(entry, options={CONF_OVERLAY: LAYOUT})
+    assert not await module._async_has_chip(hass, entry)
+    homekit.night.chip = True
+    assert await module._async_has_chip(hass, entry)
 
 
 async def test_page_needs_a_running_entry(

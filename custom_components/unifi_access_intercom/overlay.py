@@ -24,6 +24,7 @@ from .const import CONF_NIGHT_PICTURE, CONF_OVERLAY
 from .crop import entry_crop
 from .day_detail import Stage
 from .entity import site_intercom
+from .hap.chip import present
 from .hap.ffmpeg import DAY_FPS, NIGHT_HEIGHT, NIGHT_WIDTH
 from .hap.overlay import (
     MAX_SCALE,
@@ -231,6 +232,16 @@ class InfoCards:
         return Card("video", self._texts["video"], ", ".join(parts))
 
 
+async def _async_has_chip(
+    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
+) -> bool:
+    """Say whether cards by day are drawn on the video chip."""
+    homekit = entry.runtime_data.homekit
+    if homekit and homekit.night and entry_layout(entry).encodes_by_day:
+        return homekit.night.chip  # it was tried
+    return await hass.async_add_executor_job(present)
+
+
 class OverlayView(PageView):
     """The page, and where it saves the layout."""
 
@@ -247,6 +258,7 @@ class OverlayView(PageView):
             "layout": None if layout.empty else layout.as_dict(),
             "crop": crop.as_dict() if crop else None,
             "night": bool(entry.options.get(CONF_NIGHT_PICTURE, False)),
+            "chip": await _async_has_chip(request.app[KEY_HASS], entry),
             "scale": [MIN_SCALE, MAX_SCALE],
             "unit": PAGE_UNIT,
         }
