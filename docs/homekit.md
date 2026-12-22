@@ -9,7 +9,7 @@ Every Call target can become a video doorbell in Apple Home. The integration con
   </picture>
 </p>
 
-This part is new. Automated tests cover it, but ringing, recording and Talkback still have to be tested at a real door.
+This part is new. Ringing, recording and Talkback work, tested so far at one real door.
 
 ## Set it up
 

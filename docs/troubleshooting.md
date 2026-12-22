@@ -78,7 +78,7 @@ The token, the UniFi OS API key, the host, the key of the camera stream, the web
 ## Known limitations
 
 - **Talkback** works with the [HomeKit doorbell](homekit.md), but not from a Home Assistant dashboard.
-- **The HomeKit doorbell** is new. Ringing, recording and Talkback still have to be tested at a real door. See [its limits](homekit.md#limits).
+- **The HomeKit doorbell** is new. Ringing, recording and Talkback work, tested so far at one real door. See [its limits](homekit.md#limits).
 - **Night picture**: the edges that night previews take over from the day do not prove what was there. See [Night picture](homekit.md#night-picture).
 - **Several Intercoms on one console** share one camera address. The Intercom with the lowest id gets the camera and the switches for evacuation and lockdown, and all HomeKit doorbells show this Intercom.
 - **Finding the console** works if it is Home Assistant's router or in one of Home Assistant's networks. Otherwise you enter its address by hand.

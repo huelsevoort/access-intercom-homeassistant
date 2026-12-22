@@ -281,7 +281,7 @@ The console pushes changes over an open connection. Once an hour the integration
 ## Known limitations
 
 - You can speak through the Intercom from Apple Home, but not from a Home Assistant dashboard.
-- The HomeKit doorbell is new. Ringing, recording and Talkback still have to be tested at a real door.
+- The HomeKit doorbell is new. Ringing, recording and Talkback work, tested so far at one real door.
 - With several Intercoms on one console, only one of them gets the camera and the evacuation and lockdown switches.
 - If the console is neither Home Assistant's router nor in one of its networks, you enter its address by hand.
 - Users, groups, access policies and schedules are managed in the UniFi Access app.
