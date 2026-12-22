@@ -377,7 +377,7 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     chip_log: Path,
 ) -> None:
     session: dict[str, Any] = {"id": "s"}
-    for height, source, kbps in ((1600, HIGH, 6000), (360, LOW, 540)):
+    for height, source, kbps in ((1600, HIGH, 6000), (360, MEDIUM, 3840)):
         chip_log.unlink(missing_ok=True)
         assert await doorbell.start_stream(session, {**LIVE_CONFIG, "height": height})
         await until(lambda: chip_log.exists() and chip_log.read_text())
@@ -390,6 +390,21 @@ async def test_the_chip_draws_cards_into_the_full_picture(
         assert cards > 1000
         assert doorbell.hooks.night
         assert not doorbell.hooks.night.active
+
+
+@pytest.mark.usefixtures("socket_enabled", "chip_log")
+async def test_a_larger_picture_does_not_interrupt_the_chip(
+    doorbell: IntercomDoorbell,  # noqa: F811
+) -> None:
+    session: dict[str, Any] = {"id": "s"}
+    assert await doorbell.start_stream(session, {**LIVE_CONFIG, "height": 360})
+    live = session["live"]
+    running = live.process
+    assert await doorbell.reconfigure_stream(session, {"width": 1280, "height": 720})
+    assert live.process is running
+    assert live.restarts == 0
+    assert live.facts()["asked_for"].startswith("1280x720")
+    await doorbell.stop_stream(session)
 
 
 @pytest.mark.usefixtures("socket_enabled", "chip_log")

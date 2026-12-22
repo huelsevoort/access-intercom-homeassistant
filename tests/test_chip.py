@@ -13,7 +13,7 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from fractions import Fraction
-from itertools import cycle
+from itertools import cycle, pairwise
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +249,22 @@ def test_reports_how_the_video_flows(
     assert sum(report["took"][0] for report in reports) == FRAMES
     middle, most, longest = next(r["took"] for r in reports if r["took"][0])[1:]
     assert 0 <= middle <= most <= longest
+
+
+def test_pictures_leave_as_evenly_as_they_were_taken() -> None:
+    pacer = chip.Pacer()
+    # The chip takes 30, 50 or 40 ms for a picture.
+    ready = [i * 0.04 + (0.03, 0.05, 0.04)[i % 3] for i in range(60)]
+    sent = [pacer.due(i * 40, at) for i, at in enumerate(ready)]
+    assert all(at <= due for at, due in zip(ready, sent, strict=True))
+    gaps = [b - a for a, b in pairwise(sent[2:])]
+    assert max(gaps) - min(gaps) < 0.003
+    # A long wait at the start is given up again, bit by bit.
+    slow = chip.Pacer()
+    slow.due(0, 1.0)
+    assert slow.due(40, 0.1) == pytest.approx(0.1 + chip.MAX_HOLD_S)
+    waits = [slow.due(i * 40, i * 0.04 + 0.06) - i * 0.04 for i in range(2, 300)]
+    assert waits[-1] == pytest.approx(0.06)
 
 
 def test_pictures_have_the_time_to_show_them() -> None:

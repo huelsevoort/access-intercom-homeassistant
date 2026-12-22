@@ -60,6 +60,12 @@ CODED_BUFFERS: Final = 6
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
+# The chip takes longer for some pictures than for others. They are held back
+# for as long as the slowest of the last seconds took, but no longer than this,
+# so that they leave as evenly as they were taken.
+MAX_HOLD_S: Final = 0.1
+# How much of that is given up again with every picture.
+HOLD_LESS_S: Final = 0.0005
 # How often this program reports on stderr how the video flows, and what such
 # a line starts with.
 PACE_S: Final = 5.0
@@ -904,6 +910,24 @@ def _spawn(
     )
 
 
+class Pacer:
+    """Says when a picture is to be sent."""
+
+    def __init__(self) -> None:
+        """Send the first picture at once."""
+        self._behind: float | None = None
+
+    def due(self, ms: int, now: float) -> float:
+        """Return when to send a picture that is ready now."""
+        behind = now - ms / 1000
+        if self._behind is None or behind > self._behind:
+            self._behind = behind
+        else:
+            less = self._behind - HOLD_LESS_S
+            self._behind = min(max(less, behind), behind + MAX_HOLD_S)
+        return ms / 1000 + self._behind
+
+
 class Pace:
     """How evenly pictures come in and go out, and how long they take.
 
@@ -973,6 +997,9 @@ class Relay:
         self._writer = FlvWriter()
         self._message = bytearray()
         self._pace = Pace()
+        self._pacer = Pacer()
+        # Pictures that wait for their time.
+        self._held: deque[tuple[float, int, bytes]] = deque()
         # What still comes in, and who takes it.
         self._camera, self._cards = camera.fileno(), cards.fileno()
         self._inputs = {self._camera: self._video, self._cards: self._show}
@@ -990,18 +1017,22 @@ class Relay:
             self._chip.watch(poll)
             for source in self._inputs:
                 poll.register(source, select.POLLIN)
-            ready = dict(poll.poll((DRAIN_S if ended else STALL_S) * 1000))
+            wait = DRAIN_S if ended else STALL_S
+            if self._held:
+                wait = max(0.0, self._held[0][0] - time.monotonic())
+            ready = dict(poll.poll(wait * 1000))
             for source in self._inputs.keys() & ready.keys():
                 if not self._inputs[source]():
                     del self._inputs[source]
-            self._send(ready)
+            self._take(ready)
             now = time.monotonic()
+            self._send(now)
             if self._asked is not None and now - self._asked >= STALL_S:
                 msg = "the video chip does not answer"
                 raise ChipError(msg)
             if report := self._pace.report():
                 print(report, file=sys.stderr, flush=True)  # noqa: T201
-            if ended and now - self._heard >= DRAIN_S:
+            if ended and not self._held and now - self._heard >= DRAIN_S:
                 return
 
     def _show(self) -> int:
@@ -1020,13 +1051,19 @@ class Relay:
                 self._asked = time.monotonic()
         return count
 
-    def _send(self, ready: dict[int, int]) -> None:
+    def _take(self, ready: dict[int, int]) -> None:
         for coded in self._chip.work(ready):
-            if parts := self._writer.wrap(coded):
-                os.writev(self._sender, parts)
-                self._pace.went(coded.ms)
-            self._heard = time.monotonic()
+            now = self._heard = time.monotonic()
             self._asked = None
+            if parts := self._writer.wrap(coded):
+                due = self._pacer.due(coded.ms, now)
+                self._held.append((due, coded.ms, b"".join(parts)))
+
+    def _send(self, now: float) -> None:
+        while self._held and self._held[0][0] <= now:
+            _, ms, data = self._held.popleft()
+            os.write(self._sender, data)
+            self._pace.went(ms)
 
 
 def main(argv: Sequence[str]) -> int:

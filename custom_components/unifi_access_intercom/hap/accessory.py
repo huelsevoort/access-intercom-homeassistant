@@ -446,6 +446,10 @@ class IntercomDoorbell(Camera):
         height = int(stream_config.get("height") or 1600)
         if making in (Making.NIGHT, Making.CARDS):
             height = min(height, NIGHT_HEIGHT)
+        elif making is Making.CHIP:
+            # iOS asks for a small picture first and for a larger one after
+            # 10 s. A new start then would stop the picture for seconds.
+            height = max(height, HEIGHTS[1])
         return self.sources.for_height(height)
 
     async def _live_command(
@@ -649,14 +653,14 @@ class IntercomDoorbell(Camera):
         live: LiveView | None = session_info.get("live")
         if live is None:
             return await self.start_stream(session_info, stream_config)
-        source = self._source_for(stream_config, live.making)
+        live.config.update(stream_config)
+        source = self._source_for(live.config, live.making)
         if (
             self.sources.rank(source) <= self.sources.rank(live.source)
             or live.restarts >= MAX_LIVE_RESTARTS
         ):
             return True
         live.source = source
-        live.config.update(stream_config)
         live.restarts += 1
         proc, live.process = live.process, None
         if proc is not None:
