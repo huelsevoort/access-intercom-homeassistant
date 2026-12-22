@@ -16,13 +16,27 @@ def test_starts_low_and_gets_everything_within_seconds() -> None:
     assert Bandwidth(2000, 1500).kbps == 1500
 
 
-def test_gets_less_when_packets_are_lost_and_comes_back_slowly() -> None:
+def test_gets_less_when_packets_are_lost() -> None:
     view = Bandwidth(2000, 6000)
     view.adapt(0)
-    assert view.adapt(5) == 4000  # some: it stays
-    assert view.adapt(1) == 4320  # and grows slowly from now on
-    assert view.adapt(50) == 3240
-    assert [view.adapt(100) for _ in range(6)][-1] == LEAST_KBPS
+    assert view.adapt(1) == 4000  # a few: it stays
+    assert view.adapt(10) == 3000
+    assert view.adapt(10) == 3000  # those were on their way before
+    assert view.adapt(10) == 2250
+    assert [view.adapt(100) for _ in range(20)][-1] == LEAST_KBPS
+
+
+def test_stays_below_what_did_not_arrive() -> None:
+    view = Bandwidth(4000, 6000)
+    assert view.adapt(20) == 2800
+    # Back to 85 % of it soon, and from there on slowly.
+    assert [view.adapt(0) for _ in range(5)] == [3024, 3266, 3400, 3434, 3468]
+    for _ in range(15):
+        slow = view.adapt(0)
+    assert slow == 4026
+    # The connection has become better.
+    assert view.adapt(0) == round(slow * 1.08)
+    assert [view.adapt(0) for _ in range(9)][-1] == 6000
 
 
 def test_a_controller_that_never_reports_gets_everything() -> None:

@@ -222,6 +222,9 @@ def test_reports_tell_the_way_there_and_back() -> None:
     # The worst since it was asked for last.
     assert reception.take_loss() == 25
     assert reception.take_loss() is None
+    # One packet in 256 stops the picture as well.
+    hears(0.1, 1)
+    assert 0 < (reception.take_loss() or 0) < 1
 
 
 async def test_ends_if_nobody_ever_reports(
@@ -697,7 +700,7 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     assert shared.encoder.active
     assert "(info cards) (video chip)" in notes[-1]
     await until(lambda: shown.facts()["chip"])
-    assert (shown.facts()["fps"], shown.facts()["pictures_missed"]) == (29.6, 3)
+    assert (shown.facts()["fps"], shown.facts()["pictures_missed"]) == (29.6, None)
     await shown.stop()
     assert not shared.encoder.active
     args, cards = json.loads(chip_log.read_text())
@@ -717,9 +720,12 @@ args = sys.argv[1:]
 stored = os.read(int(args[args.index("--start") + 1]), 1 << 20)
 def tell(what):
     print("pace " + json.dumps(what), file=sys.stderr, flush=True)
-tell({{"news": "first", "left_out": 0}})
-tell({{"news": "live", "left_out": 40}})
 report = {{"seconds": 5.0, "out": [150], "missing": 1, "left_out": 42}}
+tell({{"news": "first"}})
+tell(report)
+tell({{"news": "live"}})
+tell(report)
+report |= {{"missing": 1, "left_out": 2}}
 tell({{"stored": len(stored), "args": args[:args.index("--")], **report}})
 data = bytearray()
 while block := sys.stdin.buffer.read1():
@@ -770,7 +776,7 @@ async def test_a_view_starts_with_the_video_buffer(
     assert facts()["from_buffer"]
     assert list(facts()["seconds_until"]) == ["first", "live"]
     assert 0 < facts()["seconds_until"]["first"] < 10
-    told, *rates = facts()["chip"]
+    told, *rates = facts()["chip"][2:]
     assert told["stored"] == 188
     # Those that the start in fast motion left out do not count.
     assert facts()["pictures_missed"] == 3
@@ -788,7 +794,7 @@ async def test_a_view_starts_with_the_video_buffer(
     assert shared.buffer.pull.watched
     await shown.stop()
     assert not shared.buffer.pull.watched
-    shown._told("first", 0)  # one more on its way
+    shown._told("first")  # one more on its way
 
 
 @pytest.mark.usefixtures("chip_log")
@@ -920,6 +926,13 @@ async def test_the_chip_makes_a_keyframe_on_request(
         await until(lambda: facts()["received"]["keyframe_requests"] == 2)
         assert facts()["keyframes_on_request"] == 1
         monkeypatch.setattr(live_view, "REFRESH_S", 0)
+        # The first one can still be on its way.
+        assert shown._reception
+        shown._reception.round_trip_ms = (60_000, 60_000, 60_000)
+        asks(1)
+        await until(lambda: facts()["received"]["keyframe_requests"] == 3)
+        assert facts()["keyframes_on_request"] == 1
+        shown._reception.round_trip_ms = (0, 0, 0)
         asks(1)
         await until(lambda: facts()["keyframes_on_request"] == 2)
     await until(lambda: facts()["chip"] == [{"keyframe": n} for n in (1, 2)])

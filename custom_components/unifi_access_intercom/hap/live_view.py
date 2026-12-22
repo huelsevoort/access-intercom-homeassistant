@@ -154,8 +154,8 @@ class LiveView:
         # in seconds since the controller asked for it.
         self._moments: dict[str, float] = {}
         self._from_buffer = False
-        # Pictures per second, and how many did not get to the sender after the
-        # start; None until the chip's program reports them.
+        # Pictures per second, and how many did not get to the sender. The start
+        # leaves some out to catch up, so they count from the next report on.
         self._fps: float | None = None
         self._missed: int | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -251,7 +251,7 @@ class LiveView:
             "seconds_until": self._moments,
             "kbps": self._kbps(),
             "fps": self._fps,
-            "pictures_missed": self._pictures_missed(),
+            "pictures_missed": self._missed,
             "chip": list(self._pace),
         }
 
@@ -260,10 +260,6 @@ class LiveView:
         if self._making is not Making.CHIP or self._bandwidth is None:
             return None
         return self._bandwidth.kbps
-
-    def _pictures_missed(self) -> int | None:
-        # What was left out until the video was live may not be reported yet.
-        return None if self._missed is None else max(0, self._missed)
 
     def _asked_for(self) -> str:
         config = self._config
@@ -415,7 +411,7 @@ class LiveView:
             asked=asked if all(asked) else None,
             connection=str(self._connection),
             quality=str(self._shared.quality.chosen(self._connection)),
-            missing=self._pictures_missed(),
+            missing=self._missed,
             lost=max(0, reception.lost) if reception and reception.reports else None,
         )
 
@@ -538,17 +534,16 @@ class LiveView:
         with contextlib.suppress(ValueError, KeyError):
             told = json.loads(report)
             if news := told.get("news"):
-                self._told(str(news), told.get("left_out", 0))
+                self._told(str(news))
                 return
             self._pace.append(told)
-            missed = told["missing"] + told["left_out"]
-            self._missed = (self._missed or 0) + missed
             self._fps = round(told["out"][0] / told["seconds"], 1)
+            if self._missed is not None:
+                self._missed += told["missing"] + told["left_out"]
+            elif "live" in self._moments:
+                self._missed = 0
 
-    def _told(self, news: str, left_out: int) -> None:
-        if news == "live":
-            # Those are in the reports too, but the start is meant to be fast.
-            self._missed = (self._missed or 0) - left_out
+    def _told(self, news: str) -> None:
         seconds = round(self._loop.time() - self._started, 2)
         self._moments.setdefault(news, seconds)
         if news == "first" and self._adapting is None and not self._stopped:
@@ -576,9 +571,15 @@ class LiveView:
             self._refresh()
 
     def _refresh(self) -> None:
-        """Send a keyframe now; without one, a lost packet stops the picture."""
+        """Send a keyframe now; without one, a lost packet stops the picture.
+
+        The controller asks until it has one. Those that it sent before the last
+        one can have arrived need no other: that would only fill the connection.
+        """
         now = self._loop.time()
-        if now - self._refreshed_at >= REFRESH_S and self._tell_chip(KEYFRAME_MESSAGE):
+        round_trip = self._reception.round_trip_ms if self._reception else None
+        wait = REFRESH_S + (round_trip[0] / 1000 if round_trip else 0)
+        if now - self._refreshed_at >= wait and self._tell_chip(KEYFRAME_MESSAGE):
             self._refreshed_at = now
             self._refreshed += 1
 
