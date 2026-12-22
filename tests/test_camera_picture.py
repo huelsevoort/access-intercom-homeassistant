@@ -264,6 +264,31 @@ async def test_buffer_then_protect_then_stream(
     assert pictures.status.sources == {"protect": 1, "stream": 1, "buffer": 1}
 
 
+async def test_small_picture_from_protect_only_instead_of_a_stream(
+    make: Make, clock: Clock, buffer: TsPrebuffer, fake_ffmpeg: Path
+) -> None:
+    small = AsyncMock(return_value=PROTECT)
+    fetch = AsyncMock(side_effect=ProtectError("only small pictures"))
+    pictures = make(fetch=fetch, fetch_small=small)
+    pictures.ring()
+    await pictures.preview(640, 360)
+    assert pictures.status.sources == {"protect_small": 1}
+    assert pictures.status.protect_error is None
+    # Whoever learns from it or has a stream of their own needs a big one.
+    with pytest.raises(NothingAtHandError):
+        await pictures.plain()
+    await pictures.to_learn_from(480)
+    assert pictures.status.sources == {"protect_small": 1, "stream": 1}
+    # The buffer is sharper.
+    clock.now += 3
+    buffer.feed(KEY + NEXT * 6)
+    clock.now += 0.5
+    pictures.ring()
+    await until(lambda: pictures.status.made == 3)
+    assert pictures.status.sources["buffer_now"] == 1
+    small.assert_awaited_once()
+
+
 async def test_plain_picture_never_opens_a_stream(
     make: Make, clock: Clock, buffer: TsPrebuffer, fake_ffmpeg: Path
 ) -> None:

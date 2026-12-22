@@ -345,6 +345,9 @@ class HomeKitDoorbells:
             lambda: self.protect.sources,
             prebuffer=self._prebuffer,
             fetch=self.protect.snapshot if self.protect.configured else None,
+            fetch_small=self.protect.small_snapshot
+            if self.protect.configured
+            else None,
             dark=lambda: self.encoder is not None and self.encoder.dark,
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             crop=partial(entry_crop, self.entry),

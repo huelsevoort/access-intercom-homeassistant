@@ -9,7 +9,7 @@ is also its Access device id.
 from __future__ import annotations
 
 import json
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -39,6 +39,14 @@ class ProtectAuthError(ProtectError):
 def normalize_mac(value: str) -> str:
     """``AA:BB:..`` or ``aabb..`` to ``AABB..``."""
     return value.replace(":", "").replace("-", "").upper()
+
+
+class ProtectCameraInfo(NamedTuple):
+    """What Protect says about a camera."""
+
+    id: str
+    # Without it Protect answers HTTP 400 to a request for a big snapshot.
+    full_hd_snapshot: bool
 
 
 class ProtectClient:
@@ -80,15 +88,20 @@ class ProtectClient:
             msg = "the answer is not JSON"
             raise ProtectError(msg) from err
 
-    async def find_camera(self, mac: str) -> str | None:
-        """Return the Protect camera id of the device with this MAC."""
+    async def find_camera(self, mac: str) -> ProtectCameraInfo | None:
+        """Return the Protect camera of the device with this MAC."""
         cameras = await self._json("GET", "/cameras")
         wanted = normalize_mac(mac)
         for camera in cameras if isinstance(cameras, list) else []:
             if not isinstance(camera, dict):
                 continue
             if normalize_mac(str(camera.get("mac") or "")) == wanted:
-                return str(camera["id"])
+                flags = camera.get("featureFlags")
+                return ProtectCameraInfo(
+                    str(camera["id"]),
+                    isinstance(flags, dict)
+                    and flags.get("supportFullHdSnapshot") is True,
+                )
         return None
 
     async def rtsps_streams(self, camera_id: str) -> dict[str, str]:
@@ -102,10 +115,12 @@ class ProtectClient:
             if isinstance(url := data.get(channel), str) and url
         }
 
-    async def snapshot(self, camera_id: str) -> bytes:
-        """Return a current JPEG."""
+    async def snapshot(self, camera_id: str, *, full_hd: bool) -> bytes:
+        """Return a current JPEG; ``full_hd`` only if the camera has that."""
         image = await self._request(
-            "GET", f"/cameras/{camera_id}/snapshot", {"highQuality": "true"}
+            "GET",
+            f"/cameras/{camera_id}/snapshot",
+            {"highQuality": "true" if full_hd else "false"},
         )
         if not image.startswith(JPEG_START):
             msg = "the snapshot is not a JPEG"

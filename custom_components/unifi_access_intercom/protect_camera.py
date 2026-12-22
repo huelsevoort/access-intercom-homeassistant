@@ -29,6 +29,7 @@ from .stream_url import InvalidStreamError, normalize_stream_url
 
 if TYPE_CHECKING:
     from .coordinator import UnifiAccessIntercomConfigEntry
+    from .protect import ProtectCameraInfo
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ class ProtectCamera:
         self._url: str = entry.data.get(CONF_RTSPS_URL) or ""
         self.sources = Sources(high=self._url)
         self._protect: ProtectClient | None = None
-        self._camera_id: str | None = None
+        self._camera: ProtectCameraInfo | None = None
         self._error: str | None = None
         self._failures = 0
         self._retry: CALLBACK_TYPE | None = None
@@ -114,15 +115,26 @@ class ProtectCamera:
 
     async def talkback(self) -> tuple[str, int]:
         """Open a Talkback session; return where to send Opus RTP to."""
-        protect, camera_id = self._found()
-        target = await protect.talkback(camera_id)
+        protect, camera = self._found()
+        target = await protect.talkback(camera.id)
         self._note("Talkback session opened")
         return target
 
     async def snapshot(self) -> bytes:
-        """Return the whole current picture."""
-        protect, camera_id = self._found()
-        return await protect.snapshot(camera_id)
+        """Return the whole current picture in full size, if Protect has it."""
+        protect, camera = self._found()
+        if not camera.full_hd_snapshot:
+            msg = "only small pictures"
+            raise ProtectError(msg)
+        return await protect.snapshot(camera.id, full_hd=True)
+
+    async def small_snapshot(self) -> bytes:
+        """Return the whole current picture, for a camera with only small ones."""
+        protect, camera = self._found()
+        if camera.full_hd_snapshot:
+            msg = "full pictures failed already"
+            raise ProtectError(msg)
+        return await protect.snapshot(camera.id, full_hd=False)
 
     def as_diagnostics(self) -> dict[str, object]:
         """Return what is known, without keys, ids or addresses."""
@@ -133,15 +145,17 @@ class ProtectCamera:
                 "low": bool(self.sources.low),
             },
             "protect_api_key": self.configured,
-            "protect_camera_found": self._camera_id is not None,
+            "protect_camera_found": self._camera is not None,
+            "protect_full_hd_snapshot": self._camera is not None
+            and self._camera.full_hd_snapshot,
             "protect_error": self._error,
         }
 
-    def _found(self) -> tuple[ProtectClient, str]:
-        if self._protect is None or self._camera_id is None:
+    def _found(self) -> tuple[ProtectClient, ProtectCameraInfo]:
+        if self._protect is None or self._camera is None:
             msg = "Protect has not answered yet"
             raise ProtectError(msg)
-        return self._protect, self._camera_id
+        return self._protect, self._camera
 
     @property
     def _issue_id(self) -> str:
@@ -159,8 +173,8 @@ class ProtectCamera:
             verify_ssl=data[CONF_VERIFY_SSL],
         )
         try:
-            camera_id = await protect.find_camera(mac)
-            streams = await protect.rtsps_streams(camera_id) if camera_id else {}
+            camera = await protect.find_camera(mac)
+            streams = await protect.rtsps_streams(camera.id) if camera else {}
         except ProtectError as err:
             self._failed(err)
             return
@@ -168,13 +182,13 @@ class ProtectCamera:
             return
         self._failures = 0
         ir.async_delete_issue(self._hass, DOMAIN, self._issue_id)
-        if camera_id is None:
+        if camera is None:
             self._error = "intercom_not_found"
             self._note("Protect does not list the Intercom")
             return
         self._error = None
         self._protect = protect
-        self._camera_id = camera_id
+        self._camera = camera
         channels: dict[str, str] = {}
         for channel, raw in streams.items():
             try:
