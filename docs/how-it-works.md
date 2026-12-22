@@ -133,6 +133,8 @@ By day, the video chip of the Raspberry Pi takes over: it decodes and encodes th
 
 We measured each of them twice. In the run with 59 %, FFmpeg took 25 % to read the video and convert the sound, the small program 22 %, and FFmpeg 12 % to send the video. The chip delays the picture by about 50 ms, and by up to half a second in the first two seconds.
 
+In a real live view with cards from the Medium channel, watched on a Mac through a VPN, the Raspberry Pi sent 30 pictures per second. Between two pictures were 33 ms in the middle, up to 43 ms for 95 % of them, and 79 ms at most. The Mac reported 2 lost packets in a minute, asked for a new keyframe 4 times and got 3 of them at once.
+
 ## Device page
 
 The page of an Intercom or an Intercom Viewer shows its firmware, its serial number and a link to UniFi Access. The serial number is the MAC address, which UniFi Access also uses as the id of the device.
