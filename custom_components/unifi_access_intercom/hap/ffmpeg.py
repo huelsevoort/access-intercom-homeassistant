@@ -433,10 +433,15 @@ def recording_args(
 
 
 def snapshot_args(
-    input_: list[str], height: int, crop: Crop | None = None
+    input_: list[str], height: int, crop: Crop | None = None, *, sharp: int = 0
 ) -> list[str]:
-    """One JPEG frame or a part of it, scaled to the requested height."""
+    """One JPEG frame or a part of it, scaled to the requested height.
+
+    With ``sharp`` it gets up to that high, as far as the camera has the pixels.
+    """
     scale = f"scale=-2:{height}"
+    if sharp > height:
+        scale = f"scale=-2:'max({height},min(ih,{sharp}))'"
     return [
         "-hide_banner",
         "-loglevel",
@@ -450,6 +455,9 @@ def snapshot_args(
         "image2",
         "-c:v",
         "mjpeg",
+        # Without it ffmpeg squeezes the picture until it looks blurry.
+        "-q:v",
+        "3",
         "-",
     ]
 

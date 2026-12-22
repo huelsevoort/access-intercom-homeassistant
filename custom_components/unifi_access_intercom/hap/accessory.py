@@ -77,8 +77,14 @@ SNAPSHOT_ANSWER_S: Final = 4.5
 SNAPSHOT_TIMEOUT: Final = 15.0
 SNAPSHOT_FRESH_S: Final = 2.0
 SNAPSHOT_STALE_S: Final = 90.0
-# Picture heights remembered (the Home app asks for two or three).
+# Picture sizes remembered (the Home app asks for two or three).
 SNAPSHOT_HEIGHTS: Final = 4
+# The Home app asks for 640x360 but shows it on tiles twice as wide, and takes
+# bigger pictures: by day they get this many times the size asked for.
+SNAPSHOT_SHARP: Final = 2
+# Width to height of the Intercom's portrait picture.
+CAMERA_ASPECT: Final = 3 / 4
+CAMERA_HEIGHT: Final = 1600
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
 # A night snapshot averages at least this much of the prebuffer.
@@ -274,8 +280,8 @@ class IntercomDoorbell(Camera):
         self._talkback: dict[Any, TalkbackForwarder] = {}
         self._redeliver: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
-        self._images: dict[int, tuple[float, bytes]] = {}
-        self._imaging: dict[int, asyncio.Task[bytes]] = {}
+        self._images: dict[tuple[int, int], tuple[float, bytes]] = {}
+        self._imaging: dict[tuple[int, int], asyncio.Task[bytes]] = {}
 
     def _gain_db(self) -> float:
         return self.hooks.gain_db()
@@ -695,16 +701,18 @@ class IntercomDoorbell(Camera):
         Several controllers ask at once after a Ring: they share one picture.
         """
         height = max(120, min(1600, int(image_size.get("image-height") or 480)))
+        width = max(120, min(1600, int(image_size.get("image-width") or height)))
+        asked = (width, height)
         size = f"{image_size.get('image-width')}x{image_size.get('image-height')}"
         if size in self.status.snapshot_sizes or (
             len(self.status.snapshot_sizes) < SNAPSHOT_SIZES
         ):
             self.status.snapshot_sizes[size] += 1
         now = self.driver.loop.time()
-        taken, image = self._images.get(height, (0.0, b""))
+        taken, image = self._images.get(asked, (0.0, b""))
         if image and now - taken < SNAPSHOT_FRESH_S:
             return image
-        task = self._start_image(height)
+        task = self._start_image(asked)
         await asyncio.wait({task}, timeout=SNAPSHOT_ANSWER_S)
         if not task.done():
             reason = f"it takes over {SNAPSHOT_ANSWER_S:g} s"
@@ -723,31 +731,35 @@ class IntercomDoorbell(Camera):
         self.hooks.note(f"No picture for the Home app: {reason}")
         raise SnapshotError(reason)
 
-    def _start_image(self, height: int) -> asyncio.Task[bytes]:
+    def _start_image(self, asked: tuple[int, int]) -> asyncio.Task[bytes]:
         """Make a picture, or join the one that is being made."""
-        if (task := self._imaging.get(height)) is None:
-            task = self._spawn(self._make_image(height))
-            self._imaging[height] = task
-            task.add_done_callback(lambda done: self._image_done(height, done))
+        if (task := self._imaging.get(asked)) is None:
+            task = self._spawn(self._make_image(asked))
+            self._imaging[asked] = task
+            task.add_done_callback(lambda done: self._image_done(asked, done))
         return task
 
-    def _image_done(self, height: int, task: asyncio.Task[bytes]) -> None:
-        self._imaging.pop(height, None)
+    def _image_done(self, asked: tuple[int, int], task: asyncio.Task[bytes]) -> None:
+        self._imaging.pop(asked, None)
         if task.cancelled() or task.exception() is not None:
             return
         self.status.snapshots += 1
-        self._images.pop(height, None)
-        self._images[height] = (self.driver.loop.time(), task.result())
+        self._images.pop(asked, None)
+        self._images[asked] = (self.driver.loop.time(), task.result())
         while len(self._images) > SNAPSHOT_HEIGHTS:
             del self._images[next(iter(self._images))]
 
-    async def _make_image(self, height: int) -> bytes:
+    async def _make_image(self, asked: tuple[int, int]) -> bytes:
         """Take the chosen part and draw the info cards into it.
 
         At night the day's detail is added before that, once it is known.
         """
         crop = self.hooks.crop()
-        image, filtered = await self.async_take_picture(height, crop)
+        width, height = asked
+        # Home fills the tile, so the narrower side of the picture decides.
+        aspect = CAMERA_ASPECT * (crop.width / crop.height if crop else 1)
+        sharp = SNAPSHOT_SHARP * max(height, round(width / aspect))
+        image, filtered = await self.async_take_picture(height, crop, sharp=sharp)
         if filtered:
             image = await self._finish_night_image(image, crop)
         rate = self.recorder.prebuffer.rate()
@@ -773,7 +785,7 @@ class IntercomDoorbell(Camera):
         return image
 
     async def async_take_picture(
-        self, height: int, crop: Crop | None = None
+        self, height: int, crop: Crop | None = None, *, sharp: int = 0
     ) -> tuple[bytes, bool]:
         """Return a JPEG and whether it is a filtered night picture.
 
@@ -784,6 +796,9 @@ class IntercomDoorbell(Camera):
 
         With ``crop`` that part fills the height. Only a filtered picture is
         still whole then, just bigger: the day's detail needs all of it.
+
+        Up to ``sharp`` lines are used if the camera has them. Not for a
+        filtered picture: the filter would take longer than the Home app waits.
         """
         needed = min(1600, round(height / crop.height)) if crop else height
         night = self.hooks.night
@@ -806,10 +821,11 @@ class IntercomDoorbell(Camera):
         if filtered:
             args = night_snapshot_args(list(input_), needed, frames=False)
         elif data is not None:
-            args = snapshot_args(list(input_), height, crop)
+            args = snapshot_args(list(input_), height, crop, sharp=sharp)
         else:
-            source = self.sources.for_height(needed)
-            args = snapshot_args(input_args(source), height, crop)
+            lines = max(height, sharp) / (crop.height if crop else 1)
+            source = self.sources.for_height(min(CAMERA_HEIGHT, round(lines)))
+            args = snapshot_args(input_args(source), height, crop, sharp=sharp)
         return await self._run_image(args, data), filtered
 
     async def _run_image(self, args: list[str], data: bytes | None) -> bytes:
