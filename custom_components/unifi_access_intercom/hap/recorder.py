@@ -41,11 +41,18 @@ PREBUFFER_MS: Final = 4000
 # the advertised 4 s, clips started with the person already at the door. With
 # the way to the keyframe before, it is 5 to 10 s. Not more: Scrypted, which also
 # sends up to 10 s, notes that hubs hang up on too much of it at once.
+# The owner can choose another time.
 REPLAY_S: Final = 5.0
-# Keep that plus a GOP and a bit (the Intercom: ~5 s, irregular).
-KEEP_S: Final = REPLAY_S + 7
 # A recording never runs longer than this, even if the hub keeps asking.
 MAX_RECORDING_S: Final = 180.0
+
+
+def keep_s(lead_s: float) -> float:
+    """How much video to keep: the lead plus a GOP and a bit (~5 s, irregular).
+
+    Live views start from it too, so a short lead does not shrink it.
+    """
+    return max(lead_s, REPLAY_S) + 7
 
 
 class IntercomRecorder:
@@ -58,6 +65,7 @@ class IntercomRecorder:
         source: str,
         *,
         gain_db: Callable[[], float],
+        lead_s: float = REPLAY_S,
         ffmpeg: str = "ffmpeg",
         max_s: float = MAX_RECORDING_S,
         clock: Callable[[], float] = time.monotonic,
@@ -66,16 +74,18 @@ class IntercomRecorder:
     ) -> None:
         """Record ``source``; ``gain_db`` is read at each recording start.
 
-        ``prebuffer`` can be shared with other doorbells of the Intercom.
+        Recordings go back at least ``lead_s`` seconds. ``prebuffer`` can
+        be shared with other doorbells of the Intercom.
         """
         self._source = source
         self._gain_db = gain_db
+        self.lead_s = lead_s
         self._ffmpeg = ffmpeg
         self._max_s = max_s
         self._clock = clock
         self._note = note
         self.prebuffer = prebuffer or TsPrebuffer(
-            source, KEEP_S, ffmpeg=ffmpeg, clock=clock, note=note
+            source, keep_s(lead_s), ffmpeg=ffmpeg, clock=clock, note=note
         )
         self.armed = False
         self.recordings = 0
@@ -106,7 +116,7 @@ class IntercomRecorder:
         attrs = selected.video.attributes[0] if selected.video.attributes else None
         replay: Replay | None = None
         if self.prebuffer.running:
-            replay = self.prebuffer.subscribe(REPLAY_S)
+            replay = self.prebuffer.subscribe(self.lead_s)
             source = list(TS_INPUT)
         else:
             source = input_args(self._source)

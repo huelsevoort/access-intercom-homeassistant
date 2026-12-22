@@ -40,7 +40,7 @@ from .look import NEUTRAL, Look
 from .overlay import Placed, VideoFacts, View
 from .prebuffer import TsPrebuffer
 from .quality import AS_ASKED, LiveQuality
-from .recorder import IntercomRecorder
+from .recorder import REPLAY_S, IntercomRecorder
 from .talkback import SessionOpener
 
 if TYPE_CHECKING:
@@ -106,6 +106,8 @@ class DoorbellHooks:
     open_talkback: SessionOpener | None = None
     # Gain for the Intercom's microphone, live and recorded.
     gain_db: Callable[[], float] = lambda: 12.0
+    # Recordings go back at least this long before the event.
+    recording_lead_s: float = REPLAY_S
     # Info cards for a live view seen at a time (Unix), with what is known of
     # its video.
     cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
@@ -262,6 +264,7 @@ class IntercomDoorbell(Camera):
         self.recorder = IntercomRecorder(
             self.sources.high,
             gain_db=self._gain_db,
+            lead_s=hooks.recording_lead_s,
             ffmpeg=ffmpeg,
             prebuffer=prebuffer,
             note=hooks.note,

@@ -83,11 +83,11 @@ The night picture and the copied video without cards still wait for the next com
 
 ### Recording
 
-The doorbell supports HomeKit Secure Video. A recording begins about 5 to 10 seconds before the event and ends after 3 minutes at the latest. The Home hub examines the video and keeps only clips in which it sees motion, so a Ring with nobody in the picture leaves no clip.
+The doorbell supports HomeKit Secure Video. A recording begins about 5 to 10 seconds before the event (you can [change that](setup.md#options)) and ends after 3 minutes at the latest. The Home hub examines the video and keeps only clips in which it sees motion, so a Ring with nobody in the picture leaves no clip.
 
 Recordings start on motion. A Ring of this Call target, an attempt to open the Door and the Door opening each count as motion for 30 seconds.
 
-UniFi Protect has no motion detection for the Intercom. To record people who walk past without ringing, turn on **Motion detection** in the [options](setup.md#options). You also get a motion sensor in Home Assistant. The detection learns what the empty scene looks like and reacts to anything else that is large enough, also in the dark and also to someone who stands still for a while. It does not know what it sees; the Home hub tells people, animals and vehicles apart. Motion ends 20 seconds after the last movement, so that a recording does not stop too early. With [zones](setup.md#motion-zones-and-events) you choose where motion counts, and whether it also rings the doorbell.
+UniFi Protect has no motion detection for the Intercom. To record people who walk past without ringing, turn on **Motion detection** in the [options](setup.md#options). You also get a motion sensor in Home Assistant. The detection learns what the empty scene looks like and reacts to anything else that is large enough, also in the dark and also to someone who stands still for a while. It does not know what it sees; the Home hub tells people, animals and vehicles apart. Motion ends 20 seconds after the last movement (you can change that too), so that a recording does not stop too early. With [zones](setup.md#motion-zones-and-events) you choose where motion counts, and whether it also rings the doorbell.
 
 ### Talkback
 

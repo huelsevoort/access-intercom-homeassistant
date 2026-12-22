@@ -755,6 +755,13 @@ async def test_recorder_records_straight_from_the_stream(fake_ffmpeg: Path) -> N
     assert "volume=9dB" in args[args.index("-af") + 1]
 
 
+@pytest.mark.parametrize(("lead", "kept"), [(0, 12), (5, 12), (10, 17)])
+def test_the_buffer_holds_the_chosen_lead(lead: float, kept: float) -> None:
+    recorder = IntercomRecorder(HIGH, gain_db=lambda: 0.0, lead_s=lead)
+    assert recorder.lead_s == lead
+    assert recorder.prebuffer._keep_s == kept
+
+
 async def test_recorder_replays_the_prebuffer_when_armed(fake_ffmpeg: Path) -> None:
     recorder = IntercomRecorder(HIGH, gain_db=lambda: 12.0)
     await recorder.set_armed(True)

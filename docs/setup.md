@@ -104,6 +104,8 @@ On the page of the integration, select the gear (**Configure**). If you have add
 | Motion detection | Off | Looks for motion in the camera picture. Adds a motion sensor to Home Assistant and lets HomeKit doorbells record without a Ring. Takes some processor time, least with a UniFi OS API key, because it can then use the small Low channel. |
 | Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller things in the picture. At 50, a person at the other end of a yard is large enough. |
 | Motion zones and events | Whole picture, no events | Where motion counts and what it sets off, see [Motion zones and events](#motion-zones-and-events). Saving there turns motion detection on. |
+| Motion stays on for | 20 s | How long motion stays on after the last movement (5 to 120 s). A longer time makes recordings in Apple Home longer. |
+| Recordings begin before the event by | 5 s | How far recordings go back, at least (0 to 10 s). Video can only begin at certain points, so it is up to 5 seconds more. |
 | Night picture | Off | Makes the picture in Apple Home brighter in the dark. Takes a lot of processor time, see [Night picture](homekit.md#night-picture). |
 | Live view quality | Automatic | How large the live view is, separately for at home and away, see [Live view quality](homekit.md#live-view-quality) |
 | Picture settings | Off | Brightness, contrast, colours and more for day and night, by hand or automatic, see [Picture settings](homekit.md#picture-settings) |
@@ -127,7 +129,7 @@ For each include and trespass zone, and for all motion that counts, you can turn
 - **Fire an event in Home Assistant** adds a **Motion** event to the Intercom. Its type is `motion`, `zone_motion` or `trespass`, and the attribute `zone` names the zone. An [example](automations.md#somebody-steps-into-a-zone) shows how to use it.
 - **Ring the HomeKit doorbells** lets all of them ring, at most once a minute. The doorbell entities in Home Assistant and the Call targets stay silent, because nobody pressed the button.
 
-An action happens when motion begins. It can happen again once nothing has moved there for 20 seconds.
+An action happens when motion begins. It can happen again once nothing has moved there for the time of **Motion stays on for** (20 seconds by default).
 
 ## HomeKit doorbell
 

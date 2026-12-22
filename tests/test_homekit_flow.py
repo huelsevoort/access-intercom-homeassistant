@@ -25,8 +25,10 @@ from custom_components.unifi_access_intercom.const import (
     CONF_LIVE_QUALITY,
     CONF_LIVE_QUALITY_AWAY,
     CONF_MOTION_DETECTION,
+    CONF_MOTION_HOLD,
     CONF_MOTION_SENSITIVITY,
     CONF_PROTECT_API_KEY,
+    CONF_RECORDING_LEAD,
     CONF_RTSPS_URL,
     DOMAIN,
     STALE_AFTER,
@@ -212,13 +214,15 @@ async def test_options_reload_with_motion_detection(hass: HomeAssistant) -> None
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {CONF_AUDIO_GAIN: 9, CONF_MOTION_DETECTION: True, CONF_MOTION_SENSITIVITY: 70},
+        {CONF_AUDIO_GAIN: 9, CONF_MOTION_DETECTION: True, CONF_MOTION_SENSITIVITY: 70}
+        | {CONF_MOTION_HOLD: 45, CONF_RECORDING_LEAD: 8},
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     homekit = entry.runtime_data.homekit
     assert homekit.motion is not None
     assert homekit.motion.sensitivity == 70
+    assert homekit.motion.hold_s == 45
     # What the other topic stored stays.
     assert entry.options["preview_crop_camera"] is False
     result = await hass.config_entries.options.async_init(entry.entry_id)

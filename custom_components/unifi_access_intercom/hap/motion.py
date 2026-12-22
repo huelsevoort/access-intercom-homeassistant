@@ -63,7 +63,8 @@ STILL_FRAMES: Final = 20 * FPS
 MOVING_PIXELS: Final = 3
 # Pictures to learn from before anything counts.
 WARM_UP: Final = 2 * FPS
-# Motion is reported off only after this long without any.
+# Motion is reported off only after this long without any (the owner can
+# choose another time).
 HOLD_S: Final = 20.0
 MAX_RESTART_DELAY: Final = 60.0
 
@@ -192,6 +193,7 @@ class MotionDetector:
         on_change: Callable[[bool], None],
         *,
         sensitivity: int = 50,
+        hold_s: float = HOLD_S,
         setup: MotionSetup | None = None,
         on_alert: Callable[[Alert], None] = lambda _alert: None,
         ffmpeg: str = "ffmpeg",
@@ -205,11 +207,12 @@ class MotionDetector:
         """
         self._on_change = on_change
         self.sensitivity = sensitivity
+        self.hold_s = hold_s
         self._needed = spot_for_sensitivity(sensitivity)
         self._clock = clock
         self._rest = b""
         self._zones = ZoneWatcher(
-            setup or MotionSetup(), (WIDTH, HEIGHT), HOLD_S, on_alert
+            setup or MotionSetup(), (WIDTH, HEIGHT), hold_s, on_alert
         )
         self._watcher = SceneWatcher(self._zones.looked_at)
         self.motion = False

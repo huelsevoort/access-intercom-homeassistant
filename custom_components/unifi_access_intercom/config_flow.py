@@ -53,15 +53,19 @@ from .const import (
     CONF_LIVE_QUALITY,
     CONF_LIVE_QUALITY_AWAY,
     CONF_MOTION_DETECTION,
+    CONF_MOTION_HOLD,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
     CONF_PREVIEW_CROP_CAMERA,
     CONF_PROTECT_API_KEY,
+    CONF_RECORDING_LEAD,
     CONF_RTSPS_URL,
     CONF_VERIFY_SSL,
     DEFAULT_AUDIO_GAIN,
+    DEFAULT_MOTION_HOLD,
     DEFAULT_MOTION_SENSITIVITY,
     DEFAULT_PORT,
+    DEFAULT_RECORDING_LEAD,
     DEFAULT_VERIFY_SSL,
     DOMAIN,
     HOMEKIT_PORT_START,
@@ -567,6 +571,22 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         return {SUBENTRY_HOMEKIT: HomeKitDoorbellFlow}
 
 
+def seconds(low: int, high: int) -> probatio.All[Any]:
+    """Return a slider for a time."""
+    return probatio.All(
+        NumberSelector(
+            NumberSelectorConfig(
+                min=low,
+                max=high,
+                step=1,
+                unit_of_measurement="s",
+                mode=NumberSelectorMode.SLIDER,
+            )
+        ),
+        probatio.Coerce(float),
+    )
+
+
 OPTIONS_SCHEMA = probatio.Schema(
     {
         probatio.Required(CONF_AUDIO_GAIN, default=DEFAULT_AUDIO_GAIN): probatio.All(
@@ -591,6 +611,12 @@ OPTIONS_SCHEMA = probatio.Schema(
                 )
             ),
             probatio.Coerce(int),
+        ),
+        probatio.Required(CONF_MOTION_HOLD, default=DEFAULT_MOTION_HOLD): (
+            seconds(5, 120)
+        ),
+        probatio.Required(CONF_RECORDING_LEAD, default=DEFAULT_RECORDING_LEAD): (
+            seconds(0, 10)
         ),
         probatio.Required(CONF_NIGHT_PICTURE, default=False): bool,
     }
