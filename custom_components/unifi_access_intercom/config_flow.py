@@ -76,6 +76,7 @@ from .discovery import (
 from .motion_zones import ZONES_PAGE
 from .overlay import OVERLAY_PAGE
 from .pages import PageSession, async_close_session, async_open_session
+from .picture_look import LOOK_PAGE
 from .protect import ProtectAuthError, ProtectError
 from .protect_camera import async_check_protect_key
 from .stream_url import InvalidStreamError, async_validate_stream
@@ -549,7 +550,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:  # noqa: ARG004
-        """Microphone, motion, night picture, preview crop and info cards."""
+        """Microphone, motion, night picture, picture settings, crop, info cards."""
         return OptionsFlow()
 
     @classmethod
@@ -597,7 +598,7 @@ CROP_SCHEMA = probatio.Schema(
 
 
 class OptionsFlow(BaseOptionsFlow):
-    """Microphone, motion and night picture; preview crop; info cards."""
+    """Microphone, motion and night picture; the pages of our own."""
 
     def __init__(self) -> None:
         """Nothing waits until a page is opened."""
@@ -612,7 +613,8 @@ class OptionsFlow(BaseOptionsFlow):
         if not self.config_entry.data.get(CONF_RTSPS_URL):
             return await self.async_step_settings()
         return self.async_show_menu(
-            step_id="init", menu_options=["settings", "zones", "crop", "overlay"]
+            step_id="init",
+            menu_options=["settings", "look", "zones", "crop", "overlay"],
         )
 
     async def async_step_crop(
@@ -638,6 +640,23 @@ class OptionsFlow(BaseOptionsFlow):
     ) -> ConfigFlowResult:
         """Wait for the page with the frame."""
         return self._wait_for_page("crop_page")
+
+    async def async_step_look(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Open the page with the picture settings."""
+        if self.config_entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
+        self._open_page(LOOK_PAGE, {})
+        return await self.async_step_look_page()
+
+    async def async_step_look_page(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Wait for the page with the picture settings."""
+        return self._wait_for_page("look_page")
 
     async def async_step_overlay(
         self,

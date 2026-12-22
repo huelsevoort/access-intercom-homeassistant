@@ -31,12 +31,12 @@ from custom_components.unifi_access_intercom.hap import (
 from custom_components.unifi_access_intercom.hap import recorder as recorder_module
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.ffmpeg import (
-    NIGHT_LOOK,
     Sources,
     audio_filter,
     encoded_video_args,
     input_args,
     live_args,
+    night_look,
     recording_args,
     snapshot_args,
     tlv_int,
@@ -888,7 +888,7 @@ def test_night_look_brightens_shadows_and_keeps_black() -> None:
                 *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"),
                 (
                     f"color=black:s=96x128:r=15:d=1,format=yuv420p,"
-                    f"lutyuv=y={level}:u=128:v=128,{NIGHT_LOOK}"
+                    f"lutyuv=y={level}:u=128:v=128,{night_look()}"
                 ),
                 *("-frames:v", "1", "-f", "rawvideo", "-"),
             ],

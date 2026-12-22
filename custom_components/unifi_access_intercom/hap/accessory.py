@@ -32,6 +32,7 @@ from .encoder_slot import EncoderSlot
 from .ffmpeg import Sources
 from .live import TalkbackReceiver
 from .live_view import LiveCounters, LiveShared, LiveView
+from .look import NEUTRAL, Look
 from .overlay import Placed, VideoFacts, View
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
@@ -101,6 +102,8 @@ class DoorbellHooks:
     # Live views that are encoded here (night picture, info cards by day);
     # None while no option needs that.
     encoder: EncoderSlot | None = None
+    # How the owner wants the video of those to look.
+    look: Callable[[], Look] = lambda: NEUTRAL
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -206,6 +209,7 @@ class IntercomDoorbell(Camera):
             sources=sources,
             gain_db=self._gain_db,
             cards=hooks.cards,
+            look=hooks.look,
             note=hooks.note,
             ffmpeg=ffmpeg,
             counters=self.status.live,

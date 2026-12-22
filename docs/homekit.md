@@ -101,6 +101,26 @@ Night previews also get fine edges from the day, such as roofs, fences and pavin
 - The diagnostic sensor **Night preview** on the Intercom shows the progress. *Active, still improving* means that the edges are in use. After 15 day pictures and two nights it changes to *Fully learned*, and new pictures then replace the oldest.
 - After moving the Intercom, press **Relearn view** on its device page. The integration also recognises the new view without the button, but that takes most of a day.
 
+### Picture settings
+
+Brightness, shadows, contrast, saturation, sharpness and noise reduction can be set to your taste, separately for day and night or once for both. The settings are off until you choose them:
+
+1. On the page of the integration, select the gear (**Configure**), then **Picture settings**.
+2. Follow the link. Choose **Day** or **Night** and then:
+   - **Auto**: every 5 minutes the integration looks at the picture and chooses the values itself. It brightens dark pictures and brings out dark areas, adds contrast in fog, and changes little on a clear day.
+   - **Manual**: your values always apply. Move the sliders and drag the line in the picture to compare before and after.
+   - **Off**: nothing is changed.
+3. Select **Save**.
+
+Night begins when the sun is more than 6 degrees below the horizon, as for the night picture. The page shows the last picture of each. After a restart, the night's picture is missing until it gets dark.
+
+| Picture | Do the settings apply? |
+| --- | --- |
+| Previews | Always |
+| Live view at night | With the [night picture](#night-picture) on, without sharpness. The settings only change what its filters do anyway, so they cost nothing extra. |
+| Live view by day | Only if it shows [info cards](#info-cards) without the video chip of a Raspberry Pi, without sharpness. Otherwise you see the camera's own colours, because changing every picture would keep more than a processor core busy. |
+| Recordings and the camera in Home Assistant | Never |
+
 ### Info cards
 
 Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. In the live view, the video card also says which of the camera's channels is sent: Low, Medium or High. The cards are off until you choose them:

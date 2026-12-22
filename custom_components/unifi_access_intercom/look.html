@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Picture settings</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --card: #fff; --text: #1c1c1c;
+    --muted: #5e5e5e; --line: #d5d5d5; --accent: #006fff; --on: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --card: #1c1c1c;
+    --text: #e6e6e6; --muted: #a0a0a0; --line: #3a3a3a; --accent: #4797ff; --on: #04162e; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 20px 16px 32px; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  p { margin: 0 0 16px; color: var(--muted); }
+  small { display: block; color: var(--muted); font-size: .85rem; }
+  .cols { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+  #left { flex: 1 1 300px; min-width: 0; max-width: 520px; }
+  aside { flex: 1 1 320px; min-width: 0; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tabs button { flex: 1; }
+  #stage { position: relative; overflow: hidden; border-radius: 8px; background: #000;
+    aspect-ratio: 3 / 4; max-height: 68vh; margin: 0 auto; touch-action: pan-y; cursor: ew-resize; }
+  #stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+    pointer-events: none; }
+  #before { clip-path: inset(0 calc(100% - var(--cut)) 0 0); }
+  #stage::after { content: ""; position: absolute; inset: 0 auto 0 var(--cut); width: 2px;
+    margin-left: -1px; background: #fff; box-shadow: 0 0 3px #000; }
+  #stage span { position: absolute; z-index: 1; top: 8px; padding: 2px 8px; border-radius: 6px;
+    background: rgb(0 0 0 / .65); color: #fff; font-size: .85rem; }
+  #stage .l { left: 8px; } #stage .r { right: 8px; }
+  #none { display: grid; place-items: center; min-height: 220px; padding: 24px; text-align: center;
+    border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); }
+  label.check { display: flex; gap: 12px; align-items: center; min-height: 44px; cursor: pointer; }
+  input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(--accent); margin: 0; }
+  input[type=range] { width: 100%; height: 32px; margin: 0; accent-color: var(--accent); }
+  .slider { display: grid; grid-template-columns: 1fr auto; margin-top: 8px; }
+  .slider input { grid-column: 1 / -1; }
+  output { font-variant-numeric: tabular-nums; }
+  .box { border: 1px solid var(--line); background: var(--card); border-radius: 8px;
+    padding: 12px 16px; margin-bottom: 16px; }
+  button { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #save { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  #status:empty { display: none; }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <h1 data-t="title"></h1>
+  <p id="intro" data-t="intro"></p>
+  <p id="status" role="status"></p>
+  <div class="cols" id="editor">
+    <div id="left">
+      <div class="tabs" id="periods"><button data-v="day" data-t="day"></button><button data-v="night" data-t="night"></button></div>
+      <div id="stage" hidden><img id="after" alt=""><img id="before" alt="">
+        <span class="l" data-t="before"></span><span class="r" data-t="after"></span></div>
+      <input id="cut" type="range" min="0" max="100" value="50" hidden>
+      <div id="none" hidden></div>
+    </div>
+    <aside>
+      <div class="box">
+        <label class="check"><input type="checkbox" id="same"><span data-t="same"></span></label>
+        <div class="tabs" id="modes" style="margin: 8px 0"><button data-v="auto" data-t="auto"></button><button data-v="manual" data-t="manual"></button><button data-v="off" data-t="off"></button></div>
+        <small id="modehint"></small>
+        <div id="sliders"></div>
+        <button id="reset" data-t="reset" style="margin-top: 12px"></button>
+      </div>
+      <div class="box"><small id="where"></small></div>
+      <div class="row"><button id="save" data-t="save"></button><button id="reload" data-t="reload"></button></div>
+    </aside>
+  </div>
+</main>
+<script>
+"use strict";
+const TEXTS = {
+  en: { title: "Picture settings", intro: "Choose how the picture should look in Apple Home, by day and at night. Drag the line in the picture to compare.",
+    day: "Day", night: "Night", before: "Before", after: "After", compare: "Compare before and after",
+    same: "Same setting for day and night", auto: "Auto", manual: "Manual", off: "Off",
+    autoHint: "Looks at the picture every 5 minutes and chooses the values itself.",
+    autoValues: "This is what it would choose for this picture:",
+    manualHint: "Your values always apply.", offHint: "The picture stays as it comes from the camera.",
+    offNight: "At night only the night picture's own correction applies.",
+    brightness: "Brightness", shadows: "Shadows", contrast: "Contrast", saturation: "Saturation", sharpness: "Sharpness", denoise: "Noise reduction",
+    reset: "Reset", save: "Save", reload: "New picture", loading: "Getting the current picture …",
+    noNight: "There is no night picture yet. It comes by itself after dark. You can already choose a setting.",
+    noDay: "There is no day picture yet. It comes by itself in daylight. You can already choose a setting.",
+    failed: "The Intercom gave no picture. Please try again.", working: "Working …", saving: "Saving …",
+    saved: "Saved. You can close this window and go on in Home Assistant.",
+    gone: "This page has expired. Please open the options in Home Assistant again.",
+    error: "Saving did not work. Please try again.",
+    whereDay: "Applies to the previews in Apple Home, and to the live view while it shows info cards by day without the video chip of a Raspberry Pi. Otherwise the live view by day shows the camera's own video. Recordings are never changed.",
+    whereNight: "Applies to the previews and the live view in Apple Home. Sharpness only changes the previews: in the live view it would take too much processor time. Recordings are never changed.",
+    whereNoFilter: "Applies to the previews in Apple Home. The live view needs the option “Night picture” for that, which is turned off. Recordings are never changed." },
+  de: { title: "Bildeinstellungen", intro: "Stell ein, wie das Bild in Apple Home aussehen soll, am Tag und in der Nacht. Zieh die Linie im Bild, um zu vergleichen.",
+    day: "Tag", night: "Nacht", before: "Vorher", after: "Nachher", compare: "Vorher und nachher vergleichen",
+    same: "Gleiche Einstellung für Tag und Nacht", auto: "Auto", manual: "Manuell", off: "Aus",
+    autoHint: "Prüft das Bild alle 5 Minuten und wählt die Werte selbst.",
+    autoValues: "Für dieses Bild würden diese Werte gewählt:",
+    manualHint: "Deine Werte gelten immer.", offHint: "Das Bild bleibt so, wie es von der Kamera kommt.",
+    offNight: "Nachts wirkt nur die eigene Korrektur des Nachtbilds.",
+    brightness: "Helligkeit", shadows: "Schatten", contrast: "Kontrast", saturation: "Sättigung", sharpness: "Schärfe", denoise: "Rauschminderung",
+    reset: "Zurücksetzen", save: "Speichern", reload: "Neues Bild", loading: "Das aktuelle Bild wird geholt …",
+    noNight: "Es gibt noch kein Nachtbild. Es kommt von selbst, sobald es dunkel ist. Die Einstellung kannst du trotzdem schon wählen.",
+    noDay: "Es gibt noch kein Tagbild. Es kommt von selbst, sobald es hell ist. Die Einstellung kannst du trotzdem schon wählen.",
+    failed: "Die Intercom hat kein Bild geliefert. Bitte versuch es noch einmal.", working: "Wird berechnet …", saving: "Wird gespeichert …",
+    saved: "Gespeichert. Du kannst dieses Fenster schließen und in Home Assistant weitermachen.",
+    gone: "Diese Seite ist abgelaufen. Bitte öffne die Optionen in Home Assistant noch einmal.",
+    error: "Das Speichern hat nicht geklappt. Bitte versuch es noch einmal.",
+    whereDay: "Gilt für die Vorschauen in Apple Home und für das Live-Bild, wenn es tagsüber Infoboxen ohne den Videochip eines Raspberry Pi zeigt. Sonst zeigt das Live-Bild am Tag das Video der Kamera. Aufnahmen werden nie verändert.",
+    whereNight: "Gilt für die Vorschauen und das Live-Bild in Apple Home. Die Schärfe wirkt nur in den Vorschauen, im Live-Bild würde sie zu viel Rechenzeit kosten. Aufnahmen werden nie verändert.",
+    whereNoFilter: "Gilt für die Vorschauen in Apple Home. Das Live-Bild braucht dafür die Option „Nachtbild“, die ausgeschaltet ist. Aufnahmen werden nie verändert." },
+};
+const lang = navigator.language.toLowerCase().startsWith("de") ? "de" : "en";
+const t = TEXTS[lang];
+const $ = (id) => document.getElementById(id);
+const state = /*STATE*/ null;
+const SLIDERS = ["brightness", "shadows", "contrast", "saturation", "sharpness", "denoise"];
+const ONE_SIDED = ["sharpness", "denoise"];
+const zero = () => Object.fromEntries(SLIDERS.map((k) => [k, 0]));
+const settings = state.settings || { same: false, day: { mode: "auto", values: zero() }, night: { mode: "auto", values: zero() } };
+let period = state.period;
+let run = 0; // answers to older questions are ignored
+let timer;
+const pictures = {}; // per period: the address of the picture as it is
+const chosen = () => settings[settings.same ? "day" : period];
+
+document.documentElement.lang = lang;
+document.title = t.title;
+for (const el of document.querySelectorAll("[data-t]")) el.textContent = t[el.dataset.t];
+$("cut").setAttribute("aria-label", t.compare);
+$("same").checked = settings.same;
+
+for (const kind of SLIDERS) {
+  const box = Object.assign(document.createElement("div"), { className: "slider" });
+  const label = Object.assign(document.createElement("label"), { textContent: t[kind], htmlFor: kind });
+  const out = Object.assign(document.createElement("output"), { id: `${kind}-value`, htmlFor: kind });
+  const input = Object.assign(document.createElement("input"),
+    { type: "range", id: kind, min: ONE_SIDED.includes(kind) ? 0 : -100, max: 100, step: 1 });
+  box.append(label, out, input);
+  $("sliders").append(box);
+  input.addEventListener("input", () => {
+    chosen().values[kind] = Number(input.value);
+    draw();
+    later();
+  });
+}
+
+function show(values) {
+  for (const kind of SLIDERS) {
+    $(kind).value = values[kind];
+    $(`${kind}-value`).textContent = values[kind] > 0 && !ONE_SIDED.includes(kind) ? `+${values[kind]}` : values[kind];
+  }
+}
+
+function draw() {
+  const { mode, values } = chosen();
+  for (const [id, now] of [["periods", period], ["modes", mode]]) {
+    for (const b of $(id).children) b.setAttribute("aria-pressed", String(b.dataset.v === now));
+  }
+  $("modehint").textContent = mode === "off" && period === "night" && state.nightPicture ? t.offNight : t[`${mode}Hint`];
+  if (mode === "auto" && pictures[period]) $("modehint").textContent += ` ${t.autoValues}`;
+  $("sliders").hidden = mode === "off" || (mode === "auto" && !pictures[period]);
+  $("reset").hidden = mode !== "manual";
+  for (const kind of SLIDERS) $(kind).disabled = mode !== "manual";
+  show(values);
+  $("stage").hidden = $("cut").hidden = !pictures[period];
+  $("where").textContent = period === "day" ? t.whereDay : state.nightPicture ? t.whereNight : t.whereNoFilter;
+}
+
+function cut(share) {
+  $("cut").value = share * 100;
+  $("stage").style.setProperty("--cut", `${share * 100}%`);
+}
+
+const later = () => { clearTimeout(timer); timer = setTimeout(correct, 250); };
+
+async function correct() {
+  if (!pictures[period]) return;
+  const mine = ++run, { mode, values } = chosen();
+  $("status").textContent = t.working;
+  try {
+    const answer = await fetch(`${location.pathname}/sample/${period}`, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, values }) });
+    if (mine !== run) return;
+    if (!answer.ok) throw new Error(answer.status);
+    const url = URL.createObjectURL(await answer.blob());
+    if (mine !== run) return URL.revokeObjectURL(url);
+    if ($("after").src.startsWith("blob:")) URL.revokeObjectURL($("after").src);
+    $("after").src = url;
+    // From here the owner can go on by hand.
+    if (mode === "auto") { chosen().values = JSON.parse(answer.headers.get("X-Look")); draw(); }
+    $("status").textContent = "";
+  } catch {
+    if (mine === run) $("status").textContent = t.failed;
+  }
+}
+
+async function load() {
+  const wanted = period, mine = ++run;
+  $("reload").disabled = true;
+  $("none").hidden = true;
+  $("status").textContent = t.loading;
+  try {
+    const answer = await fetch(`${location.pathname}/sample/${wanted}`, { cache: "no-store" });
+    if (answer.status === 404 && !(await answer.text()).includes("none")) return finish(t.gone);
+    if (mine !== run) return;
+    if (answer.status === 404) {
+      $("status").textContent = "";
+      $("none").textContent = wanted === "night" ? t.noNight : t.noDay;
+      $("none").hidden = false;
+      return;
+    }
+    if (!answer.ok) throw new Error(answer.status);
+    if (pictures[wanted]) URL.revokeObjectURL(pictures[wanted]);
+    pictures[wanted] = URL.createObjectURL(await answer.blob());
+    if (mine !== run) return;
+    $("before").src = $("after").src = pictures[wanted];
+    await $("before").decode();
+    await correct();
+  } catch {
+    if (mine === run) $("status").textContent = t.failed;
+  } finally {
+    if (wanted === period) { $("reload").disabled = false; draw(); }
+  }
+}
+
+function finish(text) {
+  run += 1;
+  $("status").textContent = text;
+  $("editor").hidden = $("intro").hidden = true;
+}
+
+const pick = (id, act) => $(id).addEventListener("click", (e) => {
+  const button = e.target.closest("button");
+  if (button) act(button.dataset.v);
+});
+pick("periods", (v) => { period = v; $("none").hidden = true; draw(); load(); });
+pick("modes", (v) => { chosen().mode = v; draw(); later(); });
+$("same").addEventListener("change", () => {
+  // What is on the screen is kept for both.
+  const now = structuredClone(chosen());
+  settings.same = $("same").checked;
+  settings.day = settings.same ? now : settings.day;
+  if (!settings.same) settings.night = structuredClone(settings.day);
+  draw();
+  later();
+});
+$("reset").addEventListener("click", () => { chosen().values = zero(); draw(); later(); });
+$("reload").addEventListener("click", load);
+$("cut").addEventListener("input", () => cut($("cut").value / 100));
+const drag = (e) => {
+  const box = $("stage").getBoundingClientRect();
+  cut(Math.min(Math.max((e.clientX - box.left) / box.width, 0), 1));
+};
+$("stage").addEventListener("pointerdown", (e) => { $("stage").setPointerCapture(e.pointerId); drag(e); });
+$("stage").addEventListener("pointermove", (e) => { if ($("stage").hasPointerCapture(e.pointerId)) drag(e); });
+$("save").addEventListener("click", async () => {
+  $("save").disabled = true;
+  $("status").textContent = t.saving;
+  try {
+    const answer = await fetch(location.pathname, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ settings }) });
+    if (answer.status === 404) return finish(t.gone);
+    if (!answer.ok) throw new Error(answer.status);
+    finish(t.saved);
+    window.close(); // works where Home Assistant opened the window itself
+  } catch {
+    $("status").textContent = t.error;
+    $("save").disabled = false;
+  }
+});
+cut(0.5);
+draw();
+load();
+</script>
+</html>

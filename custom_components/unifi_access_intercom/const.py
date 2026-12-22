@@ -35,6 +35,8 @@ CONF_PREVIEW_CROP_CAMERA: Final = "preview_crop_camera"
 CONF_NIGHT_PICTURE: Final = "night_picture"
 # Info cards in the picture: their places, per kind of picture (``overlay.py``).
 CONF_OVERLAY: Final = "overlay"
+# Brightness, colours etc. by day and night (``picture_look.py``).
+CONF_PICTURE_LOOK: Final = "picture_look"
 DEFAULT_AUDIO_GAIN: Final = 12.0
 DEFAULT_MOTION_SENSITIVITY: Final = 50
 
