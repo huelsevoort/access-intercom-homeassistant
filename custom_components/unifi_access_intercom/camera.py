@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import override
 
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
@@ -21,7 +22,10 @@ from .entity import (
     async_add_tracked_entities,
     site_intercom,
 )
+from .hap.camera_picture import PictureError
 from .hap.crop import Crop, crop_jpeg
+
+_LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
 
@@ -62,7 +66,7 @@ async def async_setup_entry(
 
 
 class IntercomCamera(UnifiAccessIntercomEntity, Camera):
-    """Live view of the Intercom; snapshots are frames from the stream."""
+    """Live view and still pictures of the Intercom."""
 
     _attr_name = None
     _attr_supported_features = CameraEntityFeature.STREAM
@@ -82,17 +86,20 @@ class IntercomCamera(UnifiAccessIntercomEntity, Camera):
         self._crop = crop
         self.stream_options[STREAM_VERIFY_SSL] = False
 
-    @property
-    @override
-    def use_stream_for_stills(self) -> bool:
-        """Take snapshots from the stream; Access has no live still."""
-        return self._crop is None
-
     @override
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return the chosen part of the stream's picture; HA scales it."""
+        """Return the picture or the chosen part of it; HA scales it.
+
+        The stream is only started for it if there is no other source.
+        """
+        homekit = self.coordinator.homekit
+        if homekit is not None and homekit.pictures is not None:
+            try:
+                return await homekit.pictures.plain(self._crop)
+            except PictureError as err:
+                _LOGGER.debug("Home Assistant gets a picture of the stream: %s", err)
         image = await async_get_stream_image(self)
         if image is None or self._crop is None:
             return image

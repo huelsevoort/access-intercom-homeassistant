@@ -34,7 +34,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
 from .entity import site_intercom
-from .protect import ProtectError
+from .hap.camera_picture import PictureError
 
 if TYPE_CHECKING:
     from .coordinator import UnifiAccessIntercomConfigEntry
@@ -122,13 +122,13 @@ async def async_page(hass: HomeAssistant, file: Path, state: object) -> web.Resp
 async def async_full_image(
     hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
 ) -> bytes:
-    """Return the whole current picture: from Protect, else from the stream."""
+    """Return the whole current picture, if need be from the camera's stream."""
     coordinator = entry.runtime_data
-    if (homekit := coordinator.homekit) is not None:
+    if (homekit := coordinator.homekit) is not None and homekit.pictures is not None:
         try:
-            return await homekit.protect.snapshot()
-        except ProtectError as err:
-            _LOGGER.debug("No picture from Protect: %s", err)
+            return await homekit.pictures.plain()
+        except PictureError as err:
+            _LOGGER.debug("The page gets a picture of the stream: %s", err)
     intercom = site_intercom(coordinator)
     entity_id = intercom and er.async_get(hass).async_get_entity_id(
         CAMERA_DOMAIN, DOMAIN, f"{intercom.id}_camera"

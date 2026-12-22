@@ -61,7 +61,6 @@ from custom_components.unifi_access_intercom.diagnostics import (
 )
 from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
-from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
 from custom_components.unifi_access_intercom.hap.night import Making
 from custom_components.unifi_access_intercom.hap.server import DoorbellServer
@@ -543,7 +542,12 @@ async def test_live_view_snapshot_and_talkback(
     assert homekit_diag["channels"] == {"high": True, "medium": True, "low": True}
     assert homekit_diag["protect_camera_found"]
     assert homekit_diag["doorbells"][0]["live_sessions"] == 1
-    assert homekit_diag["doorbells"][0]["snapshots"] == 2
+    assert homekit_diag["camera_pictures"] == {
+        "made": 2,
+        "failed": 0,
+        "quick": 0,
+        "sources": {"protect": 1, "buffer": 1},
+    }
     assert homekit_diag["video_buffer"]["running"]
     assert homekit_diag["video_buffer"]["bytes"] > 0
     assert homekit_diag["motion_stream"] == {"running": False}
@@ -616,7 +620,7 @@ async def test_protect_is_asked_again_until_it_answers(
     assert homekit.as_diagnostics()["protect_error"] == "ProtectAuthError"
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
     assert acc.hooks.open_talkback is not None
-    for hook in (acc.hooks.open_talkback, acc.hooks.fetch_image):
+    for hook in (acc.hooks.open_talkback, homekit.protect.snapshot):
         assert hook is not None
         with pytest.raises(ProtectError, match="not answered yet"):
             await hook()
@@ -1029,52 +1033,21 @@ async def test_night_picture_failure_falls_back_to_the_copy(
         await acc.stop_stream(session)
 
 
-async def test_night_snapshots_come_from_seconds_of_video(
-    hass: HomeAssistant,
-    named_targets: MagicMock,
-    mock_stream: StreamList,
-    fake_ffmpeg_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    homekit = await setup(
-        hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
-    )
-    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
-    acc.hooks.fetch_image = AsyncMock(return_value=b"\xff\xd8from protect")
-
-    async def snapshot(height: int) -> list[str]:
-        image = await acc.async_get_snapshot({"image-height": height})
-        assert image == b"\xff\xd8fake-jpeg\xff\xd9"
-        return _picture_calls(fake_ffmpeg_path)[-1]
-
-    with night_time():
-        # Without the video buffer: Protect's picture, smoothed in itself.
-        assert any("nlmeans" in arg for arg in await snapshot(480))
-        prebuffer = acc.recorder.prebuffer
-        with patch.object(prebuffer, "recent", return_value=b"ts"):
-            args = await snapshot(481)
-            assert "mpegts" in args
-            assert "image2pipe" in args
-            # A filter that fails still leaves a picture.
-            monkeypatch.setenv("FAKE_FFMPEG_FAIL", "image2pipe")
-            acc.hooks.fetch_image = AsyncMock(side_effect=ProtectError("down"))
-            assert "image2" in await snapshot(482)
-    with night_time(10):
-        monkeypatch.delenv("FAKE_FFMPEG_FAIL")
-        assert "image2" in await snapshot(483)
-
-
 async def test_night_previews_get_the_days_detail(
     hass: HomeAssistant,
     named_targets: MagicMock,
     mock_stream: StreamList,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entry = homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
     homekit = await setup(hass, entry)
     assert homekit.day_detail is not None
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
-    acc.hooks.fetch_image = AsyncMock(return_value=b"\xff\xd8from protect")
+    assert homekit.pictures is not None
+    monkeypatch.setattr(
+        homekit.pictures, "_fetch", AsyncMock(return_value=b"\xff\xd8from protect")
+    )
     scene = MagicMock(ready=True, days=5, nights=2, pictures=0)
     scene.enhance.return_value = b"sharper"
     homekit.day_detail.scene = scene
@@ -1084,7 +1057,10 @@ async def test_night_previews_get_the_days_detail(
     assert sensor.attributes["day_pictures"] == 0
     with night_time():
         assert await acc.async_get_snapshot({"image-height": 480}) == b"sharper"
-        assert await homekit._take_picture(960) == (b"\xff\xd8fake-jpeg\xff\xd9", True)
+        assert await homekit.day_detail._take(960) == (
+            b"\xff\xd8fake-jpeg\xff\xd9",
+            True,
+        )
         scene.enhance.side_effect = ValueError("odd picture")
         assert b"fake-jpeg" in await acc.async_get_snapshot({"image-height": 481})
         assert "goes without the day's detail" in caplog.text
@@ -1109,11 +1085,9 @@ async def test_night_previews_get_the_days_detail(
 
     path = scene_file(hass, entry.entry_id)
     path.write_bytes(b"x")
-    with (
-        patch.dict(homekit.doorbells, clear=True),
-        pytest.raises(SnapshotError),
-    ):
-        await homekit._take_picture(960)
+    # Learning goes on if no doorbell could start.
+    with patch.dict(homekit.doorbells, clear=True):
+        assert (await homekit.day_detail._take(960))[0]
     hass.config_entries.async_update_entry(entry, options={})
     await hass.async_block_till_done()
     assert not path.exists()

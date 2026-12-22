@@ -62,7 +62,8 @@ from .coordinator import UnifiAccessIntercomConfigEntry, access_signal
 from .crop import entry_crop
 from .day_detail import DayDetail, scene_file
 from .entity import access_chain_doors, serial_number, site_intercom
-from .hap.accessory import AccessoryInfo, DoorbellHooks, SnapshotError
+from .hap.accessory import AccessoryInfo, DoorbellHooks
+from .hap.camera_picture import CameraPicture
 from .hap.motion import MotionDetector
 from .hap.night import NightView
 from .hap.prebuffer import TsPrebuffer
@@ -204,6 +205,8 @@ class HomeKitDoorbells:
         self.entry = entry
         self.coordinator = coordinator
         self.doorbells: dict[str, Doorbell] = {}
+        # Every still picture; there as soon as the owner gave a stream URL.
+        self.pictures: CameraPicture | None = None
         self.motion: MotionDetector | None = None
         self.night: NightView | None = None
         self.day_detail: DayDetail | None = None
@@ -262,23 +265,27 @@ class HomeKitDoorbells:
                     translation_key="homekit_no_camera",
                 )
             return
-        await self.protect.async_start()
-        if not subentries and not self._motion_wanted():
-            return
         if subentries:
-            await self._async_start_encoding()
             self._prebuffer = TsPrebuffer(
                 url,
                 KEEP_S,
                 note=self._note,
                 on_outage=partial(self._handle_outage, "buffer"),
             )
+        self.pictures = self._camera_picture()
+        self._unsubs.append(
+            async_dispatcher_connect(
+                self.hass, ring_signal(self.entry), self._handle_ring
+            )
+        )
+        await self.protect.async_start()
+        if not subentries and not self._motion_wanted():
+            return
+        if subentries:
+            await self._async_start_encoding(self.pictures)
             for subentry in subentries:
                 await self._async_start_doorbell(subentry)
         self._unsubs += [
-            async_dispatcher_connect(
-                self.hass, ring_signal(self.entry), self._handle_ring
-            ),
             async_dispatcher_connect(
                 self.hass, access_signal(self.entry), self._handle_access
             ),
@@ -303,7 +310,18 @@ class HomeKitDoorbells:
             )
             self.motion.start()
 
-    async def _async_start_encoding(self) -> None:
+    def _camera_picture(self) -> CameraPicture:
+        return CameraPicture(
+            lambda: self.protect.sources,
+            prebuffer=self._prebuffer,
+            fetch=self.protect.snapshot if self.protect.configured else None,
+            dark=lambda: self.night is not None and self.night.dark,
+            scene=lambda: self.day_detail.scene if self.day_detail else None,
+            crop=partial(entry_crop, self.entry),
+            cards=self.info_cards.cards,
+        )
+
+    async def _async_start_encoding(self, pictures: CameraPicture) -> None:
         """Get ready for the night picture and for info cards by day."""
         night = bool(self.entry.options.get(CONF_NIGHT_PICTURE, False))
         by_day = self.info_cards.layout.encodes_by_day
@@ -317,7 +335,7 @@ class HomeKitDoorbells:
                 self.hass,
                 self.entry.entry_id,
                 self._sun_elevation,
-                self._take_picture,
+                pictures.to_learn_from,
                 partial(async_dispatcher_send, self.hass, learning_signal(self.entry)),
             )
             await self.day_detail.async_start()
@@ -329,14 +347,6 @@ class HomeKitDoorbells:
 
     def _is_dark(self) -> bool:
         return self._sun_elevation() < DARK_SUN_ELEVATION
-
-    async def _take_picture(self, height: int) -> tuple[bytes, bool]:
-        """Take a preview for the scene; all doorbells show the same camera."""
-        doorbell = next(iter(self.doorbells.values()), None)
-        if doorbell is None:
-            msg = "no doorbell is running"
-            raise SnapshotError(msg)
-        return await doorbell.server.accessory.async_take_picture(height)
 
     def _motion_wanted(self) -> bool:
         return bool(self.entry.options.get(CONF_MOTION_DETECTION, False))
@@ -405,6 +415,7 @@ class HomeKitDoorbells:
         self, subentry: ConfigSubentry, failures: int = 0
     ) -> None:
         """Serve one doorbell; if its port is taken, try again later."""
+        assert self.pictures is not None  # noqa: S101
         intercom = self.intercom
         subentry_id = subentry.subentry_id
         port = int(subentry.data[CONF_HOMEKIT_PORT])
@@ -412,12 +423,9 @@ class HomeKitDoorbells:
         hooks = DoorbellHooks(
             unlock=self._unlock if has_lock else None,
             open_talkback=self.protect.talkback if self.protect.configured else None,
-            fetch_image=self.protect.snapshot if self.protect.configured else None,
             gain_db=self._gain,
-            crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,
             night=self.night,
-            scene=lambda: self.day_detail.scene if self.day_detail else None,
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -429,6 +437,7 @@ class HomeKitDoorbells:
             persist_file=persist_file(self.hass, self.entry.entry_id, subentry_id),
             hooks=hooks,
             lock=has_lock,
+            pictures=self.pictures,
             info=AccessoryInfo(
                 manufacturer=MANUFACTURER,
                 model=intercom.model if intercom else None,
@@ -504,6 +513,8 @@ class HomeKitDoorbells:
         self._clear_target_issues(*list(self._target_issues))
         if self.day_detail is not None:
             self.day_detail.async_stop()
+        if self.pictures is not None:
+            await self.pictures.stop()
         if self.motion is not None:
             await self.motion.stop()
             self.motion = None
@@ -534,6 +545,11 @@ class HomeKitDoorbells:
     def _handle_ring(self, event: RingEvent) -> None:
         if event.type is not RingEventType.RING:
             return
+        intercom = self.intercom
+        if self.pictures is not None and (
+            intercom is None or event.intercom_id in {None, intercom.id}
+        ):
+            self.pictures.ring()
         self._look_afterwards(EMPTY_AFTER_S)
         for doorbell in self.doorbells.values():
             if doorbell.call_target_id == event.call_target_id:
@@ -691,7 +707,6 @@ class HomeKitDoorbells:
                     "live_sessions": status.live_sessions,
                     "live_failed": status.live_failed,
                     "live_abandoned": status.live_abandoned,
-                    "snapshots": status.snapshots,
                     "snapshots_failed": status.snapshots_failed,
                     "snapshots_stale": status.snapshots_stale,
                     "snapshot_sizes": dict(status.snapshot_sizes),
@@ -720,6 +735,9 @@ class HomeKitDoorbells:
                 else None
             ),
             "info_cards": self.info_cards.layout.as_dict(),
+            "camera_pictures": self.pictures.status.as_dict()
+            if self.pictures
+            else None,
             "motion_frames": self.motion.frames if self.motion else 0,
             "motion_stream": _pull_state(self.motion.pull if self.motion else None),
             "video_buffer": {
