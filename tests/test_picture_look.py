@@ -203,7 +203,7 @@ def test_a_live_view_gets_no_slow_filter() -> None:
 def test_best_brings_a_dark_picture_up(*, night: bool) -> None:
     dark = jpeg(5, 90)
     look = best(dark, night=night)
-    assert look.brightness > 20
+    assert 15 < look.brightness <= 30
     assert look.contrast > 0
     better = subprocess.run(  # noqa: S603
         ["ffmpeg", *ffmpeg.look_args(look)],  # noqa: S607
@@ -211,16 +211,22 @@ def test_best_brings_a_dark_picture_up(*, night: bool) -> None:
         check=True,
         capture_output=True,
     ).stdout
-    assert middle(dark) + 15 < middle(better) < 128
+    assert middle(dark) + 8 < middle(better) < 90  # still a dark picture
 
 
 def test_best_leaves_a_good_picture_alone() -> None:
     look = best(jpeg(0, 220, colour=12), night=False)
-    assert abs(look.brightness) < 10
+    assert look.brightness == 0
     assert look.contrast < 5
     assert look.saturation == 0
     assert best(jpeg(60, 60), night=False) == NEUTRAL
     assert best(jpeg(120, 250), night=False).brightness < 0
+
+
+def test_best_is_careful_with_an_ordinary_day() -> None:
+    # A real door by day has its middle at about 60 of 255.
+    look = best(jpeg(0, 120, colour=12), night=False)
+    assert 15 < look.brightness < 25
 
 
 async def test_auto_follows_day_and_night(hass: HomeAssistant) -> None:

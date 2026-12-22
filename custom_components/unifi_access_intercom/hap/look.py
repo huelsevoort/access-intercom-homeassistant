@@ -151,14 +151,19 @@ NEUTRAL: Final = Look()
 
 # ------------------------------------------------------------------- automatic ---
 
-# How bright the middle of the picture's brightnesses should be (0 to 1): a
-# night should still look like one.
-DAY_MIDDLE: Final = 0.42
-NIGHT_MIDDLE: Final = 0.32
-# Go only this far of the way there: a snowy yard is bright, a dusk is dark.
-SHARE: Final = 0.7
-MAX_BRIGHTER: Final = 60
-MAX_DARKER: Final = 25
+# How bright the middle of the picture's brightnesses may be, at least and at most
+# (0 to 1): a night should still look like one. Cameras aim for a mean of about 0.17
+# in linear light; in a scene with deep shadows that is a middle of 0.28 to 0.36.
+DAY_MIDDLE: Final = (0.34, 0.5)
+NIGHT_MIDDLE: Final = (0.28, 0.4)
+# Go only this far of the way there: a snowy yard is bright, a dusk is dark, and
+# the camera has already chosen an exposure.
+SHARE: Final = 0.5
+MAX_BRIGHTER: Final = 30
+MAX_DARKER: Final = 15
+MAX_SHADOWS: Final = 25
+# Brightening by this much brings out all the grain we expect.
+GRAINY: Final = 60
 # Below this (a quarter of the picture is darker) details drown.
 DARK_QUARTER: Final = 0.2
 # From darkest to brightest a clear picture spans about this much.
@@ -180,14 +185,15 @@ def best(jpeg: bytes, *, night: bool) -> Look:
     if bright - dark < 0.02:  # noqa: PLR2004 - all one colour: nothing to see
         return Look()
 
-    target = NIGHT_MIDDLE if night else DAY_MIDDLE
-    exponent = math.log(target) / math.log(min(max(middle, 0.01), 0.95))
+    least, most = NIGHT_MIDDLE if night else DAY_MIDDLE
+    middle = min(max(middle, 0.01), 0.95)
+    exponent = math.log(min(max(middle, least), most)) / math.log(middle)
     brightness = -LIMIT * math.log2(exponent) * SHARE
     brightness = min(max(brightness, -MAX_DARKER), MAX_BRIGHTER)
 
     # What the brightness leaves dark, for example a doorway against the light.
     quarter **= 2 ** (-brightness / LIMIT)
-    shadows = min(max(0.0, 1 - quarter / DARK_QUARTER) * 60, 40)
+    shadows = min(max(0.0, 1 - quarter / DARK_QUARTER) * 60, MAX_SHADOWS)
     contrast = min(max(0.0, CLEAR_SPAN - (bright - dark)) * 80, 30)
     if night:
         # The night look has denoised, brightened and coloured it already.
@@ -196,7 +202,7 @@ def best(jpeg: bytes, *, night: bool) -> Look:
     # Fog and dusk have little colour of their own; more would be noise.
     saturation = min(max(0.0, 1 - colour / COLOURFUL) * 30, 20) if middle > 0.1 else 0  # noqa: PLR2004
     # Brightening brings out the grain, and sharpening more of it.
-    grain = max(0.0, brightness) / MAX_BRIGHTER
+    grain = max(0.0, brightness) / GRAINY
     return Look(
         round(brightness),
         round(shadows),

@@ -124,7 +124,7 @@ Brightness, shadows, contrast, saturation, sharpness and noise reduction can be 
 
 1. On the page of the integration, select the gear (**Configure**), then **Picture settings**.
 2. Follow the link. Choose **Day** or **Night** and then:
-   - **Auto**: every 5 minutes the integration looks at the picture and chooses the values itself. It brightens dark pictures and brings out dark areas, adds contrast in fog, and changes little on a clear day.
+   - **Auto**: every 5 minutes the integration looks at the picture and chooses the values itself. It carefully brightens dark pictures and brings out dark areas, adds contrast in fog, and changes little on a clear day.
    - **Manual**: your values always apply. Move the sliders and drag the line in the picture to compare before and after.
    - **Off**: nothing is changed.
 3. Select **Save**.
