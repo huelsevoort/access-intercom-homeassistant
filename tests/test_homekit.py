@@ -529,14 +529,15 @@ async def test_live_view_snapshot_and_talkback(  # noqa: PLR0915
     assert "volume=6dB,alimiter=limit=0.9:level=false" in live[0]
     image = await acc.async_get_snapshot({"image-width": 640, "image-height": 480})
     assert image.startswith(b"\xff\xd8")
-    assert "mjpeg" in _calls(fake_ffmpeg_path)[-1]  # made from Protect's picture
+    # Made from Protect's picture.
+    assert "mpegts" not in _picture_calls(fake_ffmpeg_path)[-1]
     acc.recorder.prebuffer.start()
     for _ in range(100):
         if acc.recorder.prebuffer.last_keyframe():
             break
         await asyncio.sleep(0.05)
     image = await acc.async_get_snapshot({"image-width": 640, "image-height": 360})
-    assert "mpegts" in _calls(fake_ffmpeg_path)[-1]
+    assert "mpegts" in _picture_calls(fake_ffmpeg_path)[-1]
     assert image.startswith(b"\xff\xd8")
     diagnostics = await async_get_config_entry_diagnostics(hass, homekit.entry)
     homekit_diag = diagnostics["homekit"]
@@ -580,6 +581,11 @@ async def test_live_view_failure_is_logged(
 
 def _calls(log: Path) -> list[list[str]]:
     return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def _picture_calls(log: Path) -> list[list[str]]:
+    """The still pictures; the video buffer starts whenever it gets to it."""
+    return [args for args in _calls(log) if "mjpeg" in args]
 
 
 PROTECT = f"https://{HOST}/proxy/protect/integration/v1"
@@ -1041,7 +1047,7 @@ async def test_night_snapshots_come_from_seconds_of_video(
     async def snapshot(height: int) -> list[str]:
         image = await acc.async_get_snapshot({"image-height": height})
         assert image == b"\xff\xd8fake-jpeg\xff\xd9"
-        return _calls(fake_ffmpeg_path)[-1]
+        return _picture_calls(fake_ffmpeg_path)[-1]
 
     with night_time():
         # Without the video buffer: Protect's picture, smoothed in itself.
