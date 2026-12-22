@@ -98,7 +98,7 @@ class PictureStatus:
     # Quick ones after a Ring, because the good one took too long.
     quick: int = 0
     # Where they came from: buffer (its last keyframe, or seconds of it at
-    # night), buffer_now (decoded up to now), protect or stream.
+    # night), buffer_now (decoded up to now), protect, protect_small or stream.
     sources: Counter[str] = field(default_factory=Counter)
     # Rings that made older pictures useless.
     rings: int = 0
@@ -222,6 +222,7 @@ class CameraPicture:
         *,
         prebuffer: TsPrebuffer | None = None,
         fetch: Callable[[], Awaitable[bytes]] | None = None,
+        fetch_small: Callable[[], Awaitable[bytes]] | None = None,
         dark: Callable[[], bool] = lambda: False,
         scene: Callable[[], Scene | None] = lambda: None,
         crop: Callable[[], Crop | None] = lambda: None,
@@ -234,7 +235,9 @@ class CameraPicture:
     ) -> None:
         """Nothing runs until somebody asks.
 
-        ``fetch`` gets a JPEG of now from Protect. ``dark`` says whether
+        ``fetch`` gets a JPEG of now from Protect. ``fetch_small`` gets a small
+        one from a camera that has no others, for previews that would need a
+        new stream. ``dark`` says whether
         pictures need the night look, ``scene`` is what is known of the day.
         ``look``, ``crop`` and ``cards`` are for previews. ``clock`` is the one of
         ``prebuffer``.
@@ -242,6 +245,7 @@ class CameraPicture:
         self._sources = sources
         self._prebuffer = prebuffer
         self._fetch = fetch
+        self._fetch_small = fetch_small
         self._dark = dark
         self._scene = scene
         self._crop = crop
@@ -457,6 +461,7 @@ class CameraPicture:
             sharp=sharp,
             night=wish.look is _Look.PREVIEW,
             look=NEUTRAL if detail else look,
+            small=True,
         )
         image = taken.image
         if detail:
@@ -492,7 +497,7 @@ class CameraPicture:
                 _LOGGER.debug("The preview goes without the chosen look: %s", err)
         return image
 
-    async def _take(
+    async def _take(  # noqa: PLR0913
         self,
         height: int,
         crop: Crop | None = None,
@@ -500,6 +505,7 @@ class CameraPicture:
         sharp: int = 0,
         night: bool,
         look: Look = NEUTRAL,
+        small: bool = False,
     ) -> _Taken:
         """Take a picture, with the night look if it is dark and ``night``.
 
@@ -512,6 +518,8 @@ class CameraPicture:
 
         Up to ``sharp`` lines are used if the camera has them. Not for a
         filtered picture: the filter would take longer than the Home app waits.
+
+        ``small`` takes a small picture from Protect before a new stream.
         """
         needed = min(CAMERA_HEIGHT, round(height / crop.height)) if crop else height
         night = night and self._dark()
@@ -522,6 +530,8 @@ class CameraPicture:
             except PictureError as err:
                 _LOGGER.debug("No night picture from the video buffer: %s", err)
         raw = await self._at_hand()
+        if raw is None and small and (data := await self._ask(self._fetch_small)):
+            raw = _Raw("protect_small", list(JPEG_INPUT), data)
         if raw is None:
             lines = max(height, sharp) / (crop.height if crop else 1)
             source = self._sources().for_height(min(CAMERA_HEIGHT, round(lines)))
@@ -546,7 +556,7 @@ class CameraPicture:
         buffer = self._prebuffer
         if buffer and (data := buffer.last_keyframe(since=self._rang_at)):
             return _Raw("buffer", list(TS_INPUT), data)
-        if data := await self._from_protect():
+        if data := await self._ask(self._fetch):
             return _Raw("protect", list(JPEG_INPUT), data)
         if data := self._recent(NEWEST_S):
             # The one before the last: ffmpeg may not give out the very last.
@@ -554,14 +564,15 @@ class CameraPicture:
             return _Raw("buffer_now", list(TS_INPUT), data, skip)
         return None
 
-    async def _from_protect(self) -> bytes | None:
-        if self._fetch is None:
+    async def _ask(self, fetch: Callable[[], Awaitable[bytes]] | None) -> bytes | None:
+        """Ask Protect for a picture; note how that went."""
+        if fetch is None:
             return None
         asked = self._clock()
         error: str | None = None
         try:
             async with asyncio.timeout(FETCH_TIMEOUT):
-                return await self._fetch()
+                return await fetch()
         except Exception as err:  # noqa: BLE001 - there are other sources
             _LOGGER.debug("No picture from Protect: %r", err)
             # The message can quote the console's address, ``kind`` never does.

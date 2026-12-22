@@ -464,7 +464,14 @@ async def test_live_view_snapshot_and_talkback(
     base = f"https://{HOST}/proxy/protect/integration/v1"
     aioclient_mock.get(
         f"{base}/cameras",
-        json=[{"id": "other", "mac": "AA:BB"}, {"id": CAMERA_ID, "mac": INTERCOM_MAC}],
+        json=[
+            {"id": "other", "mac": "AA:BB"},
+            {
+                "id": CAMERA_ID,
+                "mac": INTERCOM_MAC,
+                "featureFlags": {"supportFullHdSnapshot": True},
+            },
+        ],
     )
     aioclient_mock.get(
         f"{base}/cameras/{CAMERA_ID}/rtsps-stream",
@@ -718,7 +725,33 @@ async def test_protect_client_errors(
         await client.talkback("c")
     aioclient_mock.get(f"{PROTECT}/cameras/c/snapshot?highQuality=true", **answer)
     with pytest.raises(ProtectError):
-        await client.snapshot("c")
+        await client.snapshot("c", full_hd=True)
+
+
+@pytest.mark.parametrize("flags", [{}, {"supportFullHdSnapshot": False}, None])
+async def test_protect_camera_with_small_snapshots_only(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    aioclient_mock: AiohttpClientMocker,
+    flags: dict[str, bool] | None,
+) -> None:
+    camera = {"id": CAMERA_ID, "mac": INTERCOM_MAC, "featureFlags": flags}
+    aioclient_mock.get(f"{PROTECT}/cameras", json=[camera])
+    aioclient_mock.get(f"{PROTECT}/cameras/{CAMERA_ID}/rtsps-stream", json={})
+    snapshot = f"{PROTECT}/cameras/{CAMERA_ID}/snapshot"
+    aioclient_mock.get(f"{snapshot}?highQuality=true", status=400)
+    aioclient_mock.get(f"{snapshot}?highQuality=false", content=b"\xff\xd8small")
+    with patch(
+        "custom_components.unifi_access_intercom.homekit.serial_number",
+        return_value=INTERCOM_MAC,
+    ):
+        homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
+    assert not homekit.as_diagnostics()["protect_full_hd_snapshot"]
+    # It is not asked for what it refuses.
+    with pytest.raises(ProtectError, match="only small"):
+        await homekit.protect.snapshot()
+    assert await homekit.protect.small_snapshot() == b"\xff\xd8small"
 
 
 async def test_protect_without_the_intercom(
