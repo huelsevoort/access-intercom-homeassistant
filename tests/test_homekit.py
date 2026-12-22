@@ -52,16 +52,18 @@ from custom_components.unifi_access_intercom.const import (
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
+    STALE_AFTER,
     SUBENTRY_HOMEKIT,
 )
 from custom_components.unifi_access_intercom.day_detail import scene_file
 from custom_components.unifi_access_intercom.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.unifi_access_intercom.entity import STALE_AFTER, serial_number
+from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
+from custom_components.unifi_access_intercom.hap.night import Making
 from custom_components.unifi_access_intercom.hap.server import DoorbellServer
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
@@ -952,6 +954,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
             "dark": True,
             "active": True,
             "hardware_encoder": False,
+            "video_chip": False,
             "views": 1,
             "failures": 0,
             "day_detail": {
@@ -1014,7 +1017,7 @@ async def test_night_picture_failure_falls_back_to_the_copy(
                 break
             await asyncio.sleep(0.05)
         assert session["live"].process is not broken
-        assert session["live"].filtered is False
+        assert session["live"].making is Making.COPY
         assert session["live"].process.returncode is None
         assert homekit.night.failures == 1
         # The controller must not take the new packets for replayed ones.

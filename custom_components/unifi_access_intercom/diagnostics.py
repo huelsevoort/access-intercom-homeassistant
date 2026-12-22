@@ -122,10 +122,11 @@ async def async_get_config_entry_diagnostics(
                 "name": known.name,
                 "viewer_ids": [pseudo(v) for v in known.target.viewer_ids],
                 "has_app_users": known.target.has_app_users,
+                "listed": coordinator.call_targets.is_listed(known.id),
             }
             for known in coordinator.call_targets.values()
         ],
-        "call_targets_authoritative": coordinator.call_targets_authoritative,
+        "call_targets_complete": coordinator.call_targets.complete,
         "connected": coordinator.connected,
         "connection_losses": coordinator.connection_losses,
         "token_rejections": coordinator.token_rejections,

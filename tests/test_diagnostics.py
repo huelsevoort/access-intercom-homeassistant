@@ -144,8 +144,9 @@ async def test_diagnostics_show_the_state(
         "name": REDACTED,
         "viewer_ids": [viewer_a],
         "has_app_users": False,
+        "listed": True,
     }
-    assert diagnostics["call_targets_authoritative"] is True
+    assert diagnostics["call_targets_complete"] is True
     assert diagnostics["connected"] is True
     assert diagnostics["rings"] == {
         "webhook_error": None,

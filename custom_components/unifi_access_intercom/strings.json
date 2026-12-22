@@ -278,6 +278,10 @@
     "homekit_port": {
       "title": "HomeKit doorbell {name} is not running: port in use",
       "description": "Another program on this host uses port {port}, so the HomeKit doorbell {name} cannot start. The integration tries again by itself.\n\nStop the other program, or let it use another port. If you do not want to wait for the next try, reload the integration."
+    },
+    "homekit_target": {
+      "title": "HomeKit doorbell {name} no longer rings",
+      "description": "The Call target of the HomeKit doorbell {name} is no longer in the Intercom's directory, so nobody can ring it. Video, recording and unlocking keep working.\n\nTo keep the doorbell and its pairing, reconfigure it on the integration's page and pick another Call target. If you do not need it any more, delete it there. This notice goes away by itself if the Call target returns."
     }
   },
   "selector": {
@@ -434,8 +438,9 @@
         },
         "reconfigure": {
           "title": "Change the HomeKit doorbell",
-          "description": "Changing this changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
+          "description": "Pick the Call target whose Rings this doorbell passes on; the pairing with Apple Home stays. Changing the lock changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
           "data": {
+            "call_target_id": "Call target",
             "lock": "Door lock on the doorbell"
           }
         }

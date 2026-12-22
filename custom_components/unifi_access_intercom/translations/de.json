@@ -278,6 +278,10 @@
     "homekit_port": {
       "title": "HomeKit-Türklingel {name} läuft nicht: Port belegt",
       "description": "Ein anderes Programm auf diesem Gerät benutzt Port {port}, deshalb kann die HomeKit-Türklingel {name} nicht starten. Die Integration versucht es von selbst erneut.\n\nBeende das andere Programm oder lass es einen anderen Port benutzen. Wenn du nicht auf den nächsten Versuch warten willst, lade die Integration neu."
+    },
+    "homekit_target": {
+      "title": "HomeKit-Türklingel {name} klingelt nicht mehr",
+      "description": "Das Ruf-Ziel der HomeKit-Türklingel {name} steht nicht mehr im Verzeichnis der Intercom, deshalb kann niemand mehr dort klingeln. Video, Aufnahme und Öffnen funktionieren weiter.\n\nWenn du die Klingel samt Kopplung behalten willst, konfiguriere sie auf der Seite der Integration neu und wähle ein anderes Ruf-Ziel. Brauchst du sie nicht mehr, lösche sie dort. Dieser Hinweis verschwindet von selbst, wenn das Ruf-Ziel zurückkommt."
     }
   },
   "selector": {
@@ -434,8 +438,9 @@
         },
         "reconfigure": {
           "title": "HomeKit-Klingel ändern",
-          "description": "Eine Änderung ändert das Gerät in Apple Home: Schalte danach die Aufnahme in der Home-App einmal aus und wieder ein.",
+          "description": "Wähle das Ruf-Ziel, dessen Klingeln diese Klingel weitergibt; die Kopplung mit Apple Home bleibt. Eine Änderung am Türschloss ändert das Gerät in Apple Home: Schalte danach die Aufnahme in der Home-App einmal aus und wieder ein.",
           "data": {
+            "call_target_id": "Ruf-Ziel",
             "lock": "Türschloss an der Klingel"
           }
         }

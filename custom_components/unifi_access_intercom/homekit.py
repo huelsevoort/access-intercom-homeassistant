@@ -44,6 +44,7 @@ from homeassistant.util import dt as dt_util
 from pyhap.loader import get_loader
 from unifi_access_intercom import AccessLogEntry, Device, Door, UnifiAccessError
 
+from .call_targets import call_targets_signal
 from .config_flow import InvalidStreamError, normalize_stream_url
 from .const import (
     CONF_AUDIO_GAIN,
@@ -231,6 +232,7 @@ class HomeKitDoorbells:
         self._stopped = False
         self._outages: set[str] = set()
         self._port_issues: set[str] = set()
+        self._target_issues: set[str] = set()
 
     @property
     def intercom(self) -> Device | None:
@@ -301,9 +303,13 @@ class HomeKitDoorbells:
             async_dispatcher_connect(
                 self.hass, access_signal(self.entry), self._handle_access
             ),
+            async_dispatcher_connect(
+                self.hass, call_targets_signal(self.entry), self._handle_call_targets
+            ),
             self.coordinator.async_add_listener(self._handle_topology),
         ]
         self._handle_topology()
+        self._handle_call_targets()
         if self._motion_wanted():
             self.motion = MotionDetector(
                 self._motion_source,
@@ -562,6 +568,11 @@ class HomeKitDoorbells:
             self._port_issues.discard(subentry_id)
             ir.async_delete_issue(self.hass, DOMAIN, f"homekit_port_{subentry_id}")
 
+    def _clear_target_issues(self, *subentry_ids: str) -> None:
+        for subentry_id in subentry_ids:
+            self._target_issues.discard(subentry_id)
+            ir.async_delete_issue(self.hass, DOMAIN, f"homekit_target_{subentry_id}")
+
     async def async_stop(self) -> None:
         """Stop everything; state files stay (idempotent)."""
         self._stopped = True
@@ -570,6 +581,7 @@ class HomeKitDoorbells:
         self._unsubs.clear()
         self._retries.clear()
         self._clear_port_issues(*list(self._port_issues))
+        self._clear_target_issues(*list(self._target_issues))
         if self.day_detail is not None:
             self.day_detail.async_stop()
         if self.motion is not None:
@@ -606,6 +618,30 @@ class HomeKitDoorbells:
         for doorbell in self.doorbells.values():
             if doorbell.call_target_id == event.call_target_id:
                 doorbell.server.accessory.ring()
+
+    @callback
+    def _handle_call_targets(self) -> None:
+        """Tell the owner about doorbells whose Call target is gone.
+
+        They keep running, so the pairing and the recordings stay.
+        """
+        if not self.coordinator.data.intercoms:
+            return
+        for subentry in homekit_subentries(self.entry):
+            subentry_id = subentry.subentry_id
+            if subentry.data[CONF_CALL_TARGET] in self.coordinator.call_targets:
+                self._clear_target_issues(subentry_id)
+                continue
+            self._target_issues.add(subentry_id)
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                f"homekit_target_{subentry_id}",
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="homekit_target",
+                translation_placeholders={"name": subentry.title},
+            )
 
     @callback
     def _handle_access(self, entry: AccessLogEntry) -> None:
@@ -777,6 +813,8 @@ class HomeKitDoorbells:
                     "dark": self._is_dark(),
                     "active": self.night.active,
                     "hardware_encoder": self.night.hardware,
+                    # Tried only if info cards are wanted by day.
+                    "video_chip": self.night.chip,
                     "views": self.night.views,
                     "failures": self.night.failures,
                     "day_detail": self._scene_state(),
