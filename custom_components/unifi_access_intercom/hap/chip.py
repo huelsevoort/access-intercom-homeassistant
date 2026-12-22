@@ -101,6 +101,10 @@ CODED_SIZE: Final = 1 << 20
 CODED_BUFFERS: Final = 6
 # Pictures with their new tone, until the encoder is done with them.
 TONED_BUFFERS: Final = 6
+# An encoder has one or two pictures inside. One that has this many does not keep
+# up, so its next picture is left out: it would hold up the other sizes as well,
+# and come late.
+MOST_INSIDE: Final = 4
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
@@ -1451,8 +1455,8 @@ class Encoder:
         self._painted.start()
         self._result.start()
         self._painter = Painter()
-        # Pictures that went in, and that came out again.
-        self.taken = self._made = 0
+        # Pictures that went in, that came out again, and that were left out.
+        self.taken = self._made = self.left_out = 0
 
     def _set_up(self, shape: Shape, fps: int, kbps: int) -> int:
         """Ask for this video; return how many bytes a picture has."""
@@ -1526,7 +1530,11 @@ class Encoder:
         It is only good until the iterator goes on.
         """
         if _news(ready, self._toned.fd) and (toned := self._toned.take()):
-            self.paint(*toned)
+            if self.inside < MOST_INSIDE:
+                self.paint(*toned)
+            else:
+                self._toned.free(toned[0])
+                self.left_out += 1
         if _news(ready, self._fd) and (done := self._result.take()):
             # The encoder works in order: only the last one can still be in use.
             while self._painted.queued > 1 and (old := self._painted.take()):
@@ -2136,7 +2144,8 @@ class Level:
             ms = self._clock.time(coded.ms, due) if self._clock else coded.ms
             shown = Coded(ms, coded.key, bytes(coded.data))
             self.held.append((due, coded.ms, shown))
-        if self._asked is None and self.encoder.taken > before:
+        new = self.encoder.taken > before and self.encoder.inside
+        if self._asked is None and new:
             self._asked = now
         if self._asked is not None and now - self._asked >= STALL_S:
             msg = "the video chip does not answer"
@@ -2152,7 +2161,9 @@ class Level:
 
     def report(self, left_out: int) -> None:
         """Say how the video flows, every few seconds."""
-        if self.encoder and (report := self.pace.report(left_out)):
+        if self.encoder is None:
+            return
+        if report := self.pace.report(left_out + self.encoder.left_out):
             _tell({"height": self.height, **report})
 
 
@@ -2363,9 +2374,21 @@ class Relay:
         if source.shape is not known:
             self._arrange()
         for level in self._levels.values():
-            if level.work(ready, behind=source.behind):
+            try:
+                came = level.work(ready, behind=source.behind)
+            except ChipError as err:
+                self._go_on_without(level, err)
+                continue
+            if came:
                 self._heard, self.shown = time.monotonic(), True
         self._give_back()
+
+    def _go_on_without(self, level: Level, err: ChipError) -> None:
+        """Give up one size if there are others; raise if it is the last one."""
+        if level.audience.always or len(self._encoders()) == 1:
+            raise err
+        level.audience.disappoint(err)
+        self._arrange()
 
     def _give_back(self) -> None:
         """Free the pictures that every picture processor is done with."""

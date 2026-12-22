@@ -53,6 +53,8 @@ class Device:
         self.events: deque[int] = deque()
         self.rate = 0
         self.forced = False
+        # Tests: it takes pictures, but nothing comes out.
+        self.stuck = False
         self.codec: Any = None
         self.frames: deque[Any] = deque()
 
@@ -153,7 +155,7 @@ class Device:
     # -------------------------------------------------------------- video ---
 
     def work(self) -> None:
-        if self.kernel.silent:
+        if self.kernel.silent or self.stuck:
             return
         if self.name == "decoder":
             self._decode()

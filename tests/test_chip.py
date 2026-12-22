@@ -211,20 +211,49 @@ def test_finished_pictures_only_get_cards(
     assert "decoder" not in kernel.opened
 
 
-def test_a_finished_picture_is_left_out_if_the_chip_does_not_keep_up(
+def test_pictures_are_left_out_if_the_chip_does_not_keep_up(
     kernel: FakeKernel,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
-    kernel.silent = True
     source = chip.Filtered(chip.Shape(96, 128, 128))
-    relay = making(source=source)
-    reader = chip.RawReader(96, 128, 15)
-    for _ in range(4 * chip.TONED_BUFFERS):
-        for coded in reader.feed(len(reader.room)):
-            relay._decode(coded)
-            step(relay, kernel)
-    assert relay._waiting() == chip.TONED_BUFFERS
-    # As many wait before the picture processor.
-    assert source.left_out == 2 * chip.TONED_BUFFERS
+    relay = making((128, 64), source=source)
+    relay._levels[64].audience.always = True
+    relay._arrange()
+    large, small = (level.encoder for level in relay._levels.values())
+    assert large
+    assert small
+    kernel.opened["encoder"][1].stuck = True
+    pictures = 4 * chip.TONED_BUFFERS
+
+    def feed() -> None:
+        reader = chip.RawReader(96, 128, 15)
+        for _ in range(pictures):
+            for coded in reader.feed(len(reader.room)):
+                relay._decode(coded)
+                step(relay, kernel)
+                step(relay, kernel)
+
+    feed()
+    # One that does not keep up costs the other one nothing.
+    assert (large.taken, large.left_out, source.left_out) == (pictures, 0, 0)
+    assert (small.taken, small.left_out) == (4, pictures - 4)
+    assert small.inside == relay._waiting() == chip.MOST_INSIDE
+    # One that does not come back is given up.
+    monkeypatch.setattr(chip, "STALL_S", 0.05)
+    time.sleep(0.1)
+    relay._levels[64].audience.always = False
+    relay._levels[64].audience._viewers[7] = MagicMock()
+    step(relay, kernel)
+    (told,) = news(capfd)
+    assert (told["gone"], told["room"]) == (7, False)
+    assert relay._encoders() == [large]
+    monkeypatch.undo()
+    kernel.install(monkeypatch)
+    # A picture processor that does not: as many as there is memory for.
+    monkeypatch.setattr(kernel, "tone", lambda _processor: None)
+    feed()
+    assert source.left_out == pictures - source.count
 
 
 def tone(**values: int) -> str:
