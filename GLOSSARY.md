@@ -45,5 +45,5 @@ The **Camera picture** that Apple Home shows for a **HomeKit doorbell** outside 
 _Avoid_: Snapshot, HomeKit picture
 
 **Look**:
-How the owner wants the picture in Apple Home: brightness, shadows, contrast, saturation, sharpness and noise reduction. Day and night each have their own, chosen by hand or automatically. Shown to users as "Picture settings".
+How the owner wants the picture in Apple Home: brightness, shadows, contrast, saturation, white balance, sharpness and noise reduction. Day and night each have their own, chosen by hand or automatically; the white balance only by hand. Shown to users as "Picture settings".
 _Avoid_: Image processing, filter, profile

@@ -177,7 +177,8 @@ class PictureLook:
         if setting.mode is Mode.MANUAL:
             return setting.look
         if setting.mode is Mode.AUTO:
-            return self._found.get(period, NEUTRAL)
+            # Nobody but the owner knows what is white here.
+            return self._found.get(period, NEUTRAL).balance_like(setting.look)
         return NEUTRAL
 
     @callback
@@ -336,7 +337,8 @@ class LookSampleView(PageView):
             return web.Response(status=HTTPStatus.BAD_REQUEST)
         look = setting.look
         if setting.mode is Mode.AUTO:
-            look = await homekit.look.async_best(image, wanted)
+            found = await homekit.look.async_best(image, wanted)
+            look = found.balance_like(setting.look)
         try:
             if look != NEUTRAL and setting.mode is not Mode.OFF:
                 image = await homekit.pictures.corrected(image, look)

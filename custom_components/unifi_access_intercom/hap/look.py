@@ -1,6 +1,6 @@
 """How the owner wants the picture: brighter, softer, more colourful, ...
 
-A ``Look`` is six sliders. It becomes ffmpeg filters, the same ones for a still
+A ``Look`` is eight sliders. It becomes ffmpeg filters, the same ones for a still
 picture and for a live view, so a preview shows what the live view will look
 like. ``best`` finds good values for a picture by itself.
 """
@@ -11,7 +11,7 @@ import io
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Final, Self
 
 import numpy as np
@@ -25,6 +25,12 @@ BLACK: Final = 16
 LEVELS: Final = 219
 # These only go up from "leave it alone".
 ONE_SIDED: Final = frozenset({"sharpness", "denoise"})
+# Where white goes (blue and red difference) at the end of each slider: from blue
+# to amber, and from green to magenta. Darker things get less, black nothing.
+WARM: Final = (-26, 20)
+MAGENTA: Final = (14, 14)
+# A filter that knows only the colours takes the picture for this bright.
+TYPICAL: Final = 0.35
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +43,9 @@ class Look:
     saturation: int = 0
     sharpness: int = 0
     denoise: int = 0
+    # The white balance; only the owner sets it, never ``best``.
+    warmth: int = 0
+    tint: int = 0
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> Self:
@@ -94,6 +103,23 @@ class Look:
             f"ld(0)+{contrast:.4f}*(2*ld(0)-1)*ld(0)*(1-ld(0)))"
         )
 
+    @property
+    def cast(self) -> tuple[float, float]:
+        """How far the white balance moves the two colours of white."""
+        return tuple(
+            (self.warmth * warm + self.tint * magenta) / LIMIT
+            for warm, magenta in zip(WARM, MAGENTA, strict=True)
+        )  # type: ignore[return-value]
+
+    def balance_like(self, other: Look) -> Look:
+        """Return this look with the white balance of another one."""
+        return replace(self, warmth=other.warmth, tint=other.tint)
+
+    @property
+    def _recolours(self) -> bool:
+        """Whether it changes more than sharpness and noise."""
+        return self != Look(sharpness=self.sharpness, denoise=self.denoise)
+
     def tone_for_chip(self) -> str | None:
         """Return the tone for ``chip.py``, None if it has nothing to do.
 
@@ -101,7 +127,7 @@ class Look:
         the colours start where the curve gives the middle back, and are drawn
         out so that they end up as near as possible to where they should.
         """
-        if not (self.brightness or self.shadows or self.contrast or self.saturation):
+        if not self._recolours:
             return None
         at = np.minimum(np.arange(33) * 2048, 0xFFFF) / 0xFFFF * 255
         curve = [
@@ -117,8 +143,17 @@ class Look:
         gains = np.arange(0, 6, 0.01)
         got = np.interp(middle + gains[:, None] * away, at, curve)
         wrong = ((got - 128 - self.colour * away) ** 2 * weight).sum(axis=1)
+        # The white balance is added before the curve, so it goes back through it,
+        # and as a straight line: that is all a matrix can do.
+        luma = np.arange(BLACK, BLACK + LEVELS + 1)
+        bent = (np.interp(luma, at, curve) - BLACK) / LEVELS
+        cast = [
+            np.polyfit(luma, np.interp(128 + move * bent, curve, at) - middle, 1)
+            for move in self.cast
+        ]
         return json.dumps(
             {
+                "cast": [[round(float(v), 4) for v in line] for line in cast],
                 "curve": [round(v / 255 * 0xFFFF) for v in curve],
                 "gain": round(float(gains[wrong.argmin()]), 2),
                 "middle": round(middle, 2),
@@ -141,11 +176,28 @@ class Look:
         if self.denoise:
             space, time = (most * self.denoise / LIMIT for most in (6, 9))
             out.append(f"hqdn3d={space:.1f}:{space:.1f}:{time:.1f}:{time:.1f}")
-        if self.brightness or self.shadows or self.contrast or self.saturation:
+        if self._recolours:
             y = f"16.5+219*{self.tone_expression('(val-16)/219')}"
-            colour = f"clip(128.5+(val-128)*{self.colour:.2f},16,240)"
-            out.append(f"lutyuv=y='{y}':u='{colour}':v='{colour}'")
-        return out if live else out + self.sharpening()
+            u, v = (
+                f"clip({128.5 + move:.2f}+(val-128)*{self.colour:.2f},16,240)"
+                for move in (self.typical_cast if live else (0, 0))
+            )
+            out.append(f"lutyuv=y='{y}':u='{u}':v='{v}'")
+        if live:
+            return out
+        if any(self.cast):
+            u, v = (
+                f"{plane}(X,Y)+0.5+{move:.2f}*(lum(2*X,2*Y)-16)/219"
+                for plane, move in zip(("cb", "cr"), self.cast, strict=True)
+            )
+            out.append(f"geq=lum='p(X,Y)':cb='{u}':cr='{v}'")
+        return out + self.sharpening()
+
+    @property
+    def typical_cast(self) -> tuple[float, float]:
+        """The white balance for filters that do not know the brightness."""
+        blue, red = self.cast
+        return blue * TYPICAL, red * TYPICAL
 
     def sharpening(self) -> list[str]:
         """Return the filter that sharpens, the slowest of them, if wanted."""

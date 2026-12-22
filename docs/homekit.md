@@ -137,11 +137,11 @@ Night previews also get fine edges from the day, such as roofs, fences and pavin
 
 ### Picture settings
 
-Brightness, shadows, contrast, saturation, sharpness and noise reduction can be set to your taste, separately for day and night or once for both. The settings are off until you choose them:
+Brightness, shadows, contrast, saturation, colour temperature, tint, sharpness and noise reduction can be set to your taste, separately for day and night or once for both. The settings are off until you choose them:
 
 1. On the page of the integration, select the gear (**Configure**), then **Picture settings**.
 2. Follow the link. Choose **Day** or **Night** and then:
-   - **Auto**: every 5 minutes the integration looks at the picture and chooses the values itself. It carefully brightens dark pictures and brings out dark areas, adds contrast in fog, and changes little on a clear day. How bright it gets depends mostly on your [preview crop](#preview-crop), or on the middle of the picture if you have none, so that a bright sky does not decide it.
+   - **Auto**: every 5 minutes the integration looks at the picture and chooses the values itself. It carefully brightens dark pictures and brings out dark areas, adds contrast in fog, and changes little on a clear day. How bright it gets depends mostly on your [preview crop](#preview-crop), or on the middle of the picture if you have none, so that a bright sky does not decide it. **Colour temperature** and **Tint** stay as you set them: grass or bricks would mislead an automatic white balance.
    - **Manual**: your values always apply. Move the sliders and drag the line in the picture to compare before and after.
    - **Off**: nothing is changed.
 3. Select **Save**.
