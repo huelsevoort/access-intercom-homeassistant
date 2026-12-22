@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any, Final, NamedTuple
 
-from .crop import Crop, crop_jpeg
+from .crop import Crop, crop_jpeg, cut_middle
 from .ffmpeg import (
     JPEG_INPUT,
     TS_INPUT,
@@ -53,8 +53,8 @@ STALE_S: Final = 90.0
 KEPT: Final = 6
 # So many are made at the same time; the rest of the CPU is for live views.
 PLACES: Final = 2
-# The Home app asks for 640x360 but shows it on tiles twice as wide, and takes
-# bigger pictures: by day they get this many times the size asked for.
+# By day previews get this many times the size asked for. Apple shrinks tiles
+# back until they fit in it (seen on 2026-12-22): only the shape helps there.
 SHARP: Final = 2
 # Width to height of the Intercom's portrait picture.
 CAMERA_ASPECT: Final = 3 / 4
@@ -120,6 +120,8 @@ class _Wish(NamedTuple):
     look: _Look
     width: int
     height: int
+    # For a tile: cut to the shape asked for.
+    tile: bool = False
 
 
 _PLAIN: Final = _Wish(_Look.PLAIN, 0, CAMERA_HEIGHT)
@@ -250,15 +252,19 @@ class CameraPicture:
         self._rang_at = self._clock()
         if self._last_preview is not None and not self._stopped:
             # The notification asks for a picture right away.
-            self._start(self._last_preview)
+            self._start(self._last_preview._replace(tile=False))
 
-    async def preview(self, width: int, height: int) -> Preview:
+    async def preview(self, width: int, height: int, *, tile: bool = False) -> Preview:
         """Return what Apple Home shows for a doorbell, in time for it.
 
         That is a new picture, else one of up to 90 s ago. After a Ring it is
         a quick one instead, without the night look.
+
+        A ``tile`` shows only the middle of the portrait picture. Apple first
+        shrinks what it gets until it fits in 640x360, which leaves 270 pixels
+        of the whole picture's width. So a tile gets the middle, in its shape.
         """
-        wish = _Wish(_Look.PREVIEW, width, height)
+        wish = _Wish(_Look.PREVIEW, width, height, tile)
         self._last_preview = wish
         if (fresh := self._usable(wish, FRESH_S)) is not None:
             return Preview(fresh, stale=False)
@@ -410,11 +416,17 @@ class CameraPicture:
         At night the day's detail is added before that, once it is known.
         """
         crop = self._crop()
+        tile = wish.tile and crop is None and wish.width > wish.height * CAMERA_ASPECT
         # Home fills the tile, so the narrower side of the picture decides.
         aspect = CAMERA_ASPECT * (crop.width / crop.height if crop else 1)
         sharp = SHARP * max(wish.height, round(wish.width / aspect))
+        height = wish.height
+        if tile:
+            # Cards have their places in the whole picture: it is cut last.
+            height = min(CAMERA_HEIGHT, round(wish.width / CAMERA_ASPECT))
+            sharp = 0
         taken = await self._take(
-            wish.height, crop, sharp=sharp, night=wish.look is _Look.PREVIEW
+            height, crop, sharp=sharp, night=wish.look is _Look.PREVIEW
         )
         image = taken.image
         if taken.filtered:
@@ -426,6 +438,11 @@ class CameraPicture:
                 image = await _in_thread(draw_on_jpeg, image, cards)
         except Exception:
             _LOGGER.exception("The preview goes without info cards")
+        if tile:
+            try:
+                image = await _in_thread(cut_middle, image, wish.width, wish.height)
+            except Exception:
+                _LOGGER.exception("The tile gets the whole picture")
         return taken._replace(image=image)
 
     async def _finish_night(self, image: bytes, crop: Crop | None) -> bytes:

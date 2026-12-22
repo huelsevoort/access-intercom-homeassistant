@@ -65,6 +65,8 @@ EVENT_MOTION_S: Final = 30.0
 # (hubs connect on demand; #21 lost a Ring right after a restart).
 RING_REDELIVER_S: Final = 20.0
 RING_REDELIVER_STEP: Final = 0.25
+# Why a picture is asked for: a notification. Tiles have 0 or nothing.
+REASON_EVENT: Final = 1
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
 # ffmpeg is restarted for a bigger channel at most this often per live view:
@@ -669,12 +671,16 @@ class IntercomDoorbell(Camera):
         height = max(120, min(1600, int(image_size.get("image-height") or 480)))
         width = max(120, min(1600, int(image_size.get("image-width") or height)))
         size = f"{image_size.get('image-width')}x{image_size.get('image-height')}"
+        if image_size.get("reason") == REASON_EVENT:
+            size += " (event)"
         if size in self.status.snapshot_sizes or (
             len(self.status.snapshot_sizes) < SNAPSHOT_SIZES
         ):
             self.status.snapshot_sizes[size] += 1
         try:
-            image, stale = await self._pictures.preview(width, height)
+            image, stale = await self._pictures.preview(
+                width, height, tile=image_size.get("reason") != REASON_EVENT
+            )
         except PictureError as err:
             self.status.snapshots_failed += 1
             _LOGGER.warning("No picture for the Home app: %s", err)
