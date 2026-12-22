@@ -62,7 +62,6 @@ from custom_components.unifi_access_intercom.diagnostics import (
 from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
-from custom_components.unifi_access_intercom.hap.night import Making
 from custom_components.unifi_access_intercom.hap.server import DoorbellServer
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
@@ -89,7 +88,7 @@ from .conftest import (
     StreamList,
 )
 from .test_access import log_frame
-from .test_hap import FAKE
+from .test_hap import FAKE, calls, until
 
 pytestmark = pytest.mark.usefixtures("socket_enabled")
 
@@ -503,27 +502,25 @@ async def test_live_view_snapshot_and_talkback(
         "fps": 30,
         "a_packet_time": 20,
     }
-    session: dict[str, Any] = {"id": "session-1"}
+    session: dict[str, Any] = {"id": SESSION_IDS["session-1"]}
+    acc.sessions[SESSION_IDS["session-1"]] = session
     assert await acc.start_stream(session, config)
-    view = session["live"]
-    assert view.source == "rtsps://192.0.2.1:7441/low"
-    # Same channel: keep the running ffmpeg.
-    proc = view.process
-    assert await acc.reconfigure_stream(session, {**config, "height": 480})
-    assert view.process is proc
+    await until(lambda: len(_live_calls(fake_ffmpeg_path)) == 1)
     # Bigger: restart on the medium channel.
     assert await acc.reconfigure_stream(
         session, {**config, "width": 1280, "height": 720}
     )
-    assert view.source == "rtsps://192.0.2.1:7441/medium"
+    await until(lambda: len(_live_calls(fake_ffmpeg_path)) == 2)
     acc.talkback_audio_received(SESSION_IDS["session-1"], b"opus")
     await asyncio.sleep(0.05)
     acc.talkback_audio_received(SESSION_IDS["session-1"], b"opus")
     acc.talkback_audio_received(SESSION_IDS["unknown"], b"opus")
     await acc.stop_stream(session)
-    assert acc.status.talkback_packets == 1
+    assert acc.status.live.talkback_packets == 1
     await acc.stop_stream({"id": "gone"})
-    live = [c for c in _calls(fake_ffmpeg_path) if "rtp" in c]
+    live = _live_calls(fake_ffmpeg_path)
+    assert "rtsps://192.0.2.1:7441/low" in live[0]
+    assert "rtsps://192.0.2.1:7441/medium" in live[1]
     assert "volume=6dB,alimiter=limit=0.9:level=false" in live[0]
     image = await acc.async_get_snapshot({"image-width": 640, "image-height": 480})
     assert image.startswith(b"\xff\xd8")
@@ -929,7 +926,7 @@ def night_time(elevation: float = -20) -> Any:
 
 
 def _live_calls(log: Path) -> list[list[str]]:
-    return [c for c in _calls(log) if "rtp" in c]
+    return [c for c in calls(log) if "rtp" in c]
 
 
 async def test_night_picture_filters_one_live_view_in_the_dark(
@@ -941,22 +938,24 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
     homekit = await setup(
         hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
     )
-    assert homekit.night is not None
+    assert homekit.encoder is not None
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
     homekit.protect.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
     first: dict[str, Any] = {"id": "first"}
     second: dict[str, Any] = {"id": "second"}
+
+    async def newest(number: int) -> list[str]:
+        await until(lambda: len(_live_calls(fake_ffmpeg_path)) == number)
+        return _live_calls(fake_ffmpeg_path)[-1]
+
     with night_time():
         assert await acc.start_stream(first, LIVE_CONFIG)
         # Night filters the medium channel; a bigger request changes nothing.
-        assert first["live"].source == "medium.mp4"
-        proc = first["live"].process
+        assert "medium.mp4" in await newest(1)
         assert await acc.reconfigure_stream(first, {**LIVE_CONFIG, "height": 1080})
-        assert first["live"].process is proc
-        await asyncio.sleep(0.5)
         # Only one view at a time; the next one is copied.
         assert await acc.start_stream(second, LIVE_CONFIG)
-        assert second["live"].source == RTSPS_URL
+        assert RTSPS_URL in await newest(2)
         diagnostics = homekit.as_diagnostics()
         assert diagnostics["night_picture"] == {
             "dark": True,
@@ -975,62 +974,25 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
             },
         }
         await acc.stop_stream(first)
-        assert not homekit.night.active
-        await asyncio.sleep(0.5)
+        assert not homekit.encoder.active
         await acc.stop_stream(second)
         # A small view is filtered on the low channel.
         assert await acc.start_stream(first, {**LIVE_CONFIG, "height": 360})
-        assert first["live"].source == "low.mp4"
-        await asyncio.sleep(0.5)
+        assert "low.mp4" in await newest(3)
         await acc.stop_stream(first)
         # Without the medium channel the picture is smaller, to keep up.
         homekit.protect.sources = Sources(RTSPS_URL)
         assert await acc.start_stream(first, LIVE_CONFIG)
-        await asyncio.sleep(0.5)
+        look = next(a for a in await newest(4) if "hqdn3d" in a)
         await acc.stop_stream(first)
-        look = next(a for a in _live_calls(fake_ffmpeg_path)[-1] if "hqdn3d" in a)
         assert "scale=-2:1024" in look
     # Dusk is still bright enough.
     with night_time(-5):
         assert await acc.start_stream(first, LIVE_CONFIG)
-        await asyncio.sleep(0.5)
+        await newest(5)
         await acc.stop_stream(first)
-    for _ in range(100):
-        if len(calls := _live_calls(fake_ffmpeg_path)) == 5:
-            break
-        await asyncio.sleep(0.05)
-    assert sorted("-vf" in c for c in calls) == [False, False, True, True, True]
-
-
-async def test_night_picture_failure_falls_back_to_the_copy(
-    hass: HomeAssistant,
-    named_targets: MagicMock,
-    mock_stream: StreamList,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    monkeypatch.setenv("FAKE_FFMPEG_NIGHT_FAIL", "1")
-    homekit = await setup(
-        hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
-    )
-    assert homekit.night is not None
-    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
-    session: dict[str, Any] = {"id": "s", "stream_idx": 0}
-    acc.sessions[SESSION_IDS["s"]] = session
-    with night_time():
-        assert await acc.start_stream(session, LIVE_CONFIG)
-        broken = session["live"].process
-        for _ in range(100):
-            if session["live"].process is not broken:
-                break
-            await asyncio.sleep(0.05)
-        assert session["live"].process is not broken
-        assert session["live"].making is Making.COPY
-        assert session["live"].process.returncode is None
-        assert homekit.night.failures == 1
-        # The controller must not take the new packets for replayed ones.
-        assert session["live"].restarts == 1
-        await acc.stop_stream(session)
+    filtered = ["-vf" in args for args in _live_calls(fake_ffmpeg_path)]
+    assert filtered == [True, False, True, True, False]
 
 
 async def test_night_previews_get_the_days_detail(

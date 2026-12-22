@@ -10,25 +10,16 @@ needs a thread, and stopping that blocks the loop for up to half a second.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any, Final
 
 import pylibsrtp
 from pyhap.camera_talkback import is_allowed_sender, parse_rtp_packet
 
-from .night import Making
-
 _LOGGER = logging.getLogger(__name__)
 
-# A controller that was heard and is silent for this long is gone.
-IDLE_S: Final = 30.0
-# Some networks drop RTCP; such a live view ends at the latest after this.
-UNHEARD_S: Final = 3600.0
-CHECK_S: Final = 10.0
 MAX_PACKET: Final = 2048
 # Packets taken per wake-up, so a flood cannot hold the event loop.
 MAX_BURST: Final = 32
@@ -135,37 +126,3 @@ class TalkbackReceiver:
             self.rejected += 1
             return
         self._on_payload(payload)
-
-
-@dataclass(slots=True)
-class LiveView:
-    """One running live view."""
-
-    source: str
-    config: dict[str, Any]
-    started: float
-    process: asyncio.subprocess.Process | None = None
-    restarts: int = 0
-    making: Making = Making.COPY
-    heard: float | None = None
-    rtcp: UdpListener | None = None
-    timer: asyncio.TimerHandle | None = field(default=None, repr=False)
-
-    def silent_since(self, now: float) -> str | None:
-        """Why nobody watches any more, None while someone does."""
-        if self.heard is not None:
-            silent = now - self.heard
-            return f"no sign of it for {silent:.0f} s" if silent >= IDLE_S else None
-        if now - self.started >= UNHEARD_S:
-            return "it never reported back"
-        return None
-
-    def close(self) -> None:
-        """Release the port and the timer."""
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
-        if self.rtcp is not None:
-            with contextlib.suppress(OSError):
-                self.rtcp.close()
-            self.rtcp = None

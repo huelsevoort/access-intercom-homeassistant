@@ -64,8 +64,8 @@ from .day_detail import DayDetail, scene_file
 from .entity import access_chain_doors, serial_number, site_intercom
 from .hap.accessory import AccessoryInfo, DoorbellHooks
 from .hap.camera_picture import CameraPicture
+from .hap.encoder_slot import EncoderSlot
 from .hap.motion import MotionDetector
-from .hap.night import NightView
 from .hap.prebuffer import TsPrebuffer
 from .hap.pull import Pull
 from .hap.recorder import KEEP_S
@@ -208,7 +208,7 @@ class HomeKitDoorbells:
         # Every still picture; there as soon as the owner gave a stream URL.
         self.pictures: CameraPicture | None = None
         self.motion: MotionDetector | None = None
-        self.night: NightView | None = None
+        self.encoder: EncoderSlot | None = None
         self.day_detail: DayDetail | None = None
         self.info_cards = InfoCards(hass, entry)
         self._unsubs: list[Callable[[], None]] = []
@@ -315,7 +315,7 @@ class HomeKitDoorbells:
             lambda: self.protect.sources,
             prebuffer=self._prebuffer,
             fetch=self.protect.snapshot if self.protect.configured else None,
-            dark=lambda: self.night is not None and self.night.dark,
+            dark=lambda: self.encoder is not None and self.encoder.dark,
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,
@@ -326,9 +326,9 @@ class HomeKitDoorbells:
         night = bool(self.entry.options.get(CONF_NIGHT_PICTURE, False))
         by_day = self.info_cards.layout.encodes_by_day
         if night or by_day:
-            self.night = NightView(self._is_dark, night=night, always=by_day)
+            self.encoder = EncoderSlot(self._is_dark, night=night, always=by_day)
             self.entry.async_create_background_task(
-                self.hass, self.night.probe(), "homekit video encoder probe"
+                self.hass, self.encoder.probe(), "homekit video encoder probe"
             )
         if night:
             self.day_detail = DayDetail(
@@ -425,7 +425,7 @@ class HomeKitDoorbells:
             open_talkback=self.protect.talkback if self.protect.configured else None,
             gain_db=self._gain,
             cards=self.info_cards.cards,
-            night=self.night,
+            encoder=self.encoder,
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -704,13 +704,13 @@ class HomeKitDoorbells:
                     "rings": status.rings,
                     "rings_redelivered": status.rings_redelivered,
                     "rings_undelivered": status.rings_undelivered,
-                    "live_sessions": status.live_sessions,
-                    "live_failed": status.live_failed,
-                    "live_abandoned": status.live_abandoned,
+                    "live_sessions": status.live.sessions,
+                    "live_failed": status.live.failed,
+                    "live_abandoned": status.live.abandoned,
                     "snapshots_failed": status.snapshots_failed,
                     "snapshots_stale": status.snapshots_stale,
                     "snapshot_sizes": dict(status.snapshot_sizes),
-                    "talkback_packets": status.talkback_packets,
+                    "talkback_packets": status.live.talkback_packets,
                     "motion_sources": sorted(status.motion_sources),
                     "recording_armed": acc.recorder.armed,
                     "recordings": acc.recorder.recordings,
@@ -723,15 +723,15 @@ class HomeKitDoorbells:
             "night_picture": (
                 {
                     "dark": self._is_dark(),
-                    "active": self.night.active,
-                    "hardware_encoder": self.night.hardware,
+                    "active": self.encoder.active,
+                    "hardware_encoder": self.encoder.hardware,
                     # Tried only if info cards are wanted by day.
-                    "video_chip": self.night.chip,
-                    "views": self.night.views,
-                    "failures": self.night.failures,
+                    "video_chip": self.encoder.chip,
+                    "views": self.encoder.views,
+                    "failures": self.encoder.failures,
                     "day_detail": self._scene_state(),
                 }
-                if self.night
+                if self.encoder
                 else None
             ),
             "info_cards": self.info_cards.layout.as_dict(),

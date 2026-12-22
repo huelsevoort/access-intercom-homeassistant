@@ -1,0 +1,407 @@
+"""A live view of a HomeKit doorbell, from its first packet to its end.
+
+It runs itself: it picks the channel, copies the camera's video or encodes it
+where an option needs that (``EncoderSlot``), draws the info cards, carries
+the controller's voice to the Intercom, goes on after a failure of the
+encoder, and ends once its controller is gone. The doorbell only starts,
+resizes and stops it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+from .encoder_slot import EARLY_FAILURE_S, EncoderSlot, Making
+from .ffmpeg import (
+    CHIP_FPS,
+    DAY_FPS,
+    HEIGHTS,
+    NIGHT_FPS,
+    NIGHT_HEIGHT,
+    NIGHT_HIGH_HEIGHT,
+    Sources,
+    chip_command,
+    encoded_video_args,
+    live_args,
+    read_errors,
+    stop_process,
+    tlv_int,
+)
+from .live import TalkbackReceiver, UdpListener
+from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
+from .talkback import SessionOpener, TalkbackForwarder
+
+_LOGGER = logging.getLogger(__name__)
+
+# ffmpeg is restarted at most this often per live view: the RTP sequence
+# numbers must not wrap (see ``live_args``).
+MAX_RESTARTS: Final = 2
+# A controller that was heard and is silent for this long is gone.
+IDLE_S: Final = 30.0
+# Some networks drop RTCP; such a live view ends at the latest after this.
+UNHEARD_S: Final = 3600.0
+CHECK_S: Final = 10.0
+
+
+@dataclass(slots=True)
+class LiveCounters:
+    """What diagnostics show about all live views of a doorbell."""
+
+    sessions: int = 0
+    # Those that ended by themselves: ffmpeg failed, controller gone.
+    failed: int = 0
+    abandoned: int = 0
+    talkback_packets: int = 0
+
+
+async def _no_talkback() -> tuple[str, int]:
+    msg = "no Protect API key"
+    raise RuntimeError(msg)
+
+
+@dataclass(slots=True)
+class LiveShared:
+    """What the live views of one doorbell have in common."""
+
+    # Asked whenever a channel is picked.
+    sources: Callable[[], Sources]
+    # Shared with the other doorbells too; this one never encodes.
+    encoder: EncoderSlot = field(default_factory=lambda: EncoderSlot(lambda: False))
+    gain_db: Callable[[], float] = lambda: 12.0
+    cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
+        lambda _view, _time, _facts: ()
+    )
+    open_talkback: SessionOpener = _no_talkback
+    note: Callable[[str], None] = lambda _text: None
+    ffmpeg: str = "ffmpeg"
+    counters: LiveCounters = field(default_factory=LiveCounters)
+
+
+class LiveView:
+    """One live view for one controller."""
+
+    def __init__(
+        self,
+        shared: LiveShared,
+        config: dict[str, Any],
+        on_end: Callable[[], None],
+        receiver: TalkbackReceiver | None = None,
+    ) -> None:
+        """Do nothing until ``start``.
+
+        ``config`` is what the controller chose: address, ports, keys, size.
+        ``on_end`` is called once if the view ends by itself, after everything
+        is stopped. ``receiver`` hears the controller's voice.
+        """
+        self._shared = shared
+        self._config = dict(config)
+        self._on_end = on_end
+        self._receiver = receiver
+        self._loop = asyncio.get_running_loop()
+        self._forwarder = TalkbackForwarder(
+            shared.open_talkback, tlv_int(config.get("a_packet_time"), 20)
+        )
+        self._making = Making.COPY
+        self._source = ""
+        self._process: asyncio.subprocess.Process | None = None
+        self._restarts = 0
+        self._started = self._loop.time()
+        self._heard_at: float | None = None
+        self._rtcp: UdpListener | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._stopped = False
+        self._stopping = asyncio.Lock()
+
+    # ------------------------------------------------- what the doorbell does ---
+
+    async def start(self) -> bool:
+        """Start sending; False if that failed, then nothing is left behind."""
+        self._making = self._shared.encoder.claim(self)
+        self._source = self._source_for(self._config)
+        self._listen()
+        if self._receiver is not None:
+            self._receiver.on_heard = self._heard
+        if not await self._start_ffmpeg():
+            await self.stop()
+            return False
+        self._shared.counters.sessions += 1
+        self._check_later()
+        return True
+
+    async def resize(self, config: dict[str, Any]) -> bool:
+        """Keep the running stream unless a bigger channel is now needed.
+
+        iOS upgrades the size ~10 s into a session. ffmpeg is only restarted
+        when the channel grows, and the old one stops first: both use the same
+        ports. ``config`` holds only what changes, so it goes on top of the
+        first. False if there is no live view any more.
+        """
+        if self._stopped:  # it is just ending itself
+            return False
+        source = self._source_for(config)
+        sources = self._shared.sources()
+        if (
+            sources.rank(source) <= sources.rank(self._source)
+            or self._restarts >= MAX_RESTARTS
+        ):
+            return True
+        self._source = source
+        self._config.update(config)
+        self._restarts += 1
+        await self._stop_ffmpeg()
+        if await self._start_ffmpeg():
+            return True
+        await self.stop()
+        return False
+
+    async def stop(self) -> None:
+        """Stop everything and free the ports (idempotent).
+
+        ``on_end`` is not called any more: who stops the view knows.
+        """
+        self._on_end = lambda: None
+        await self._stop()
+
+    def voice(self, payload: bytes) -> None:
+        """Send what the controller says to the Intercom."""
+        if not self._stopped:
+            self._forwarder.send(payload)
+
+    # -------------------------------------------------------------- channel ---
+
+    def _source_for(self, config: dict[str, Any]) -> str:
+        height = int(config.get("height") or 1600)
+        if self._making in (Making.NIGHT, Making.CARDS):
+            height = min(height, NIGHT_HEIGHT)
+        return self._shared.sources().for_height(height)
+
+    def _copy_instead(self) -> None:
+        """Go on with the camera's own video."""
+        self._shared.encoder.release(self)
+        self._making = Making.COPY
+        self._source = self._source_for(self._config)
+
+    # --------------------------------------------------------------- ffmpeg ---
+
+    async def _command(self) -> tuple[list[str], LiveLayer | None]:
+        """Program and arguments, and the info cards."""
+        height, layer = 0, None
+        if self._making is not Making.COPY:
+            height, layer = await self._cards()
+            if layer is None and self._making is not Making.NIGHT:
+                # Without cards there is no reason to encode by day.
+                self._copy_instead()
+        shared = self._shared
+        gain_db = shared.gain_db()
+        if self._making is Making.CHIP:
+            command = chip_command(
+                self._source,
+                self._config,
+                height=height,
+                gain_db=gain_db,
+                restarts=self._restarts,
+                ffmpeg=shared.ffmpeg,
+            )
+            return command, layer
+        video = None
+        if self._making is not Making.COPY:
+            video = encoded_video_args(
+                self._config,
+                height=height,
+                # ffmpeg gives the chip only widths in steps of 32: not 360.
+                hardware=shared.encoder.hardware
+                and self._source != shared.sources().low,
+                night=self._making is Making.NIGHT,
+                bands=layer.bands if layer else (),
+            )
+        args = live_args(
+            self._source,
+            self._config,
+            gain_db=gain_db,
+            restarts=self._restarts,
+            video=video,
+        )
+        return [shared.ffmpeg, *args], layer
+
+    async def _cards(self) -> tuple[int, LiveLayer | None]:
+        """Return the height of the encoded video, and its info cards if any."""
+        sources = self._shared.sources()
+        height = HEIGHTS[sources.rank(self._source)]
+        fps = CHIP_FPS
+        kind: type[LiveLayer] = ChipLayer
+        if self._making is not Making.CHIP:
+            fps = NIGHT_FPS if self._making is Making.NIGHT else DAY_FPS
+            kind = LiveLayer
+            if self._source == sources.high:
+                height = NIGHT_HIGH_HEIGHT
+        size = (height * 3 // 4, height)  # all channels are portrait 3:4
+        facts = VideoFacts(fps, size)
+        layer = kind(lambda at: self._shared.cards(View.LIVE, at, facts), size)
+        try:
+            return height, layer if await layer.async_prepare() else None
+        except Exception:
+            _LOGGER.exception("The live view goes without info cards")
+            return height, None
+
+    async def _start_ffmpeg(self) -> bool:
+        try:
+            command, layer = await self._command()
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=(
+                    asyncio.subprocess.PIPE if layer else asyncio.subprocess.DEVNULL
+                ),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Live view could not start: %s", err)
+            self._shared.note("Live view could not start")
+            return False
+        self._process = process
+        if self._stopped:  # in the meantime
+            await self._stop_ffmpeg()
+            return False
+        if layer is not None and process.stdin is not None:
+            self._spawn(layer.async_feed(process.stdin))
+        self._spawn(self._watch(process))
+        self._tell(cards=layer is not None)
+        return True
+
+    def _tell(self, *, cards: bool) -> None:
+        """Note what is sent from which channel."""
+        config, sources = self._config, self._shared.sources()
+        size = f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
+        channel = "high"
+        if self._source == sources.low:
+            channel = "low"
+        elif self._source == sources.medium:
+            channel = "medium"
+        how = " (info cards)" if cards else ""
+        if self._making is Making.NIGHT:
+            how += " (night picture)"
+        elif self._making is Making.CHIP:
+            how += " (video chip)"
+        _LOGGER.debug("Live view %s from the %s channel", size, channel + how)
+        self._shared.note(f"Live view {size} from the {channel}{how} channel")
+
+    async def _stop_ffmpeg(self) -> None:
+        process, self._process = self._process, None
+        if process is not None:
+            await stop_process(process, grace=2)
+
+    async def _watch(self, process: asyncio.subprocess.Process) -> None:
+        """End the view when ffmpeg ends by itself, and say why it did.
+
+        An encoded video that fails right away is replaced by the copied one.
+        """
+        started = self._loop.time()
+        assert process.stderr is not None  # noqa: S101 - PIPE above
+        reason = await read_errors(process.stderr)
+        code = await process.wait()
+        if self._process is not process:
+            return  # stopped by us
+        self._shared.counters.failed += 1
+        _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
+        self._shared.note(f"Live view ffmpeg ended ({code}): {reason}")
+        early = self._loop.time() - started < EARLY_FAILURE_S
+        if (
+            self._making is not Making.COPY
+            and self._restarts < MAX_RESTARTS
+            # The chip's program tells its own failures from the camera's.
+            and (code != 0 if self._making is Making.CHIP else early)
+        ):
+            self._shared.encoder.failed(self)
+            self._shared.note("Encoding failed, going on with the normal picture")
+            self._copy_instead()
+            self._restarts += 1
+            if await self._start_ffmpeg():
+                return
+        await self._end()
+
+    # ----------------------------------------------------------- controller ---
+
+    def _listen(self) -> None:
+        """Listen where the controller sends its reports about the video."""
+        try:
+            self._rtcp = UdpListener(
+                self._loop,
+                str(self._config["address"]),
+                lambda _data: self._heard(),
+                int(self._config["v_port"]),
+            )
+        except OSError as err:
+            _LOGGER.debug("Live view: cannot listen for reports: %s", err)
+            return
+        self._rtcp.start()
+
+    def _heard(self) -> None:
+        self._heard_at = self._loop.time()
+
+    def _check_later(self) -> None:
+        self._timer = self._loop.call_later(CHECK_S, self._check)
+
+    def _check(self) -> None:
+        """End the view if its controller is gone."""
+        reason = self._gone()
+        if reason is None:
+            self._check_later()
+            return
+        self._timer = None
+        self._shared.counters.abandoned += 1
+        _LOGGER.info("Live view ended, the controller is gone: %s", reason)
+        self._shared.note(f"Live view ended, the controller is gone: {reason}")
+        self._spawn(self._end())
+
+    def _gone(self) -> str | None:
+        """Why nobody watches any more, None while someone does."""
+        now = self._loop.time()
+        if self._heard_at is not None:
+            silent = now - self._heard_at
+            return f"no sign of it for {silent:.0f} s" if silent >= IDLE_S else None
+        if now - self._started >= UNHEARD_S:
+            return "it never reported back"
+        return None
+
+    # ------------------------------------------------------------------ end ---
+
+    async def _end(self) -> None:
+        """End from our side, so the controller can open a new view."""
+        if self._stopped:
+            return
+        await self._stop()
+        self._on_end()
+
+    async def _stop(self) -> None:
+        self._stopped = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._rtcp is not None:
+            self._rtcp.close()
+            self._rtcp = None
+        if self._receiver is not None:
+            self._receiver.stop()
+        self._shared.counters.talkback_packets += self._forwarder.packets
+        self._forwarder.packets = 0
+        self._forwarder.close()
+        self._shared.encoder.release(self)
+        # The doorbell may stop a view that is just ending itself; never cancel
+        # that one before its ffmpeg is gone.
+        async with self._stopping:
+            await self._stop_ffmpeg()
+            tasks = self._tasks - {asyncio.current_task()}
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Run a task of this view; it is cancelled when the view stops."""
+        task = self._loop.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)

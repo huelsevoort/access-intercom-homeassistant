@@ -34,7 +34,7 @@ from custom_components.unifi_access_intercom.hap.crop import Crop
 
 from .conftest import RTSPS_URL, USER_INPUT
 from .test_hap import HIGH, calls, fake_ffmpeg  # noqa: F401 - fixture
-from .test_hap_live import channels, doorbell, notes  # noqa: F401 - fixtures
+from .test_hap_live import doorbell, notes  # noqa: F401 - fixtures
 
 CAMERA = "camera.front_door"
 CROP = {"x": 0.0, "y": 0.25, "width": 1.0, "height": 0.5}

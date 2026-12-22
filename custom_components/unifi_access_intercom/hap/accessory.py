@@ -28,27 +28,14 @@ from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
 from .camera_picture import CameraPicture, PictureError
-from .ffmpeg import (
-    CHIP_FPS,
-    DAY_FPS,
-    HEIGHTS,
-    NIGHT_FPS,
-    NIGHT_HEIGHT,
-    NIGHT_HIGH_HEIGHT,
-    Sources,
-    chip_command,
-    encoded_video_args,
-    live_args,
-    read_errors,
-    stop_process,
-    tlv_int,
-)
-from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
-from .night import EARLY_FAILURE_S, Making, NightView
-from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
+from .encoder_slot import EncoderSlot
+from .ffmpeg import Sources
+from .live import TalkbackReceiver
+from .live_view import LiveCounters, LiveShared, LiveView
+from .overlay import Placed, VideoFacts, View
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
-from .talkback import SessionOpener, TalkbackForwarder
+from .talkback import SessionOpener
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -67,9 +54,6 @@ RING_REDELIVER_S: Final = 20.0
 RING_REDELIVER_STEP: Final = 0.25
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
-# ffmpeg is restarted for a bigger channel at most this often per live view:
-# the RTP sequence numbers must not wrap (see ``live_args``).
-MAX_LIVE_RESTARTS: Final = 2
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -114,7 +98,7 @@ class DoorbellHooks:
     )
     # Live views that are encoded here (night picture, info cards by day);
     # None while no option needs that.
-    night: NightView | None = None
+    encoder: EncoderSlot | None = None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -127,11 +111,7 @@ class DoorbellStatus:
 
     last_controller_at: float | None = None
     last_controller_address: str | None = None
-    live_sessions: int = 0
-    # Live views that ended by themselves: ffmpeg failed, controller gone.
-    live_failed: int = 0
-    live_abandoned: int = 0
-    talkback_packets: int = 0
+    live: LiveCounters = field(default_factory=LiveCounters)
     snapshots_failed: int = 0
     # Answered with an older picture because the new one took too long.
     snapshots_stale: int = 0
@@ -220,7 +200,18 @@ class IntercomDoorbell(Camera):
         self.hooks = hooks
         self.status = DoorbellStatus()
         self._pictures = pictures
-        self._ffmpeg = ffmpeg
+        self._live = LiveShared(
+            sources=sources,
+            gain_db=self._gain_db,
+            cards=hooks.cards,
+            note=hooks.note,
+            ffmpeg=ffmpeg,
+            counters=self.status.live,
+        )
+        if hooks.encoder is not None:
+            self._live.encoder = hooks.encoder
+        if hooks.open_talkback is not None:
+            self._live.open_talkback = hooks.open_talkback
         self.recorder = IntercomRecorder(
             self.sources.high,
             gain_db=self._gain_db,
@@ -246,7 +237,6 @@ class IntercomDoorbell(Camera):
                 delegate=_LockTarget(self._set_lock),
             )
         self._motion_timers: dict[str, asyncio.TimerHandle] = {}
-        self._talkback: dict[Any, TalkbackForwarder] = {}
         self._redeliver: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -376,268 +366,51 @@ class IntercomDoorbell(Camera):
     async def start_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
-        """Send the channel that fits the requested size; Opus audio.
-
-        The video is copied, or encoded here if an option needs it
-        (``NightView``).
-        """
+        """Start a live view; it runs itself from here on."""
         session_id = session_info["id"]
-        now = self.driver.loop.time()
-        night = self.hooks.night
-        making = night.claim(session_id) if night else Making.COPY
-        source = self._source_for(stream_config, making)
-        live = LiveView(source, dict(stream_config), now, making=making)
-        session_info["live"] = live
-        live.rtcp = self._listen_rtcp(live)
         receiver = session_info.get("audio_backchannel")
-        if isinstance(receiver, TalkbackReceiver):
-            receiver.on_heard = lambda: self._heard(live)
-        if not await self._start_ffmpeg(session_id, live):
-            await self.stop_stream(session_info)
-            return False
-        self.status.live_sessions += 1
-        packet_ms = tlv_int(stream_config.get("a_packet_time"), 20)
-        self._talkback[session_id] = TalkbackForwarder(self._open_talkback, packet_ms)
-        self._check_live_later(session_id, live)
-        return True
-
-    def _source_for(self, stream_config: dict[str, Any], making: Making) -> str:
-        height = int(stream_config.get("height") or 1600)
-        if making in (Making.NIGHT, Making.CARDS):
-            height = min(height, NIGHT_HEIGHT)
-        return self.sources.for_height(height)
-
-    async def _live_command(
-        self, session_id: UUID, live: LiveView
-    ) -> tuple[list[str], LiveLayer | None]:
-        """Program and arguments of a live view, and its info cards."""
-        layer = None
-        if live.making is not Making.COPY:
-            height, layer = await self._live_layer(live)
-            if layer is None and live.making is not Making.NIGHT:
-                # Without cards there is no reason to encode by day.
-                self._copy_instead(session_id, live)
-        gain_db, restarts = self.hooks.gain_db(), live.restarts
-        if live.making is Making.CHIP:
-            command = chip_command(
-                live.source,
-                live.config,
-                height=height,
-                gain_db=gain_db,
-                restarts=restarts,
-                ffmpeg=self._ffmpeg,
-            )
-            return command, layer
-        video = None
-        if live.making is not Making.COPY:
-            assert self.hooks.night is not None  # noqa: S101 - it was claimed
-            video = encoded_video_args(
-                live.config,
-                height=height,
-                # ffmpeg gives the chip only widths in steps of 32: not 360.
-                hardware=self.hooks.night.hardware and live.source != self.sources.low,
-                night=live.making is Making.NIGHT,
-                bands=layer.bands if layer else (),
-            )
-        args = live_args(
-            live.source, live.config, gain_db=gain_db, restarts=restarts, video=video
+        live = LiveView(
+            self._live,
+            stream_config,
+            lambda: self._live_ended(session_id),
+            receiver if isinstance(receiver, TalkbackReceiver) else None,
         )
-        return [self._ffmpeg, *args], layer
-
-    async def _live_layer(self, live: LiveView) -> tuple[int, LiveLayer | None]:
-        """Return the height of an encoded live view, and its info cards if any."""
-        height = HEIGHTS[self.sources.rank(live.source)]
-        fps = CHIP_FPS
-        kind: type[LiveLayer] = ChipLayer
-        if live.making is not Making.CHIP:
-            fps = NIGHT_FPS if live.making is Making.NIGHT else DAY_FPS
-            kind = LiveLayer
-            if live.source == self.sources.high:
-                height = NIGHT_HIGH_HEIGHT
-        size = (height * 3 // 4, height)  # all channels are portrait 3:4
-        facts = VideoFacts(fps, size)
-        layer = kind(lambda at: self.hooks.cards(View.LIVE, at, facts), size)
-        try:
-            return height, layer if await layer.async_prepare() else None
-        except Exception:
-            _LOGGER.exception("The live view goes without info cards")
-            return height, None
-
-    def _copy_instead(self, session_id: UUID, live: LiveView) -> None:
-        """Go on with the camera's own video."""
-        if self.hooks.night is not None:
-            self.hooks.night.release(session_id)
-        live.making = Making.COPY
-        live.source = self._source_for(live.config, live.making)
-
-    async def _start_ffmpeg(self, session_id: UUID, live: LiveView) -> bool:
-        """Start sending; the controller chose address, ports and keys."""
-        config = live.config
-        size = f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
-        try:
-            command, layer = await self._live_command(session_id, live)
-            live.process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=(
-                    asyncio.subprocess.PIPE if layer else asyncio.subprocess.DEVNULL
-                ),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except (OSError, ValueError) as err:
-            _LOGGER.warning("Live view could not start: %s", err)
-            self.hooks.note("Live view could not start")
-            return False
-        channel = self._channel_name(live.source)
-        if layer is not None and live.process.stdin is not None:
-            self._spawn(layer.async_feed(live.process.stdin))
-            channel += " (info cards)"
-        if live.making is Making.NIGHT:
-            channel += " (night picture)"
-        elif live.making is Making.CHIP:
-            channel += " (video chip)"
-        _LOGGER.debug("Live view %s from the %s channel", size, channel)
-        self.hooks.note(f"Live view {size} from the {channel} channel")
-        self._spawn(self._watch_live(session_id, live, live.process))
-        return True
-
-    def _listen_rtcp(self, live: LiveView) -> UdpListener | None:
-        """Listen where the controller sends its reports about the video."""
-        try:
-            listener = UdpListener(
-                self.driver.loop,
-                str(live.config["address"]),
-                lambda _data: self._heard(live),
-                int(live.config["v_port"]),
-            )
-        except OSError as err:
-            _LOGGER.debug("Live view: cannot listen for reports: %s", err)
-            return None
-        listener.start()
-        return listener
-
-    def _heard(self, live: LiveView) -> None:
-        live.heard = self.driver.loop.time()
-
-    def _check_live_later(self, session_id: UUID, live: LiveView) -> None:
-        live.timer = self.driver.loop.call_later(
-            CHECK_S, self._check_live, session_id, live
-        )
-
-    def _check_live(self, session_id: UUID, live: LiveView) -> None:
-        """End the live view if its controller is gone."""
-        reason = live.silent_since(self.driver.loop.time())
-        if reason is None:
-            self._check_live_later(session_id, live)
-            return
-        live.timer = None
-        self.status.live_abandoned += 1
-        _LOGGER.info("Live view ended, the controller is gone: %s", reason)
-        self.hooks.note(f"Live view ended, the controller is gone: {reason}")
-        self._spawn(self._end_live(session_id))
-
-    async def _watch_live(
-        self, session_id: UUID, live: LiveView, proc: asyncio.subprocess.Process
-    ) -> None:
-        """Free the live view when ffmpeg ends by itself, and say why it did.
-
-        An encoded video that fails right away is replaced by the copied one.
-        """
-        started = self.driver.loop.time()
-        assert proc.stderr is not None  # noqa: S101 - PIPE above
-        reason = await read_errors(proc.stderr)
-        code = await proc.wait()
-        if live.process is not proc:
-            return  # stopped by us
-        self.status.live_failed += 1
-        _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
-        self.hooks.note(f"Live view ffmpeg ended ({code}): {reason}")
-        early = self.driver.loop.time() - started < EARLY_FAILURE_S
-        if (
-            live.making is not Making.COPY
-            and self.hooks.night is not None
-            and live.restarts < MAX_LIVE_RESTARTS
-            # The chip's program tells its own failures from the camera's.
-            and (code != 0 if live.making is Making.CHIP else early)
-        ):
-            self.hooks.night.failed(session_id)
-            self.hooks.note("Encoding failed, going on with the normal picture")
-            self._copy_instead(session_id, live)
-            live.restarts += 1
-            if await self._start_ffmpeg(session_id, live):
-                return
-        await self._end_live(session_id)
-
-    async def _end_live(self, session_id: UUID) -> None:
-        """End a live view from our side, so the controller can open a new one."""
-        session_info = self.sessions.pop(session_id, None)
-        if session_info is None:
-            return
+        session_info["live"] = live
+        if await live.start():
+            return True
         await self.stop_stream(session_info)
-        self.set_streaming_available(session_info["stream_idx"])
-
-    async def _open_talkback(self) -> tuple[str, int]:
-        if self.hooks.open_talkback is None:
-            msg = "no Protect API key"
-            raise RuntimeError(msg)
-        return await self.hooks.open_talkback()
-
-    def _channel_name(self, source: str) -> str:
-        if source == self.sources.low:
-            return "low"
-        if source == self.sources.medium:
-            return "medium"
-        return "high"
+        return False
 
     @override
     async def reconfigure_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
-        """Keep the running stream unless a bigger channel is now needed.
+        """Resize the running live view.
 
-        iOS upgrades the size ~10 s into a session. HAP-python's default
-        starts a second ffmpeg on the same ports (``Address in use``); the
-        old one is stopped first here, and only when the channel grows. The
-        new request holds only what changes, so it goes on top of the first.
+        HAP-python's default starts a second ffmpeg on the same ports.
         """
         live: LiveView | None = session_info.get("live")
         if live is None:
             return await self.start_stream(session_info, stream_config)
-        source = self._source_for(stream_config, live.making)
-        if (
-            self.sources.rank(source) <= self.sources.rank(live.source)
-            or live.restarts >= MAX_LIVE_RESTARTS
-        ):
-            return True
-        live.source = source
-        live.config.update(stream_config)
-        live.restarts += 1
-        proc, live.process = live.process, None
-        if proc is not None:
-            await stop_process(proc, grace=2)
-        if await self._start_ffmpeg(session_info["id"], live):
+        if await live.resize(stream_config):
             return True
         await self.stop_stream(session_info)
         return False
 
     @override
     async def stop_stream(self, session_info: dict[str, Any]) -> None:
-        """Stop ffmpeg and Talkback of the session."""
-        forwarder = self._talkback.pop(session_info["id"], None)
-        if forwarder is not None:
-            self.status.talkback_packets += forwarder.packets
-            forwarder.close()
+        """Stop the live view of the session, if it ever started."""
         if (receiver := session_info.pop("audio_backchannel", None)) is not None:
             receiver.stop()
-        if self.hooks.night is not None:
-            self.hooks.night.release(session_info["id"])
         live: LiveView | None = session_info.pop("live", None)
-        if live is None:
-            return
-        live.close()
-        proc, live.process = live.process, None
-        if proc is not None:
-            await stop_process(proc, grace=2)
+        if live is not None:
+            await live.stop()
+
+    def _live_ended(self, session_id: UUID) -> None:
+        """Let the controller open a new live view after one ended by itself."""
+        session_info = self.sessions.pop(session_id, None)
+        if session_info is not None:
+            self.set_streaming_available(session_info["stream_idx"])
 
     @override
     def create_talkback_receiver(
@@ -658,9 +431,9 @@ class IntercomDoorbell(Camera):
     @override
     def talkback_audio_received(self, session_id: UUID, payload: bytes) -> None:
         """Forward return audio to the Intercom."""
-        forwarder = self._talkback.get(session_id)
-        if forwarder is not None:
-            forwarder.send(payload)
+        live: LiveView | None = self.sessions.get(session_id, {}).get("live")
+        if live is not None:
+            live.voice(payload)
 
     # ---------------------------------------------------------- snapshot ---
 
