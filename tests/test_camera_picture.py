@@ -610,6 +610,30 @@ async def test_night_look(
     assert "goes without the day's detail" in caplog.text
 
 
+async def test_night_previews_prefer_the_smaller_channel(
+    make: Make, clock: Clock, buffer: TsPrebuffer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    medium = TsPrebuffer("medium", 12, clock=clock)
+    pictures = make(dark=lambda: True, night_buffer=medium)
+    seen: list[bytes | None] = []
+
+    async def run(_args: list[str], data: bytes | None) -> bytes:
+        seen.append(data)
+        return picture()
+
+    monkeypatch.setattr(pictures, "_run", run)
+    buffer.feed(KEY + NEXT)
+    await pictures.preview(640, 360)
+    assert seen[-1] == buffer.recent(2)
+    clock.now += 3
+    medium.feed(PAT + PMT + KEY + NEXT * 2)
+    await pictures.preview(640, 360)
+    assert seen[-1] == medium.recent(2) != buffer.recent(2)
+    # Whoever wants the camera's picture gets the large one.
+    await pictures.plain()
+    assert seen[-1] == buffer.last_keyframe()
+
+
 async def test_night_look_filters_only_the_last_two_seconds(
     make: Make, buffer: TsPrebuffer, clock: Clock, fake_ffmpeg: Path
 ) -> None:

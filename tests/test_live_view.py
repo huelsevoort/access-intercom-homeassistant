@@ -1212,6 +1212,37 @@ async def test_devices_share_the_night_picture(
     assert shown.facts()["channel"] == "high"
 
 
+async def test_the_night_picture_starts_with_its_own_buffer(
+    view: Open, shared: LiveShared, chip_log: Path
+) -> None:
+    chip_log.with_name("chip.py").write_text(STARTED)
+    shared.encoder = EncoderSlot(lambda: True)
+    shared.encoder.chip_night = True
+    keyframe = bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff")
+    # The other one holds a channel that is too large for the processor.
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shared.buffer.feed(keyframe)
+    shared.night_buffer = TsPrebuffer(MEDIUM, 12)
+
+    async def from_buffer() -> bool:
+        shown = view()
+        assert await shown.start()
+        buffered = bool(shown.facts()["from_buffer"])
+        if buffered:
+            await until(lambda: "live" in str(shown.facts()["seconds_until"]))
+        await shown.stop()
+        return buffered
+
+    assert not await from_buffer()
+    shared.night_buffer.feed(keyframe)
+    assert await from_buffer()
+    assert not shared.night_buffer.pull.watched
+    assert not shared.night_buffer._replays
+    # Without the medium channel it has nothing to offer.
+    shared.sources = lambda: Sources(HIGH, None, LOW)
+    assert not await from_buffer()
+
+
 async def test_the_night_picture_needs_no_cards(
     view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
 ) -> None:

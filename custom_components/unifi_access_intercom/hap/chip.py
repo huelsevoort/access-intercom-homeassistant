@@ -17,7 +17,8 @@ They come and go while it runs.
 The camera sends a keyframe only every 5 s or so. With ``--start`` the video
 begins at once instead, with the last keyframe from the video buffer. The chip
 then decodes what came since faster than it was taken, until the picture is the
-one of now, and goes over to the camera's own video (``Splice``).
+one of now, and goes over to the camera's own video (``Splice``). The night
+picture comes filtered from ffmpeg (``--raw``), which then reads the buffer itself.
 
 It runs as a process of its own (``python -I chip.py``), so it can neither
 hold up nor crash Home Assistant, and imports nothing of the integration. The
@@ -545,6 +546,8 @@ class RawReader:
         self._end = 0
         self._count = 0
         self._fps = fps
+        # When the first one was there.
+        self._began: float | None = None
 
     @property
     def room(self) -> memoryview:
@@ -555,11 +558,17 @@ class RawReader:
         """Take the bytes now in ``room`` and yield the picture if it is complete.
 
         It is only good until the next block. Nothing says when it was taken, but
-        ffmpeg makes so many a second.
+        ffmpeg makes so many a second. Where some are missing, the time goes on.
         """
         self._end += count
         if self._end == len(self._data):
             self._end = 0
+            now = time.monotonic()
+            if self._began is None:
+                self._began = now
+            passed = int((now - self._began) * self._fps)
+            if passed > self._count + 1:
+                self._count = passed
             yield Coded(self._count * 1000 // self._fps, key=True, data=self._data)
             self._count += 1
 
@@ -1603,9 +1612,14 @@ class Filtered(Source):
 
     count = TONED_BUFFERS
 
-    def __init__(self, shape: Shape) -> None:
-        """Get ready for pictures of this size."""
+    def __init__(self, shape: Shape, *, buffered: bool = False) -> None:
+        """Get ready for pictures of this size.
+
+        ``buffered``: the first one is older, those after it are of now.
+        """
         self.shape = shape
+        self.behind = buffered
+        self._first = True
         # The memory of the picture processor that takes them.
         self.maps: list[memoryview] = []
         self._unused = list(range(self.count))
@@ -1613,6 +1627,7 @@ class Filtered(Source):
 
     def decode(self, coded: Coded) -> None:
         """Take a picture, or leave it out if the encoder does not keep up."""
+        self.behind, self._first = self.behind and self._first, False
         if not self._unused or not self.maps:
             self.left_out += 1
             return
@@ -2407,15 +2422,15 @@ def _smaller(raw: Shape, height: int) -> Shape:
 
 
 def _start_camera(
-    command: Sequence[str],
+    command: Sequence[str], stdin: int = subprocess.DEVNULL
 ) -> tuple[subprocess.Popen[bytes], IO[bytes] | None]:
     """Start the camera's ffmpeg; return it and where its sound comes out."""
     if SOUND not in command:
-        return _spawn(command, subprocess.DEVNULL, subprocess.PIPE), None
+        return _spawn(command, stdin, subprocess.PIPE), None
     ears, mouth = os.pipe()
     command = [f"pipe:{mouth}" if part == SOUND else part for part in command]
     try:
-        camera = _spawn(command, subprocess.DEVNULL, subprocess.PIPE, keep=mouth)
+        camera = _spawn(command, stdin, subprocess.PIPE, keep=mouth)
     finally:
         os.close(mouth)
     return camera, os.fdopen(ears, "rb", 0)
@@ -2438,7 +2453,8 @@ def _set_up(
     if options.raw:
         width, height = options.raw
         line = -(-width // LINE_ALIGN) * LINE_ALIGN
-        source: Source = Filtered(Shape(width, height, line))
+        shape = Shape(width, height, line)
+        source: Source = Filtered(shape, buffered=options.buffered)
         return source, levels, RawReader(width, height, options.fps)
     path = find_devices(DECODER)[0]
     return Decoder(path, catch_up=bool(options.start)), levels, FlvReader()
@@ -2480,8 +2496,14 @@ def main(argv: Sequence[str]) -> int:
     if not present():
         print("no video chip", file=sys.stderr)  # noqa: T201
         return 1
+    options.buffered = bool(options.raw and options.start)
     # ffmpeg takes a second to connect: start it before anything else.
-    camera, sound = _start_camera(command)
+    if options.buffered:
+        with options.start as buffer:
+            camera, sound = _start_camera(command, buffer.fileno())
+        options.start = None
+    else:
+        camera, sound = _start_camera(command)
     assert camera.stdout is not None  # noqa: S101
     messages = Messages(sys.stdin.buffer)
     try:

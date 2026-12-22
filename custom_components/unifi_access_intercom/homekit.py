@@ -17,7 +17,7 @@ import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from http import HTTPStatus
 from ipaddress import ip_interface
@@ -37,7 +37,7 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
 )
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.util import dt as dt_util
 from pyhap.loader import get_loader
@@ -96,6 +96,10 @@ QR_URL: Final = "/api/unifi_access_intercom/homekit_qr/{subentry_id}"
 # Dark enough for the night picture once the sun is this low (degrees): the
 # end of civil twilight. Brightening a dusk picture would wash it out.
 DARK_SUN_ELEVATION: Final = -6.0
+# In the dark so many seconds of the medium channel are kept: enough for a
+# keyframe, which comes every 5 s or so. And how often to look whether it is dark.
+NIGHT_KEEP_S: Final = 12.0
+NIGHT_CHECK: Final = timedelta(minutes=1)
 # After a Ring the yard is probably empty again, the floodlight still on.
 EMPTY_AFTER_S: Final = 45.0
 # A doorbell whose port is taken is started again, with growing pauses.
@@ -233,6 +237,7 @@ class HomeKitDoorbells:
         self._unsubs: list[Callable[[], None]] = []
         self._door_open: bool | None = None
         self._prebuffer: TsPrebuffer | None = None
+        self._night_buffer: TsPrebuffer | None = None
         self._note = coordinator.journal.note("homekit")
         self.protect = ProtectCamera(
             hass, entry, self._camera_mac, self._handle_channels, self._note
@@ -291,6 +296,18 @@ class HomeKitDoorbells:
                 note=self._note,
                 on_outage=partial(self._handle_outage, "buffer"),
             )
+            if self.entry.options.get(CONF_NIGHT_PICTURE, False):
+                self._night_buffer = TsPrebuffer(
+                    lambda: self.protect.sources.medium or url,
+                    NIGHT_KEEP_S,
+                    name="Night video buffer",
+                    note=self._note,
+                )
+                self._unsubs.append(
+                    async_track_time_interval(
+                        self.hass, self._async_follow_night, NIGHT_CHECK
+                    )
+                )
         self.pictures = self._camera_picture()
         self.look = PictureLook(
             self.hass,
@@ -345,6 +362,7 @@ class HomeKitDoorbells:
         return CameraPicture(
             lambda: self.protect.sources,
             prebuffer=self._prebuffer,
+            night_buffer=self._night_buffer,
             fetch=self.protect.snapshot if self.protect.configured else None,
             fetch_small=self.protect.small_snapshot
             if self.protect.configured
@@ -402,6 +420,20 @@ class HomeKitDoorbells:
 
     def _is_dark(self) -> bool:
         return self._sun_elevation() < DARK_SUN_ELEVATION
+
+    async def _async_follow_night(self, _now: datetime | None = None) -> None:
+        """Keep the last seconds of the medium channel ready while it is dark.
+
+        The night picture is made of it, live and in previews. Only where the
+        other video buffer runs too: that is, while the hub records.
+        """
+        buffer, day = self._night_buffer, self._prebuffer
+        if buffer is None or day is None:
+            return
+        if day.running and self.protect.sources.medium and self._is_dark():
+            buffer.start()
+        elif not buffer.pull.watched:  # a live view goes on until it ends
+            await buffer.stop()
 
     def _motion_wanted(self) -> bool:
         return bool(self.entry.options.get(CONF_MOTION_DETECTION, False))
@@ -482,6 +514,7 @@ class HomeKitDoorbells:
             cards=self.info_cards.cards,
             encoder=self.encoder,
             look=self._look_now,
+            night_buffer=self._night_buffer,
             quality=await self._async_live_quality(),
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
@@ -577,6 +610,8 @@ class HomeKitDoorbells:
         if self.motion is not None:
             await self.motion.stop()
             self.motion = None
+        if self._night_buffer is not None:
+            await self._night_buffer.stop()
         doorbells = list(self.doorbells.values())
         self.doorbells.clear()
         results = await asyncio.gather(
@@ -837,6 +872,10 @@ class HomeKitDoorbells:
             "video_buffer": {
                 **_pull_state(self._prebuffer.pull if self._prebuffer else None),
                 "bytes": self._prebuffer.size if self._prebuffer else 0,
+            },
+            "night_video_buffer": {
+                **_pull_state(self._night_buffer.pull if self._night_buffer else None),
+                "bytes": self._night_buffer.size if self._night_buffer else 0,
             },
             "doorbells": doorbells,
         }

@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import ipaddress
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +42,7 @@ HASTY_INPUT: Final = ("-analyzeduration", "500000")
 # On four cores ffmpeg decodes several pictures side by side, so each of them comes
 # out four later. At 15 a second that is a quarter of a second.
 ONE_BY_ONE: Final = ("-thread_type", "slice")
-# What a snapshot is made of when it does not come from the stream itself.
+# Seconds of the video buffer, for a snapshot or for the start of a night picture.
 TS_INPUT: Final = ("-f", "mpegts", "-i", "pipe:0")
 JPEG_INPUT: Final = ("-f", "mjpeg", "-i", "pipe:0")
 # An RTP stream that goes on after a restart starts this much further, so the
@@ -173,6 +174,8 @@ NIGHT_WIDTH: Final = 960
 # From the high channel (no Protect API key) a Pi 4 only just keeps up with
 # that (1.1x real time), so the picture gets smaller: 768x1024.
 NIGHT_HIGH_HEIGHT: Final = 1024
+# A night picture this much later than usual is left out.
+LATE_MS: Final = 600
 # Keyframe every 2 s, so a lost packet does not freeze the picture for long.
 GOP_S: Final = 2
 # Info cards by day without the video chip (``chip.py``): on the processor of a
@@ -199,7 +202,10 @@ _LAUNCH: Final = (
 QUIET: Final = ("-hide_banner", "-loglevel", "error")
 CHIP_OUTPUT: Final = ("-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1")
 # Finished pictures, for the night picture: the chip has no such filters.
-NIGHT_OUTPUT: Final = ("-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
+NIGHT_OUTPUT: Final = (
+    *("-fps_mode", "passthrough", "-pix_fmt", "yuv420p"),
+    *("-f", "rawvideo", "pipe:1"),
+)
 CHIP_INPUT: Final = (
     *("-probesize", "32", "-analyzeduration", "0"),
     *("-f", "flv", "-i", "pipe:0"),
@@ -412,6 +418,14 @@ def chip_command(  # noqa: PLR0913
     return _chip(camera, HEIGHTS[::-1], look, more)
 
 
+class Start(NamedTuple):
+    """What a video buffer has for the start of a live view."""
+
+    # A pipe with the video from the last keyframe on, and how old that is.
+    pipe: int
+    age_s: float
+
+
 def night_command(  # noqa: PLR0913
     source: str,
     *,
@@ -420,29 +434,64 @@ def night_command(  # noqa: PLR0913
     ffmpeg: str = "ffmpeg",
     look: Look = NEUTRAL,
     hasty: bool = True,
+    start: Start | None = None,
 ) -> list[str]:
     """Return a night picture that ``chip.py`` encodes, with cards on it.
 
     The rest is as in ``chip_command``, but ffmpeg makes the picture, with the
     owner's look, and hands it over finished: as large as the first of the
-    ``heights``, of which the chip can make the others.
+    ``heights``, of which the chip can make the others. With ``start`` all of
+    it comes through that pipe and nothing from the camera itself.
     """
     size = heights[0] * 3 // 4, heights[0]  # all channels are portrait 3:4
-    filters = f"fps={NIGHT_FPS},scale={size[0]}:{size[1]},{night_look(look, live=True)}"
+    filters = [f"fps={NIGHT_FPS}", f"scale={size[0]}:{size[1]}"]
+    input_, more, skip_s = input_args(source), [], 0.0
+    if start is not None:
+        input_, more, skip_s = list(TS_INPUT), ["--start", str(start.pipe)], start.age_s
+        filters.insert(1, _in_time(time.time() - start.age_s))
+    filters.append(night_look(look, live=True))
     camera = [
         *(ffmpeg, *QUIET, *(HASTY_INPUT if hasty else ()), *ONE_BY_ONE),
-        *input_args(source),
-        *("-map", "0:v:0", "-vf", filters),
-        *(*NIGHT_OUTPUT, *_chip_sound(gain_db)),
+        *input_,
+        *("-map", "0:v:0", "-vf", ",".join(filters)),
+        *(*NIGHT_OUTPUT, *_chip_sound(gain_db, skip_s)),
     ]
-    return _night(camera, size, heights)
+    return _night(camera, size, heights, more)
 
 
-def _chip_sound(gain_db: float) -> list[str]:
-    """Return the sound for ``chip.py``."""
+def _in_time(began: float) -> str:
+    """Leave out pictures that come too late, except for the very first.
+
+    ffmpeg decodes what a buffer has much faster than it was taken, but the
+    filters of the night picture only just keep up. So the first picture is
+    shown at once, and the next one is one of now. ``began`` is when the first was
+    taken (Unix time).
+
+    Each picture's time becomes its delay in milliseconds. In the variables of
+    the expression: 0 is the delay that is usual, 1 how many pictures were left
+    out without getting closer to it, 2 whether this one stays, 3 the smallest
+    delay of those left out. After an outage the delay stays longer than before.
+    Then that is the usual one from now on.
+    """
+    late = f"settb=1/1000,setpts='RTCTIME/1000-{began * 1000:.0f}-PTS'"
+    closer = "if(lt(pts,ld(3)-20),st(1,0)*st(3,pts),st(1,ld(1)+1))"
+    parts = [
+        f"st(0,if(gt(ld(1),{NIGHT_FPS}),pts,min(ld(0)+0.02,pts)))",
+        f"st(2,eq(n,0)+lt(pts,ld(0)+{LATE_MS}))",
+        f"if(ld(2),st(1,0)*st(3,1e9),{closer})",
+        "ld(2)",
+    ]
+    return f"{late},select='{';'.join(parts)}',setpts=N/({NIGHT_FPS}*TB)"
+
+
+def _chip_sound(gain_db: float, skip_s: float = 0) -> list[str]:
+    """Return the sound for ``chip.py``, without the first ``skip_s`` seconds."""
+    filters = f"{audio_filter(gain_db)},aresample=async=1"
+    if skip_s:
+        filters = f"atrim=start={skip_s:.2f},{filters}"
     return [
         # Silence where some is missing, or later sound would come too early.
-        *("-map", "0:a:0", "-af", f"{audio_filter(gain_db)},aresample=async=1"),
+        *("-map", "0:a:0", "-af", filters),
         *(*SOUND_FORMAT, "-flush_packets", "1", SOUND),
     ]
 

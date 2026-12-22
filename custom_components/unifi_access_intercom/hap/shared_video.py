@@ -21,7 +21,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
-from typing import IO, TYPE_CHECKING, Any, Final, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol
 
 from .chip import (
     KEYFRAME_MESSAGE,
@@ -41,6 +41,7 @@ from .ffmpeg import (
     NIGHT_HIGH_HEIGHT,
     NIGHT_MIN_KBPS,
     Sources,
+    Start,
     chip_command,
     chip_kbps,
     night_command,
@@ -95,8 +96,10 @@ class LiveShared:
     sources: Callable[[], Sources]
     # Shared with the other doorbells too; this one never encodes.
     encoder: EncoderSlot = field(default_factory=lambda: EncoderSlot(lambda: False))
-    # The last seconds of the high channel, while recording is on.
+    # The last seconds of the high channel, while recording is on, and of the
+    # medium one for the night picture.
     buffer: TsPrebuffer | None = None
+    night_buffer: TsPrebuffer | None = None
     # Whether ffmpeg can read the camera's stream without waiting for a keyframe.
     hasty: bool = True
     gain_db: Callable[[], float] = lambda: 12.0
@@ -349,7 +352,8 @@ class SharedVideo:
 
     The program decodes the high channel once, from the video buffer on if that
     runs, and makes each ``Level`` of it that somebody watches. The night picture
-    comes filtered from ffmpeg, which the full size would be too much for.
+    comes filtered from ffmpeg, which the full size would be too much for. So it
+    is made of the medium channel, which has a buffer of its own in the dark.
     """
 
     def __init__(self, shared: LiveShared, *, night: bool = False) -> None:
@@ -411,51 +415,58 @@ class SharedVideo:
             wanted = self.night or cards or look.tone_for_chip()
             if self.closing or not wanted:
                 return False
-            start = self._run_night(look) if self.night else self._run_day(look)
-            self._starting = self._loop.create_task(start)
+            self._starting = self._loop.create_task(self._start(look))
         await asyncio.shield(self._starting)
         return True
 
-    async def _run_night(self, look: Look) -> None:
+    def _command(self, look: Look, start: Start | None) -> list[str]:
         shared = self.shared
-        command = night_command(
+        if self.night:
+            return night_command(
+                self.source,
+                heights=[each.height for each in self.levels],
+                gain_db=shared.gain_db(),
+                ffmpeg=shared.ffmpeg,
+                look=look,
+                hasty=shared.hasty,
+                start=start,
+            )
+        return chip_command(
             self.source,
-            heights=[each.height for each in self.levels],
             gain_db=shared.gain_db(),
             ffmpeg=shared.ffmpeg,
             look=look,
+            start=start.pipe if start else None,
             hasty=shared.hasty,
         )
-        await self._run(command)
 
-    async def _run_day(self, look: Look) -> None:
-        """Start with what the video buffer has, if it runs."""
+    def _buffer(self) -> TsPrebuffer | None:
+        """Return the buffer of the channel that is decoded, if it runs."""
         shared = self.shared
-        self.from_buffer = shared.buffer is not None and shared.buffer.flowing
-        reader: int | None = None
-        writer: IO[bytes] | None = None
-        if self.from_buffer:
-            reader, end = os.pipe()
-            writer = os.fdopen(end, "wb", 0)
-        command = chip_command(
-            self.source,
-            gain_db=shared.gain_db(),
-            ffmpeg=shared.ffmpeg,
-            look=look,
-            start=reader,
-            hasty=shared.hasty,
-        )
+        buffer = shared.night_buffer if self.night else shared.buffer
+        if self.night and self.source != shared.sources().medium:
+            buffer = None
+        return buffer if buffer is not None and buffer.flowing else None
+
+    async def _start(self, look: Look) -> None:
+        """Start with what the video buffer has, if it runs."""
+        if (buffer := self._buffer()) is None:
+            await self._run(self._command(look, None))
+            return
+        self.from_buffer = True
+        reader, end = os.pipe()
+        writer = os.fdopen(end, "wb", 0)
+        replay = buffer.subscribe(0)
         try:
-            await self._run(command, () if reader is None else (reader,))
+            command = self._command(look, Start(reader, replay.reach_s))
+            await self._run(command, (reader,))
         except BaseException:
-            if writer is not None:
-                writer.close()
+            buffer.unsubscribe(replay)
+            writer.close()
             raise
         finally:
-            if reader is not None:
-                os.close(reader)
-        if writer is not None and shared.buffer is not None:
-            self.spawn(shared.buffer.pour(writer))
+            os.close(reader)
+        self.spawn(buffer.pour(replay, writer))
 
     async def _run(self, command: list[str], files: tuple[int, ...] = ()) -> None:
         self._process = await asyncio.create_subprocess_exec(

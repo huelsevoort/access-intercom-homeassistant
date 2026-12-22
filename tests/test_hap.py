@@ -31,11 +31,13 @@ from custom_components.unifi_access_intercom.hap import (
 from custom_components.unifi_access_intercom.hap import recorder as recorder_module
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.ffmpeg import (
+    NIGHT_OUTPUT,
     Sources,
     audio_filter,
     encoded_video_args,
     input_args,
     live_args,
+    night_command,
     night_look,
     prebuffer_args,
     recording_args,
@@ -563,7 +565,9 @@ async def test_a_live_view_starts_from_the_newest_keyframe() -> None:
     assert not buffer.flowing
 
     reader, writer = os.pipe()
-    pouring = asyncio.create_task(buffer.pour(os.fdopen(writer, "wb", 0)))
+    pouring = asyncio.create_task(
+        buffer.pour(buffer.subscribe(0), os.fdopen(writer, "wb", 0))
+    )
     await until(lambda: buffer.pull.watched)
     buffer.feed(NEXT + SOUND)
     expected = PAT + PMT + KEY + MORE + NEXT + SOUND
@@ -580,7 +584,9 @@ async def test_a_live_view_starts_from_the_newest_keyframe() -> None:
     buffer.feed(KEY + MORE * 20_000)
     for ends in (True, False):
         reader, writer = os.pipe()
-        pouring = asyncio.create_task(buffer.pour(os.fdopen(writer, "wb", 0)))
+        pouring = asyncio.create_task(
+            buffer.pour(buffer.subscribe(0), os.fdopen(writer, "wb", 0))
+        )
         await until(lambda: buffer.pull.watched)
         if ends:
             os.close(reader)
@@ -966,6 +972,51 @@ def test_night_look_brightens_shadows_and_keeps_black() -> None:
     assert luma(16) == 16
     assert luma(24) > 60
     assert luma(235) >= 233
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+async def test_a_night_picture_from_the_buffer_skips_to_now() -> None:
+    """The real filter: 6 s of video at once, or as fast as a camera sends it."""
+
+    async def shown(age_s: float, *speed: str, seconds: int = 6) -> int:
+        command = night_command(
+            MEDIUM, heights=[128], gain_db=0, start=ffmpeg.Start(9, age_s)
+        )
+        filters = command[command.index("-vf") + 1]
+        # The night look takes time here and has nothing to do with it.
+        filters = filters[: filters.index(",format=yuv420p10le")]
+        process = await asyncio.create_subprocess_exec(
+            *("ffmpeg", "-loglevel", "error", *speed, "-f", "lavfi"),
+            *("-i", f"color=gray:s=96x128:r=15:d={seconds}", "-vf", filters),
+            *NIGHT_OUTPUT[:-1],
+            "-",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        pictures, _ = await process.communicate()
+        return len(pictures) // (96 * 128 * 3 // 2)
+
+    skipped, in_time, late = await asyncio.gather(
+        shown(5.5), shown(0), shown(9, "-re", seconds=2)
+    )
+    # The first one, and those of the last second.
+    assert 4 < skipped < 20
+    assert in_time == 90
+    # What stays late after an outage is shown all the same, a second later.
+    assert 3 < late < 20
+
+
+def test_the_sound_of_a_night_picture_skips_to_now_as_well() -> None:
+    parts: dict[str, Any] = {"heights": [1280, 480], "gain_db": 0}
+    live = night_command(MEDIUM, **parts)
+    assert MEDIUM in live
+    assert "atrim" not in str(live)
+    assert "--start" not in live
+    buffered = night_command(MEDIUM, **parts, start=ffmpeg.Start(9, 2.5))
+    assert MEDIUM not in buffered
+    assert buffered[buffered.index("--start") + 1] == "9"
+    assert buffered.index("--start") < buffered.index("--")
+    assert buffered[buffered.index("-i") - 1 :][:3] == ["mpegts", "-i", "pipe:0"]
+    assert "atrim=start=2.50," in buffered[buffered.index("-af") + 1]
 
 
 async def test_encoder_slot_serves_one_view_and_pauses_after_a_failure() -> None:

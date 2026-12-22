@@ -119,6 +119,8 @@ class DoorbellHooks:
     encoder: EncoderSlot | None = None
     # How the owner wants the video of those to look.
     look: Callable[[], Look] = lambda: NEUTRAL
+    # The last seconds of the medium channel, which runs in the dark.
+    night_buffer: TsPrebuffer | None = None
     # Which channel live views get.
     quality: LiveQuality = AS_ASKED
     # A Home hub or iPhone proved its pairing (diagnostics).
@@ -257,6 +259,7 @@ class IntercomDoorbell(Camera):
             note=hooks.note,
             ffmpeg=ffmpeg,
             counters=self.status.live,
+            night_buffer=hooks.night_buffer,
         )
         if hooks.encoder is not None:
             self._live.encoder = hooks.encoder

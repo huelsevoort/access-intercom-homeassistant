@@ -79,12 +79,15 @@ def run(
     """Run the program between two processes that read and write files."""
     ends: list[int] = []
 
-    def run_(flv: bytes, message: bytes = b"", *more: str) -> tuple[int, bytes]:
+    def run_(
+        flv: bytes, message: bytes = b"", *more: str, stdin: bool = False
+    ) -> tuple[int, bytes]:
         (tmp_path / "in.flv").write_bytes(flv)
         copy = "import shutil, sys; shutil.copyfileobj({}, {})"
-        source = copy.format(
-            f"open({str(tmp_path / 'in.flv')!r}, 'rb')", "sys.stdout.buffer"
-        )
+        camera = f"open({str(tmp_path / 'in.flv')!r}, 'rb')"
+        if stdin:
+            camera = "sys.stdin.buffer"
+        source = copy.format(camera, "sys.stdout.buffer")
         target = copy.format(
             "sys.stdin.buffer", f"open({str(tmp_path / 'out')!r}, 'wb')"
         )
@@ -97,8 +100,8 @@ def run(
         if message:
             watches += chip.for_level(height, message)
         threading.Thread(target=os.write, args=(feed, watches)).start()
-        with os.fdopen(cards, "rb") as stdin:
-            monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": stdin}))
+        with os.fdopen(cards, "rb") as told:
+            monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": told}))
             code = chip.main(
                 [
                     *("--fps", "30", "--heights", str(height), *more),
@@ -209,6 +212,36 @@ def test_finished_pictures_only_get_cards(
     assert abs(int(last[20, width - 1]) - 90) < 4
     assert abs(int(last[80, 20]) - 16) < 4
     assert "decoder" not in kernel.opened
+
+
+def test_the_night_picture_starts_with_the_video_buffer(
+    run: Any, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """ffmpeg reads the buffer by itself."""
+    source, target = os.pipe()
+    size = 96, 128
+    grey = bytes([90]) * (size[0] * size[1]) + bytes([128]) * (size[0] * size[1] // 2)
+    os.write(target, grey * 3)
+    os.close(target)
+    code, out = run(b"", b"", "--raw", "96x128", "--start", str(source), stdin=True)
+    assert code == 0
+    assert len(frames(out)) == 3
+    told = [each["news"] for each in news(capfd)]
+    # The first picture is an old one.
+    assert told == ["first", "live"]
+
+
+def test_the_time_goes_on_where_night_pictures_are_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    reader = chip.RawReader(4, 4, 10)
+    times = []
+    for gap in (0, 2.05, 0.1, 0.01, 0.19, 0.1, 1.0):
+        now += gap
+        times += [coded.ms for coded in reader.feed(24)]
+    assert times == [0, 2000, 2100, 2200, 2300, 2400, 3400]
 
 
 def test_pictures_are_left_out_if_the_chip_does_not_keep_up(
