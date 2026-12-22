@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import partial
-from typing import Final
 
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
@@ -17,11 +16,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 from unifi_access_intercom import Device, Door, Topology
 
-from .const import DOMAIN, MANUFACTURER
+from .const import CALL_TARGET_MODEL, DOMAIN, MANUFACTURER, STALE_AFTER
 from .coordinator import UnifiAccessIntercomConfigEntry, UnifiAccessIntercomCoordinator
 
-CALL_TARGET_MODEL = "Call target"
-STALE_AFTER: Final = timedelta(minutes=10)
 # Access device ids are the device's MAC without colons, UniFi's serial.
 _MAC_ID = re.compile(r"[0-9a-fA-F]{12}")
 
@@ -169,55 +166,6 @@ def async_add_tracked_entities(
 
     add()
     entry.async_on_unload(coordinator.async_add_listener(add))
-
-
-@callback
-def async_known_call_targets(
-    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
-) -> dict[str, str]:
-    """Return the names of the Call targets that have a device, by id."""
-    return {
-        identifier: device.name or ""
-        for device in dr.async_entries_for_config_entry(
-            dr.async_get(hass), entry.entry_id
-        )
-        if device.model == CALL_TARGET_MODEL
-        for domain, identifier in device.identifiers
-        if domain == DOMAIN
-    }
-
-
-@callback
-def async_sync_call_target_devices(
-    hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
-) -> None:
-    """Register a device per Call target, linked to its Intercom.
-
-    Once the directory comes from ``extensions[]``, Call targets no longer
-    listed are removed; log-only discovery never removes any.
-    """
-    coordinator = entry.runtime_data
-    registry = dr.async_get(hass)
-    for known in coordinator.call_targets.values():
-        intercom = registry.async_get_device_by_identifier(
-            (DOMAIN, known.intercom_id), entry.entry_id
-        )
-        registry.async_get_or_create(
-            config_entry_id=entry.entry_id,
-            identifiers={(DOMAIN, known.id)},
-            manufacturer=MANUFACTURER,
-            model=CALL_TARGET_MODEL,
-            name=known.name,
-            via_device_id=intercom.id if intercom else None,
-        )
-    if not coordinator.call_targets_authoritative:
-        return
-    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
-        if device.model != CALL_TARGET_MODEL:
-            continue
-        ids = {i for d, i in device.identifiers if d == DOMAIN}
-        if not ids & coordinator.call_targets.keys():
-            registry.async_remove_device(device.id)
 
 
 class UnifiAccessIntercomEntity(CoordinatorEntity[UnifiAccessIntercomCoordinator]):

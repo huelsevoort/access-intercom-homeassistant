@@ -16,8 +16,11 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 from unifi_access_intercom import Topology
 
-from custom_components.unifi_access_intercom.const import CONF_RTSPS_URL, DOMAIN
-from custom_components.unifi_access_intercom.entity import STALE_AFTER
+from custom_components.unifi_access_intercom.const import (
+    CONF_RTSPS_URL,
+    DOMAIN,
+    STALE_AFTER,
+)
 
 from .conftest import (
     DOOR_ID,

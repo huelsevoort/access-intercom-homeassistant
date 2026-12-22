@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -26,7 +26,6 @@ from homeassistant.util.hass_dict import HassKey
 from unifi_access_intercom import (
     AccessEvent,
     AccessMethods,
-    CallTarget,
     DeviceKind,
     DeviceUpdate,
     DoorbellIncoming,
@@ -44,6 +43,7 @@ from unifi_access_intercom import (
     UnifiAccessPermissionError,
 )
 
+from .call_targets import CallTargets
 from .const import DOMAIN
 from .firmware import (
     UPDATES_TOPIC,
@@ -94,25 +94,6 @@ def access_signal(entry: ConfigEntry) -> str:
     return f"{DOMAIN}_{entry.entry_id}_access"
 
 
-def call_targets_signal(entry: ConfigEntry) -> str:
-    """Dispatcher signal sent when the Call target directory changes."""
-    return f"{DOMAIN}_{entry.entry_id}_call_targets"
-
-
-@dataclass(frozen=True, slots=True)
-class KnownCallTarget:
-    """A Call target with the Intercom it belongs to and its display name."""
-
-    target: CallTarget
-    intercom_id: str
-    name: str
-
-    @property
-    def id(self) -> str:
-        """The directory entry id."""
-        return self.target.id
-
-
 class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     """Own the client and keep the Access chain Topology current.
 
@@ -149,15 +130,9 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._stream = EventStream(
             client, self._handle_event, on_connection=self._handle_connection
         )
-        # Call targets by id. Authoritative once an Intercom sent its
-        # ``extensions[]``; until then (or if it never does) the system log
-        # decides which exist.
-        self.call_targets: dict[str, KnownCallTarget] = {}
-        self.call_targets_authoritative = False
-        self._call_target_names: dict[str, str] = {}
-        # Names by id of the Call targets known before this start.
-        self._remembered_call_targets: dict[str, str] = {}
-        self._extensions: dict[str, tuple[CallTarget, ...]] = {}
+        self.call_targets = CallTargets(
+            hass, entry, lambda: self.connected and self.last_update_success
+        )
         self.rings = RingTracker(hass, entry)
         self.lock_rules: dict[str, LockRule] = {}
         # What each Door last pushed about its lock rule.
@@ -333,7 +308,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         except UnifiAccessError as err:
             _LOGGER.warning("Could not read Call target names from the log: %s", err)
             return
-        self.async_set_call_target_names(names)
+        self.call_targets.async_learn_from_log(names)
 
     async def async_backfill_firmware(self) -> None:
         """Read the firmware the devices last upgraded to, from the system log.
@@ -380,66 +355,6 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             self.async_update_listeners()
 
     @callback
-    def async_remember_call_targets(self, names: dict[str, str]) -> None:
-        """Go on with the Call targets of the last run.
-
-        The controller lists them only with its next push about the Intercom,
-        and the log names only those rung lately.
-        """
-        self._remembered_call_targets = dict(names)
-        self._rebuild_call_targets()
-
-    @callback
-    def async_forget_call_target(self, target_id: str) -> bool:
-        """Drop a Call target nothing but the last run knows of."""
-        if self.call_targets_authoritative or target_id in self._call_target_names:
-            return False
-        if self._remembered_call_targets.pop(target_id, None) is None:
-            return False
-        self._rebuild_call_targets()
-        return True
-
-    @callback
-    def async_set_call_target_names(self, names: dict[str, str]) -> None:
-        """Learn Call target names (from the log or a Ring)."""
-        self._call_target_names.update(names)
-        self._rebuild_call_targets()
-
-    @callback
-    def _rebuild_call_targets(self) -> None:
-        topology = self.data
-        if not topology.intercoms:
-            return
-        viewers = {v.id: v.display_name for v in topology.viewers}
-        targets: dict[str, tuple[CallTarget, str]] = {}
-        if self._extensions:
-            for intercom_id, listed in self._extensions.items():
-                for target in listed:
-                    targets.setdefault(target.id, (target, intercom_id))
-        else:
-            # Log-only discovery: no receivers known, first Intercom.
-            intercom_id = topology.intercoms[0].id
-            for target_id in (*self._remembered_call_targets, *self._call_target_names):
-                targets[target_id] = (CallTarget(id=target_id), intercom_id)
-        known = {}
-        for target_id, (target, intercom_id) in targets.items():
-            name = self._call_target_names.get(target_id) or next(
-                (viewers[v] for v in target.viewer_ids if v in viewers),
-                self._remembered_call_targets.get(target_id)
-                or f"Call target {target_id[-4:]}",
-            )
-            known[target_id] = KnownCallTarget(target, intercom_id, name)
-        authoritative = bool(self._extensions)
-        if (
-            known == self.call_targets
-            and authoritative is self.call_targets_authoritative
-        ):
-            return
-        self.call_targets = known
-        self.call_targets_authoritative = authoritative
-        async_dispatcher_send(self.hass, call_targets_signal(self.config_entry))
-
-    @callback
     def async_handle_ring_start(self, ring: DoorbellIncoming, at: datetime) -> None:
         """Fire a Ring from the webhook and learn the Call target's name.
 
@@ -448,8 +363,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         if ring.request_id is None:
             return
         if ring.call_target_id and ring.call_target_name:
-            self.async_set_call_target_names(
-                {ring.call_target_id: ring.call_target_name}
+            self.call_targets.async_learn_from_ring(
+                ring.call_target_id, ring.call_target_name
             )
         known = self.call_targets.get(ring.call_target_id or "")
         if self.rings.async_ring(
@@ -474,8 +389,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         One older than ``max_age`` is only noted: the visitor is gone.
         """
         if ring.call_target_id and ring.call_target_name:
-            self.async_set_call_target_names(
-                {ring.call_target_id: ring.call_target_name}
+            self.call_targets.async_learn_from_ring(
+                ring.call_target_id, ring.call_target_name
             )
         known = self.call_targets.get(ring.call_target_id or "")
         event = RingEvent(
@@ -637,14 +552,11 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             ),
             None,
         )
-        if (
-            device is not None
-            and device.kind is DeviceKind.INTERCOM
-            and event.call_targets is not None
-            and self._extensions.get(device.id) != event.call_targets
+        # A new Intercom may send its directory before the Topology has it.
+        if event.call_targets is not None and (
+            device is None or device.kind is DeviceKind.INTERCOM
         ):
-            self._extensions[device.id] = event.call_targets
-            self._rebuild_call_targets()
+            self.call_targets.async_set_directory(event.device_id, event.call_targets)
         if device is None or any(
             pushed is not None and pushed != known
             for pushed, known in (

@@ -820,6 +820,31 @@ def next_homekit_port(hass: HomeAssistant) -> int:
     return port
 
 
+def _free_call_targets(entry: ConfigEntry) -> dict[str, str]:
+    """Return the names of the Call targets without a HomeKit doorbell, by id."""
+    synced = {
+        sub.data[CONF_CALL_TARGET]
+        for sub in entry.subentries.values()
+        if sub.subentry_type == SUBENTRY_HOMEKIT
+    }
+    return {
+        target_id: known.name
+        for target_id, known in entry.runtime_data.call_targets.items()
+        if target_id not in synced
+    }
+
+
+def _call_target_selector(targets: dict[str, str]) -> SelectSelector:
+    return SelectSelector(
+        SelectSelectorConfig(
+            options=[
+                SelectOptionDict(value=k, label=v)
+                for k, v in sorted(targets.items(), key=lambda i: i[1])
+            ]
+        )
+    )
+
+
 class HomeKitDoorbellFlow(ConfigSubentryFlow):
     """Sync one Call target to Apple Home as a HomeKit doorbell."""
 
@@ -832,17 +857,7 @@ class HomeKitDoorbellFlow(ConfigSubentryFlow):
             return self.async_abort(reason="not_loaded")
         if not entry.data.get(CONF_RTSPS_URL):
             return self.async_abort(reason="no_camera")
-        coordinator = entry.runtime_data
-        synced = {
-            sub.data[CONF_CALL_TARGET]
-            for sub in entry.subentries.values()
-            if sub.subentry_type == SUBENTRY_HOMEKIT
-        }
-        targets = {
-            target_id: known.name
-            for target_id, known in coordinator.call_targets.items()
-            if target_id not in synced
-        }
+        targets = _free_call_targets(entry)
         if not targets:
             return self.async_abort(reason="no_call_targets")
         if user_input is not None:
@@ -858,14 +873,7 @@ class HomeKitDoorbellFlow(ConfigSubentryFlow):
             )
         schema = probatio.Schema(
             {
-                probatio.Required(CONF_CALL_TARGET): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(value=k, label=v)
-                            for k, v in sorted(targets.items(), key=lambda i: i[1])
-                        ]
-                    )
-                ),
+                probatio.Required(CONF_CALL_TARGET): _call_target_selector(targets),
                 probatio.Required(CONF_HOMEKIT_LOCK, default=True): bool,
             }
         )
@@ -874,19 +882,30 @@ class HomeKitDoorbellFlow(ConfigSubentryFlow):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
-        """Add or drop the lock tile."""
+        """Ring for another Call target, or add or drop the lock tile."""
+        entry = self._get_entry()
+        if entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
         subentry = self._get_reconfigure_subentry()
+        current = subentry.data[CONF_CALL_TARGET]
         if user_input is not None:
             return self.async_update_and_abort(
-                self._get_entry(),
+                entry,
                 subentry,
-                data={
-                    **subentry.data,
-                    CONF_HOMEKIT_LOCK: user_input[CONF_HOMEKIT_LOCK],
-                },
+                unique_id=user_input[CONF_CALL_TARGET],
+                data={**subentry.data, **user_input},
             )
+        known = entry.runtime_data.call_targets.get(current)
+        targets = {
+            **_free_call_targets(entry),
+            current: known.name if known else subentry.title,
+        }
         schema = probatio.Schema(
             {
+                # One that is gone is no default: the owner should pick another.
+                probatio.Required(
+                    CONF_CALL_TARGET, default=current if known else probatio.UNDEFINED
+                ): _call_target_selector(targets),
                 probatio.Required(
                     CONF_HOMEKIT_LOCK,
                     default=subentry.data.get(CONF_HOMEKIT_LOCK, True),

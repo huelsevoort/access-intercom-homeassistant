@@ -52,13 +52,14 @@ from custom_components.unifi_access_intercom.const import (
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
+    STALE_AFTER,
     SUBENTRY_HOMEKIT,
 )
 from custom_components.unifi_access_intercom.day_detail import scene_file
 from custom_components.unifi_access_intercom.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.unifi_access_intercom.entity import STALE_AFTER, serial_number
+from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources

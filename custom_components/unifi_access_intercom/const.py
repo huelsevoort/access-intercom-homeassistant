@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Final
 
 from unifi_access_intercom import DEFAULT_PORT as LIBRARY_DEFAULT_PORT
 
 DOMAIN: Final = "unifi_access_intercom"
 MANUFACTURER: Final = "Ubiquiti"
+CALL_TARGET_MODEL: Final = "Call target"
+# What the controller no longer lists is removed after this long.
+STALE_AFTER: Final = timedelta(minutes=10)
 
 CONF_VERIFY_SSL: Final = "verify_ssl"
 CONF_RTSPS_URL: Final = "rtsps_url"
