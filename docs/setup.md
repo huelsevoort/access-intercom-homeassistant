@@ -102,7 +102,7 @@ On the page of the integration, select the gear (**Configure**). If you have add
 | --- | --- | --- |
 | Microphone gain | 12 dB | Makes the Intercom louder in Apple Home, live and in recordings (0 to 24 dB) |
 | Motion detection | Off | Looks for motion in the camera picture. Adds a motion sensor to Home Assistant and lets HomeKit doorbells record without a Ring. Takes some processor time, least with a UniFi OS API key, because it can then use the small Low channel. |
-| Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller changes. |
+| Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller things in the picture. At 50, a person at the other end of a yard is large enough. |
 | Night picture | Off | Makes the picture in Apple Home brighter in the dark. Takes a lot of processor time, see [Night picture](homekit.md#night-picture). |
 | Preview crop | Whole picture | The part of the picture that previews and snapshots show, see [Preview crop](homekit.md#preview-crop) |
 | Info cards | None | Time, camera name, video data and the progress of the night picture in the pictures of Apple Home, see [Info cards](homekit.md#info-cards) |

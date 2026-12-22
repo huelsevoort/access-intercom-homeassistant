@@ -2,7 +2,7 @@
 
 HAP-python's ``RecordingMediaDelegate`` reads H.265 only (ADR 0005), so this
 producer brings its own: while armed, ``TsPrebuffer`` keeps the stream; a
-recording replays it from the first keyframe inside the prebuffer window
+recording replays it from the last keyframe before the prebuffer window
 and follows live, through ffmpeg into fragmented MP4.
 """
 
@@ -36,8 +36,12 @@ _LOGGER = logging.getLogger(__name__)
 # Advertised to the hub. Changing it changes the accessory database, which
 # disarms recording until the owner toggles it in the Home app: keep it fixed.
 PREBUFFER_MS: Final = 4000
-# Keep the prebuffer plus a GOP and a bit (the Intercom: ~5 s, irregular).
-KEEP_S: Final = PREBUFFER_MS / 1000 + 7
+# What a recording really goes back, at least. The hub asks for it a moment
+# after the motion was found, and motion is found a moment after it began; with
+# the advertised 4 s, clips started with the person already at the door.
+REPLAY_S: Final = 8.0
+# Keep that plus a GOP and a bit (the Intercom: ~5 s, irregular).
+KEEP_S: Final = REPLAY_S + 7
 # A recording never runs longer than this, even if the hub keeps asking.
 MAX_RECORDING_S: Final = 180.0
 
@@ -100,7 +104,7 @@ class IntercomRecorder:
         attrs = selected.video.attributes[0] if selected.video.attributes else None
         replay: Replay | None = None
         if self.prebuffer.running:
-            replay = self.prebuffer.subscribe(self.prebuffer_ms / 1000)
+            replay = self.prebuffer.subscribe(REPLAY_S)
             source = list(TS_INPUT)
         else:
             source = input_args(self._source)
