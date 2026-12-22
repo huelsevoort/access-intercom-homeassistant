@@ -291,9 +291,9 @@ def encoded_video_args(  # noqa: PLR0913
     pictures from ``LAYER_INPUT`` hold the ``bands`` one below the other; each
     is laid over its place. The ``sheet`` under them has a dial that turns.
 
-    The processor encodes. With ffmpeg's encoder for the video chip of a
-    Raspberry Pi (``h264_v4l2m2m``) Apple Home kept asking for keyframes and
-    showed nothing (seen on 2026-12-22).
+    The processor encodes. ffmpeg's encoder for the video chip of a Raspberry Pi
+    (``h264_v4l2m2m``) describes the video (SPS, PPS) only once, before the first
+    keyframe. Apple Home then asked for keyframes all the time and showed nothing.
     """
     fps = NIGHT_FPS if night else DAY_FPS
     if night:

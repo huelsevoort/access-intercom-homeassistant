@@ -64,6 +64,9 @@ CHANNELS: Final = ("low", "medium", "high")
 PACES: Final = 12
 # A keyframe is large: not more of them than this, however often one is wanted.
 REFRESH_S: Final = 0.5
+# The program ends within 2 s, or is killed. If it is still there after this many
+# seconds, it waits for the chip inside of the kernel, and nothing can end it.
+STUCK_S: Final = 5.0
 
 
 @dataclass(slots=True)
@@ -369,8 +372,9 @@ class SharedVideo:
         self._process: asyncio.subprocess.Process | None = None
         self._starting: asyncio.Task[None] | None = None
         self._closer: asyncio.Task[None] | None = None
+        self._stuck: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
-        # Set once the chip is free again.
+        # Set once the chip is free again, or never will be.
         self.closed = asyncio.Event()
         self.closing = False
 
@@ -499,12 +503,15 @@ class SharedVideo:
         await self.closed.wait()
 
     async def _close(self, caller: asyncio.Task[Any] | None) -> None:
+        release = True
         try:
             if self._starting is not None:
                 with contextlib.suppress(OSError, ValueError):
                     await asyncio.shield(self._starting)
-            if self._process is not None:
-                await stop_process(self._process, grace=2)
+            if self._process is not None and not await self._ended(self._process):
+                # No other program may use the chip as long as this one has it.
+                release = False
+                self._stuck = self._loop.create_task(self._outlive(self._process))
             tasks = self._tasks - {caller}
             for task in tasks:
                 task.cancel()
@@ -513,8 +520,29 @@ class SharedVideo:
             # The next live view starts a new one.
             if self.shared.video is self:
                 self.shared.video = None
-            self.shared.encoder.release(self)
+            if release:
+                self.shared.encoder.release(self)
             self.closed.set()
+
+    async def _ended(self, process: asyncio.subprocess.Process) -> bool:
+        """End the program; False if that is not possible."""
+        try:
+            async with asyncio.timeout(STUCK_S):
+                await stop_process(process, grace=2)
+        except TimeoutError:
+            _LOGGER.error(  # noqa: TRY400 - the reason is enough
+                "The video chip does not answer any more. Live views show the "
+                "camera's own video until the computer is restarted"
+            )
+            self.shared.note("The video chip hangs")
+            return False
+        return True
+
+    async def _outlive(self, process: asyncio.subprocess.Process) -> None:
+        """Free the chip in case the program does end some day."""
+        await process.wait()
+        self.shared.encoder.release(self)
+        self.shared.note("The video chip is free again")
 
     def spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         """Run a task of this video; it is cancelled when that ends."""

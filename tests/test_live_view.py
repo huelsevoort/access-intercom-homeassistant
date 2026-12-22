@@ -1018,6 +1018,44 @@ async def test_a_broken_chip_never_costs_the_live_view(
         assert not shared.encoder.paused
 
 
+async def test_a_chip_that_hangs_costs_only_the_cards(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    notes: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A program that waits for the chip inside of the kernel cannot be killed."""
+    slot = shared.encoder = EncoderSlot(lambda: False, always=True)
+    slot.chip = True
+    first = view()
+    assert await first.start()
+    await until(chip_log.exists)
+    freed = asyncio.Event()
+    stop = ffmpeg.stop_process
+
+    async def hang(proc: asyncio.subprocess.Process, grace: float) -> None:
+        await freed.wait()
+        await stop(proc, grace)
+
+    monkeypatch.setattr(shared_video, "stop_process", hang)
+    monkeypatch.setattr(shared_video, "STUCK_S", 0.05)
+    await first.stop()
+    assert notes[-1] == "The video chip hangs"
+    # Nobody else may use it, so the next one gets the camera's own video.
+    second = view()
+    assert await second.start()
+    assert second.facts()["video"] == "copy"
+    await second.stop()
+    assert slot.active
+    owner = slot._owner
+    assert isinstance(owner, shared_video.SharedVideo)
+    assert owner._process is not None
+    await stop(owner._process)
+    await until(lambda: not slot.active)
+    assert notes[-1] == "The video chip is free again"
+
+
 async def test_devices_share_what_the_chip_makes(
     view: Open,
     shared: LiveShared,
