@@ -11,28 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
-import json
 import logging
 import socket
-from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any, Final, Self
 
 import pylibsrtp
 from pyhap.camera_talkback import is_allowed_sender, parse_rtp_packet
 
-from .ffmpeg import tlv_int
-from .night import Making
-
 _LOGGER = logging.getLogger(__name__)
 
-# A controller that was heard and is silent for this long is gone.
-IDLE_S: Final = 30.0
-# Some networks drop RTCP; such a live view ends at the latest after this.
-UNHEARD_S: Final = 3600.0
-CHECK_S: Final = 10.0
 MAX_PACKET: Final = 2048
 # Packets taken per wake-up, so a flood cannot hold the event loop.
 MAX_BURST: Final = 32
@@ -41,8 +29,6 @@ _REPORTS: Final = {200: 28, 201: 8}  # where their blocks start (RFC 3550)
 _REPORT_BLOCK: Final = 24
 _PICTURE_LOSS: Final = 206
 _VIDEO_CLOCK_KHZ: Final = 90
-# Reports of ``chip.py`` that are kept, one every 5 s.
-PACES: Final = 12
 
 
 class UdpListener:
@@ -214,59 +200,3 @@ class Reception:
             "worst_jitter_ms": self.worst_jitter_ms,
             "keyframe_requests": self.keyframe_requests,
         }
-
-
-@dataclass(slots=True)
-class LiveView:
-    """One running live view."""
-
-    source: str
-    config: dict[str, Any]
-    started: float
-    process: asyncio.subprocess.Process | None = None
-    restarts: int = 0
-    making: Making = Making.COPY
-    heard: float | None = None
-    rtcp: UdpListener | None = None
-    timer: asyncio.TimerHandle | None = field(default=None, repr=False)
-    channel: str = ""
-    reception: Reception | None = None
-    pace: deque[object] = field(default_factory=lambda: deque(maxlen=PACES))
-
-    def take_pace(self, report: str) -> None:
-        """Keep a report of ``chip.py``."""
-        with contextlib.suppress(ValueError):
-            self.pace.append(json.loads(report))
-
-    def facts(self) -> dict[str, object]:
-        """For the diagnostics: no address and no key."""
-        config = self.config
-        return {
-            "asked_for": f"{config.get('width')}x{config.get('height')}"
-            f"@{config.get('fps')}",
-            "asked_for_kbps": tlv_int(config.get("v_max_bitrate"), 0),
-            "channel": self.channel,
-            "video": str(self.making),
-            "restarts": self.restarts,
-            "received": self.reception.facts() if self.reception else None,
-            "chip": list(self.pace),
-        }
-
-    def silent_since(self, now: float) -> str | None:
-        """Why nobody watches any more, None while someone does."""
-        if self.heard is not None:
-            silent = now - self.heard
-            return f"no sign of it for {silent:.0f} s" if silent >= IDLE_S else None
-        if now - self.started >= UNHEARD_S:
-            return "it never reported back"
-        return None
-
-    def close(self) -> None:
-        """Release the port and the timer."""
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
-        if self.rtcp is not None:
-            with contextlib.suppress(OSError):
-                self.rtcp.close()
-            self.rtcp = None

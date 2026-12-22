@@ -40,8 +40,8 @@ class Making(StrEnum):
     CHIP = "chip"  # info cards drawn on the Pi's video chip
 
 
-class NightView:
-    """Decide which live view is encoded; shared by all doorbells."""
+class EncoderSlot:
+    """The one place for an encoded live view; shared by all doorbells."""
 
     def __init__(
         self,

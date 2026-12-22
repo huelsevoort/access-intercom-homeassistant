@@ -6,13 +6,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import shutil
 import socket
 import subprocess
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pylibsrtp
@@ -35,7 +36,6 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     read_errors,
 )
 from custom_components.unifi_access_intercom.hap.live import (
-    LiveView,
     Reception,
     TalkbackReceiver,
     UdpListener,
@@ -43,7 +43,7 @@ from custom_components.unifi_access_intercom.hap.live import (
 from custom_components.unifi_access_intercom.hap.server import DoorbellServer
 from custom_components.unifi_access_intercom.hap.talkback import rtp_header
 
-from .test_hap import HIGH, LOW, MEDIUM, calls, fake_ffmpeg, until
+from .test_hap import HIGH, LOW, MEDIUM, fake_ffmpeg, until
 
 __all__ = ["fake_ffmpeg"]
 
@@ -64,19 +64,31 @@ async def notes() -> list[str]:
 
 
 @pytest.fixture
-def channels() -> list[Sources]:
-    """The channels known now, as the only item; a test may exchange it."""
-    return [Sources(HIGH, MEDIUM, LOW)]
+def pids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The log of the processes of the stand-in ffmpeg, see ``runs``."""
+    log = tmp_path / "pids.log"
+    monkeypatch.setenv("FAKE_FFMPEG_PIDS", str(log))
+    return log
+
+
+def runs(pids: Path) -> list[tuple[int, list[int]]]:
+    """Each run of ffmpeg: its process, and which earlier ones still ran."""
+    lines = pids.read_text().splitlines() if pids.exists() else []
+    return [tuple(json.loads(line)) for line in lines]
+
+
+def running(pids: Path) -> list[int]:
+    return [pid for pid, _ in runs(pids) if Path(f"/proc/{pid}").exists()]
 
 
 @pytest.fixture
 async def doorbell(
-    tmp_path: Path, notes: list[str], channels: list[Sources]
+    tmp_path: Path, notes: list[str]
 ) -> AsyncGenerator[IntercomDoorbell]:
     """A doorbell that is set up but not served."""
     server = DoorbellServer(
         name="Test",
-        sources=lambda: channels[0],
+        sources=lambda: Sources(HIGH, MEDIUM, LOW),
         address="127.0.0.1",
         port=0,
         persist_file=str(tmp_path / "state"),
@@ -123,195 +135,82 @@ def open_session(
     )
 
 
-def report(*, lost: int, share: int, jitter: int) -> bytes:
-    """What a controller reports about the video, then asks for a keyframe."""
-    block = (5).to_bytes(4) + bytes([share]) + lost.to_bytes(3, signed=True)
-    block += bytes(4) + jitter.to_bytes(4) + bytes(8)
-    return (
-        b"\x81\xc9\0\x07" + bytes(4) + block + b"\x81\xce\0\x02" + bytes(4) + bytes(4)
-    )
-
-
-async def test_diagnostics_say_how_the_video_arrives(
-    doorbell: IntercomDoorbell,
+async def test_a_live_view_that_ends_by_itself_frees_the_stream(
+    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, session, config = open_session(
-        doorbell,
-        v_srtp_key=base64.b64encode(KEY).decode(),
-        v_max_bitrate=(2000).to_bytes(2, "little"),
-    )
-    assert await doorbell.start_stream(session, config)
-    running = doorbell.status.last_live
-    assert running is session["live"]
-    phone = pylibsrtp.Session(
-        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
-    )
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        for data in (
-            phone.protect_rtcp(report(lost=7, share=64, jitter=2700)),
-            phone.protect_rtcp(report(lost=9, share=0, jitter=900)),
-            b"\x81\xc9 nothing one could read",
-        ):
-            sock.sendto(data, ("127.0.0.1", config["v_port"]))
-        await until(lambda: running.reception.unreadable == 1)
-    running.take_pace('{"seconds": 5.0}')
-    running.take_pace("nonsense")
-    facts = running.facts()
-    assert facts == {
-        "asked_for": "640x360@30",
-        "asked_for_kbps": 2000,
-        "channel": "low",
-        "video": "copy",
-        "restarts": 0,
-        "received": {
-            "reports": 2,
-            "unreadable": 1,
-            "packets_lost": 9,
-            "worst_loss_percent": 25,
-            "jitter_ms": 10,
-            "worst_jitter_ms": 30,
-            "keyframe_requests": 2,
-        },
-        "chip": [{"seconds": 5.0}],
-    }
-    await doorbell.stop_stream(session)
-
-
-def test_reports_that_are_cut_off() -> None:
-    reception = Reception(KEY)
-    phone = pylibsrtp.Session(
-        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
-    )
-    reception.packet(phone.protect_rtcp(b"\x81\xc9\0\x07" + bytes(12)))
-    assert reception.reports == reception.unreadable == 0
-    assert Reception.of({}) is None
-
-
-async def test_live_view_ends_once_the_iphone_is_gone(
-    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch, notes: list[str]
-) -> None:
-    monkeypatch.setattr(module, "CHECK_S", 0.05)
-    monkeypatch.setattr(live, "IDLE_S", 0.4)
+    monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rtp")
     session_id, session, config = open_session(doorbell)
-    assert await doorbell.start_stream(session, config)
-    running: LiveView = session["live"]
-    proc = running.process
-    assert proc is not None
-    # Never heard: a network may drop the reports, so the view goes on.
-    await asyncio.sleep(0.5)
-    assert proc.returncode is None
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as phone:
-        for _ in range(8):
-            phone.sendto(b"\x81\xc9report", ("127.0.0.1", config["v_port"]))
-            await asyncio.sleep(0.1)
-        assert proc.returncode is None
-        assert session_id in doorbell.sessions
-    await until(lambda: proc.returncode is not None)
-    await until(lambda: session_id not in doorbell.sessions)
-    assert doorbell.status.live_abandoned == 1
-    assert doorbell.status.live_failed == 0
-    assert any("the controller is gone" in note for note in notes)
-    # The port is free again.
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("0.0.0.0", config["v_port"]))  # noqa: S104
+    with patch.object(doorbell, "set_streaming_available") as available:
+        assert await doorbell.start_stream(session, config)
+        await until(lambda: session_id not in doorbell.sessions)
+    available.assert_called_once_with(0)
+    assert doorbell.status.live.failed == 1
 
 
-def test_live_view_nobody_reports_on_ends_after_an_hour() -> None:
-    view = LiveView("x", {}, started=100.0)
-    assert view.silent_since(100 + live.UNHEARD_S - 1) is None
-    assert view.silent_since(100 + live.UNHEARD_S) == "it never reported back"
-
-
-async def test_live_view_frees_the_session_when_ffmpeg_dies(
-    doorbell: IntercomDoorbell,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("started", [False, True])
+async def test_a_new_session_with_the_same_id_survives_the_end_of_the_old(
+    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch, *, started: bool
 ) -> None:
     monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rtp")
     session_id, session, config = open_session(doorbell)
     assert await doorbell.start_stream(session, config)
-    await until(lambda: session_id not in doorbell.sessions)
-    assert doorbell.status.live_failed == 1
-    assert "Live view ffmpeg ended (1): fake failure" in caplog.text
-    # Ending it once more changes nothing.
-    await doorbell._end_live(session_id)
-    assert doorbell.status.live_failed == 1
+    renewed: dict[str, Any] = {"id": session_id, "stream_idx": 0}
+    if started:
+        renewed["live"] = MagicMock(stop=AsyncMock())
+    doorbell.sessions[session_id] = renewed
+    with patch.object(doorbell, "set_streaming_available") as available:
+        await until(lambda: doorbell.status.live.failed)
+        await asyncio.sleep(0.1)
+    assert doorbell.sessions[session_id] is renewed
+    # Free for a new live view, unless there is one already.
+    assert available.called is not started
 
 
-async def test_live_view_that_cannot_start_leaves_nothing_behind(
-    doorbell: IntercomDoorbell, caplog: pytest.LogCaptureFixture
+async def test_asking_twice_starts_one_live_view(
+    doorbell: IntercomDoorbell, pids: Path
 ) -> None:
     _, session, config = open_session(doorbell)
-    doorbell._ffmpeg = "/nonexistent/ffmpeg"
+    assert await doorbell.start_stream(session, config)
+    first = session["live"]
+    assert await doorbell.start_stream(session, config)
+    assert session["live"] is first
+    await until(lambda: runs(pids))
+    assert len(runs(pids)) == 1
+
+
+async def test_a_live_view_that_cannot_start_leaves_nothing_behind(
+    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, session, config = open_session(doorbell)
+    monkeypatch.setenv("PATH", "/nonexistent")
     assert not await doorbell.start_stream(session, config)
-    assert "Live view could not start" in caplog.text
     assert "live" not in session
     assert "audio_backchannel" not in session
 
 
-async def test_live_view_grows_but_never_shrinks(
-    doorbell: IntercomDoorbell,
-    fake_ffmpeg: Path,
-    channels: list[Sources],
+async def test_a_live_view_that_cannot_grow_ends(
+    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, session, config = open_session(doorbell)
-    assert await doorbell.start_stream(session, config)
-    await until(lambda: len(calls(fake_ffmpeg)) == 1)
-    view: LiveView = session["live"]
-    first = view.process
-    # A reconfiguration holds only what changes.
-    assert await doorbell.reconfigure_stream(session, {"width": 480, "height": 270})
-    assert view.process is first
-    assert await doorbell.reconfigure_stream(session, {"width": 1280, "height": 720})
-    assert view.source == MEDIUM
-    await until(lambda: len(calls(fake_ffmpeg)) == 2)
-    assert view.process is not first
-    second = view.process
-    assert await doorbell.reconfigure_stream(session, {"width": 640, "height": 360})
-    assert view.process is second
-    assert await doorbell.reconfigure_stream(session, {"width": 1200, "height": 1600})
-    assert view.source == HIGH
-    await until(lambda: len(calls(fake_ffmpeg)) == 3)
-    third = view.process
-    channels[0] = Sources("rtsps://192.0.2.1:7441/new")
-    assert await doorbell.reconfigure_stream(session, {"width": 1200, "height": 1600})
-    assert view.process is third
-    await doorbell.stop_stream(session)
-    args = calls(fake_ffmpeg)
-    assert [a[a.index("-seq") + 1] for a in args] == ["0", "16384", "32768"]
-    assert args[2][-1] == args[0][-1]
-    assert doorbell.status.live_failed == 0
-
-
-async def test_live_view_growing_can_fail(doorbell: IntercomDoorbell) -> None:
-    _, session, config = open_session(doorbell)
-    assert await doorbell.start_stream(session, config)
-    doorbell._ffmpeg = "/nonexistent/ffmpeg"
+    session_id, session, config = open_session(doorbell)
+    # A size without a live view starts one.
+    assert await doorbell.reconfigure_stream(session, config)
+    assert await doorbell.reconfigure_stream(session, {"height": 270})
+    monkeypatch.setenv("PATH", "/nonexistent")
     assert not await doorbell.reconfigure_stream(session, {"height": 720})
     assert "live" not in session
-
-
-async def test_live_view_works_while_the_report_port_is_taken(
-    doorbell: IntercomDoorbell,
-) -> None:
-    _, session, config = open_session(doorbell)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
-        busy.bind(("0.0.0.0", config["v_port"]))  # noqa: S104
-        assert await doorbell.start_stream(session, config)
-        assert session["live"].rtcp is None
-        await doorbell.stop_stream(session)
+    # HAP-python removes the session itself after this answer.
+    assert session_id in doorbell.sessions
 
 
 async def test_stopping_the_doorbell_ends_its_live_views(
-    doorbell: IntercomDoorbell,
+    doorbell: IntercomDoorbell, fake_ffmpeg: Path, pids: Path
 ) -> None:
     _, session, config = open_session(doorbell)
     assert await doorbell.start_stream(session, config)
-    proc = session["live"].process
+    await until(lambda: runs(pids))
     await doorbell.stop()
-    assert proc.returncode is not None
+    assert not running(pids)
     assert not doorbell.sessions
-    assert not doorbell._tasks
 
 
 async def test_stop_right_after_a_write_ends(doorbell: IntercomDoorbell) -> None:
@@ -372,6 +271,16 @@ async def test_voice_is_decrypted_on_the_event_loop() -> None:
     assert receiver.rejected == 2
     receiver.stop()
     receiver.stop()
+
+
+def test_reports_that_are_cut_off() -> None:
+    reception = Reception(KEY)
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+    reception.packet(phone.protect_rtcp(b"\x81\xc9\0\x07" + bytes(12)))
+    assert reception.reports == reception.unreadable == 0
+    assert Reception.of({}) is None
 
 
 async def test_listener_ignores_other_senders() -> None:

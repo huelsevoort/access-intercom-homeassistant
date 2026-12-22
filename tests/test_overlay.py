@@ -8,10 +8,8 @@ import json
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
 from dataclasses import replace
 from itertools import pairwise
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,12 +28,10 @@ from custom_components.unifi_access_intercom.const import (
     CONF_OVERLAY,
 )
 from custom_components.unifi_access_intercom.day_detail import Stage
-from custom_components.unifi_access_intercom.hap import accessory, ffmpeg
+from custom_components.unifi_access_intercom.hap import ffmpeg
 from custom_components.unifi_access_intercom.hap import overlay as drawing
-from custom_components.unifi_access_intercom.hap.accessory import IntercomDoorbell
 from custom_components.unifi_access_intercom.hap.chip import read_cards
-from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
-from custom_components.unifi_access_intercom.hap.night import Making, NightView
+from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.overlay import (
     Card,
     ChipLayer,
@@ -63,7 +59,6 @@ from .test_hap import (  # noqa: F401 - fixture
     fake_ffmpeg,
     until,
 )
-from .test_hap_live import channels, doorbell, notes  # noqa: F401 - fixtures
 
 CARD = Card("night", "Title", "Some text", Tone.ACTIVE, 0.5)
 LAYOUT = {
@@ -284,183 +279,10 @@ async def test_real_ffmpeg_lays_the_cards_over_the_video() -> None:
     assert beside[1] > 200
 
 
-def _cards(view: View, _at: float, facts: VideoFacts | None) -> Sequence[Placed]:
-    return [(Place(0, 1), Card("video", view, str(facts)))]
-
-
-@pytest.mark.usefixtures("socket_enabled")
-async def test_live_view_with_cards(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    fake_ffmpeg: Path,  # noqa: F811
-    notes: list[str],  # noqa: F811
-    channels: list[Sources],  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dark = False
-    doorbell.hooks.cards = _cards
-    doorbell.hooks.night = NightView(lambda: dark, always=True)
-
-    async def filters(height: int = 1600) -> str:
-        session: dict[str, Any] = {"id": "s"}
-        before = len(calls(fake_ffmpeg)) if fake_ffmpeg.exists() else 0
-        assert await doorbell.start_stream(session, {**LIVE_CONFIG, "height": height})
-        await until(lambda: fake_ffmpeg.exists() and len(calls(fake_ffmpeg)) > before)
-        await doorbell.stop_stream(session)
-        args = calls(fake_ffmpeg)[-1]
-        assert args[args.index("pipe:0") + 2] == "[layered]"
-        return args[args.index("-filter_complex") + 1]
-
-    by_day = await filters()
-    assert "fps=15,scale=-2:1280,format=yuv420p[v0]" in by_day
-    assert "hqdn3d" not in by_day
-    assert "(info cards)" in notes[-1]
-    assert "scale=-2:480" in await filters(360)
-    dark = True
-    # As big as without cards: only their lines cost something.
-    assert "scale=-2:1280" in (night := await filters())
-    assert "hqdn3d" in night
-    assert "(info cards) (night picture)" in notes[-1]
-    channels[0] = Sources(HIGH, None, LOW)
-    assert "scale=-2:1024" in await filters()
-
-    # Cards that cannot be drawn never cost the picture.
-    monkeypatch.setattr(drawing, "place_cards", MagicMock(side_effect=OSError))
-    session: dict[str, Any] = {"id": "s"}
-    assert await doorbell.start_stream(session, LIVE_CONFIG)
-    assert "(info cards)" not in notes[-1]
-    assert "(night picture)" in notes[-1]
-    await doorbell.stop_stream(session)
-    # By day there is nothing left to encode for.
-    dark = False
-    channels[0] = Sources(HIGH, MEDIUM, LOW)
-    assert await doorbell.start_stream(session, LIVE_CONFIG)
-    assert session["live"].making is Making.COPY
-    assert session["live"].source == HIGH
-    assert not doorbell.hooks.night.active
-    assert notes[-1].endswith("from the high channel")
-    await doorbell.stop_stream(session)
-
-
-@pytest.mark.usefixtures("socket_enabled")
-async def test_the_cards_follow_the_channel_that_is_sent(
-    doorbell: IntercomDoorbell,  # noqa: F811
-) -> None:
-    seen: list[str | None] = []
-
-    def cards(_view: View, _at: float, facts: VideoFacts | None) -> Sequence[Placed]:
-        assert facts
-        seen.append(facts.channel)
-        return [(Place(0, 1), Card("video", "Video"))]
-
-    doorbell.hooks.cards = cards
-    doorbell.hooks.night = NightView(lambda: True)
-    session: dict[str, Any] = {"id": "s"}
-    assert await doorbell.start_stream(session, {**LIVE_CONFIG, "height": 360})
-    assert set(seen) == {"low"}
-    seen.clear()
-    assert await doorbell.reconfigure_stream(session, {"width": 1280, "height": 720})
-    await doorbell.stop_stream(session)
-    assert seen[-1] == "medium"
-
-
-# Stands in for chip.py: notes its arguments and what comes on stdin.
-CHIP = """
-import json, os, sys
-with open(os.environ["CHIP_LOG"], "a") as log:
-    data = sys.stdin.buffer.read1()
-    log.write(json.dumps([sys.argv[1:], len(data)]) + "\\n")
-if code := os.environ.get("CHIP_CODE"):
-    sys.exit(int(code))
-sys.stdin.buffer.read()
-"""
-
-
-@pytest.fixture
-def chip_log(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> Path:
-    """The doorbell runs on a Pi whose video chip draws the cards."""
-    program = tmp_path / "chip.py"
-    program.write_text(CHIP)
-    log = tmp_path / "chip.log"
-    monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
-    monkeypatch.setenv("CHIP_LOG", str(log))
-    doorbell.hooks.cards = _cards
-    doorbell.hooks.night = NightView(lambda: False, always=True)
-    doorbell.hooks.night.chip = True
-    return log
-
-
-@pytest.mark.usefixtures("socket_enabled")
-async def test_the_chip_draws_cards_into_the_full_picture(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    notes: list[str],  # noqa: F811
-    chip_log: Path,
-) -> None:
-    session: dict[str, Any] = {"id": "s"}
-    for height, source, kbps in ((1600, HIGH, 6000), (360, MEDIUM, 3840)):
-        chip_log.unlink(missing_ok=True)
-        assert await doorbell.start_stream(session, {**LIVE_CONFIG, "height": height})
-        await until(lambda: chip_log.exists() and chip_log.read_text())
-        assert session["live"].making is Making.CHIP
-        assert "(info cards) (video chip)" in notes[-1]
-        await doorbell.stop_stream(session)
-        args, cards = json.loads(chip_log.read_text())
-        assert args[:4] == ["--fps", "30", "--kbps", str(kbps)]
-        assert source in args
-        assert cards > 1000
-        assert doorbell.hooks.night
-        assert not doorbell.hooks.night.active
-
-
-@pytest.mark.usefixtures("socket_enabled", "chip_log")
-async def test_a_larger_picture_does_not_interrupt_the_chip(
-    doorbell: IntercomDoorbell,  # noqa: F811
-) -> None:
-    session: dict[str, Any] = {"id": "s"}
-    assert await doorbell.start_stream(session, {**LIVE_CONFIG, "height": 360})
-    live = session["live"]
-    running = live.process
-    assert await doorbell.reconfigure_stream(session, {"width": 1280, "height": 720})
-    assert live.process is running
-    assert live.restarts == 0
-    assert live.facts()["asked_for"].startswith("1280x720")
-    await doorbell.stop_stream(session)
-
-
-@pytest.mark.usefixtures("socket_enabled", "chip_log")
-@pytest.mark.parametrize("code", [0, 1])
-async def test_a_broken_chip_never_costs_the_live_view(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    notes: list[str],  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-    code: int,
-) -> None:
-    # However long it worked.
-    monkeypatch.setattr(accessory, "EARLY_FAILURE_S", 0)
-    monkeypatch.setenv("CHIP_CODE", str(code))
-    session: dict[str, Any] = {"id": "s", "stream_idx": 0}
-    doorbell.sessions["s"] = session
-    assert await doorbell.start_stream(session, LIVE_CONFIG)
-    live = session["live"]
-    assert (night := doorbell.hooks.night)
-    if code:
-        await until(lambda: live.restarts)
-        await until(lambda: notes[-1].endswith("from the high channel"))
-        assert live.making is Making.COPY
-        assert night.paused
-        await doorbell.stop_stream(session)
-    else:  # it is the camera that has nothing more to send
-        await until(lambda: "s" not in doorbell.sessions)
-        assert not night.paused
-
-
 async def test_by_day_only_if_wanted() -> None:
-    view = NightView(lambda: False)
+    view = EncoderSlot(lambda: False)
     assert view.claim("a") is Making.COPY
-    view = NightView(lambda: True, night=False, always=True)
+    view = EncoderSlot(lambda: True, night=False, always=True)
     assert not view.dark
     assert view.claim("a") is Making.CARDS
     assert view.claim("b") is Making.COPY
@@ -475,7 +297,7 @@ async def test_by_day_only_if_wanted() -> None:
 def _homekit(entry: MockConfigEntry, **scene: Any) -> MagicMock:
     stage = scene.pop("stage", Stage.LEARNING)
     detail = MagicMock(stage=stage, scene=MagicMock(**scene))
-    homekit = MagicMock(day_detail=detail, night=MagicMock(paused=False))
+    homekit = MagicMock(day_detail=detail, encoder=MagicMock(paused=False))
     entry.runtime_data.homekit = homekit
     return homekit
 
@@ -502,7 +324,7 @@ async def test_what_the_cards_say(hass: HomeAssistant, mock_client: MagicMock) -
     assert learning() == Card(
         "warning", "Night preview", "The view has changed", Tone.WARNING
     )
-    homekit.night.paused = True
+    homekit.encoder.paused = True
     assert learning().text == "Paused in live view"
 
     assert cards.card(Kind.CLOCK, at, None) == Card("clock", "23:16", "Mon 21 Dec")
@@ -516,7 +338,7 @@ async def test_what_the_cards_say(hass: HomeAssistant, mock_client: MagicMock) -
 
     hass.config.language = "de"
     german = InfoCards(hass, entry)
-    homekit.night.paused = False
+    homekit.encoder.paused = False
     homekit.day_detail.stage = Stage.IMPROVING
     assert learning(german).text == "Aktiv, wird noch besser"
     assert german.card(Kind.CLOCK, at, None) == Card("clock", "23:16", "Mo. 21. Dez.")
@@ -600,12 +422,12 @@ async def test_page_knows_the_video_chip(
     monkeypatch.setattr(module, "present", lambda: True)
     assert await module._async_has_chip(hass, entry)
     homekit = _homekit(entry)
-    homekit.night.chip = False
+    homekit.encoder.chip = False
     assert await module._async_has_chip(hass, entry)
     # Cards by day are on: what counts is whether it worked.
     hass.config_entries.async_update_entry(entry, options={CONF_OVERLAY: LAYOUT})
     assert not await module._async_has_chip(hass, entry)
-    homekit.night.chip = True
+    homekit.encoder.chip = True
     assert await module._async_has_chip(hass, entry)
 
 

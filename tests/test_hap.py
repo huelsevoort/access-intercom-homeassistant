@@ -20,14 +20,15 @@ from typing import Any
 import pytest
 
 from custom_components.unifi_access_intercom.hap import (
+    encoder_slot,
     ffmpeg,
     motion,
     prebuffer,
     pull,
     talkback,
 )
-from custom_components.unifi_access_intercom.hap import night as night_module
 from custom_components.unifi_access_intercom.hap import recorder as recorder_module
+from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.ffmpeg import (
     NIGHT_LOOK,
     Sources,
@@ -45,7 +46,6 @@ from custom_components.unifi_access_intercom.hap.motion import (
     MotionDetector,
     area_for_sensitivity,
 )
-from custom_components.unifi_access_intercom.hap.night import Making, NightView
 from custom_components.unifi_access_intercom.hap.prebuffer import (
     LostSyncError,
     TsPrebuffer,
@@ -870,10 +870,10 @@ def test_night_look_brightens_shadows_and_keeps_black() -> None:
     assert luma(235) >= 233
 
 
-async def test_night_view_serves_one_view_and_pauses_after_a_failure() -> None:
+async def test_encoder_slot_serves_one_view_and_pauses_after_a_failure() -> None:
     clock = Clock()
     dark = True
-    night = NightView(lambda: dark, clock=clock)
+    night = EncoderSlot(lambda: dark, clock=clock)
     assert night.claim("a") is Making.NIGHT
     assert night.claim("b") is Making.COPY
     night.release("b")
@@ -890,16 +890,16 @@ async def test_night_view_serves_one_view_and_pauses_after_a_failure() -> None:
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
-async def test_night_view_probes_the_video_chip(
+async def test_encoder_slot_probes_the_video_chip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    night = NightView(lambda: True)
+    night = EncoderSlot(lambda: True)
     await night.probe()
     assert not night.hardware
     monkeypatch.setenv("FAKE_FFMPEG_V4L2", "1")
     await night.probe()
     assert night.hardware
-    missing = NightView(lambda: True, ffmpeg="/nonexistent/ffmpeg")
+    missing = EncoderSlot(lambda: True, ffmpeg="/nonexistent/ffmpeg")
     await missing.probe()
     assert not missing.hardware
 
@@ -912,10 +912,10 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
     monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
     program.write_text("raise SystemExit(0)")
     dark = True
-    night = NightView(lambda: dark)
+    night = EncoderSlot(lambda: dark)
     await night.probe()
     assert not night.chip
-    both = NightView(lambda: dark, always=True)
+    both = EncoderSlot(lambda: dark, always=True)
     await both.probe()
     assert both.chip
     dark = False
@@ -933,12 +933,12 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
-async def test_night_view_probe_gives_up_on_a_stuck_encoder(
+async def test_encoder_slot_probe_gives_up_on_a_stuck_encoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(night_module, "PROBE_TIMEOUT", 0.05)
-    monkeypatch.setattr(night_module, "encoder_probe_args", lambda: ["-f", "rtp"])
-    night = NightView(lambda: True)
+    monkeypatch.setattr(encoder_slot, "PROBE_TIMEOUT", 0.05)
+    monkeypatch.setattr(encoder_slot, "encoder_probe_args", lambda: ["-f", "rtp"])
+    night = EncoderSlot(lambda: True)
     await night.probe()
     assert not night.hardware
 
