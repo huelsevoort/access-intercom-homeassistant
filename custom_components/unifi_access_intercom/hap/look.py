@@ -8,6 +8,7 @@ like. ``best`` finds good values for a picture by itself.
 from __future__ import annotations
 
 import io
+import json
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
@@ -17,6 +18,9 @@ import numpy as np
 from PIL import Image
 
 LIMIT: Final = 100
+# Black of a video with limited range, and how many steps up to white.
+BLACK: Final = 16
+LEVELS: Final = 219
 # These only go up from "leave it alone".
 ONE_SIDED: Final = frozenset({"sharpness", "denoise"})
 
@@ -81,6 +85,37 @@ class Look:
             f"(st(0,pow(clip({value},0,1),{exponent:.4f}));"
             f"st(0,ld(0)+{lift:.4f}*ld(0)*pow(1-ld(0),4));"
             f"ld(0)+{contrast:.4f}*(2*ld(0)-1)*ld(0)*(1-ld(0)))"
+        )
+
+    def tone_for_chip(self) -> str | None:
+        """Return the tone for ``chip.py``, None if it has nothing to do.
+
+        The chip has one curve for brightness and colours (see ``Toner``). So
+        the colours start where the curve gives the middle back, and are drawn
+        out so that they end up as near as possible to where they should.
+        """
+        if not (self.brightness or self.shadows or self.contrast or self.saturation):
+            return None
+        at = np.minimum(np.arange(33) * 2048, 0xFFFF) / 0xFFFF * 255
+        curve = [
+            v
+            if v <= BLACK
+            else BLACK + LEVELS * self.tone(min(1, (v - BLACK) / LEVELS))
+            for v in at.tolist()
+        ]
+        middle = float(np.interp(128, curve, at))
+        away = np.arange(-40, 41)
+        # Most colours are pale: those count more.
+        weight = np.exp(-((away / 20) ** 2))
+        gains = np.arange(0, 6, 0.01)
+        got = np.interp(middle + gains[:, None] * away, at, curve)
+        wrong = ((got - 128 - self.colour * away) ** 2 * weight).sum(axis=1)
+        return json.dumps(
+            {
+                "curve": [round(v / 255 * 0xFFFF) for v in curve],
+                "gain": round(float(gains[wrong.argmin()]), 2),
+                "middle": round(middle, 2),
+            }
         )
 
     @property

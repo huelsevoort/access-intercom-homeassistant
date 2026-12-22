@@ -254,12 +254,18 @@ class LiveView:
     async def _command(self) -> tuple[list[str], LiveLayer | None]:
         """Program and arguments, and the info cards."""
         height, layer = 0, None
+        shared = self._shared
+        look = shared.look()
+        if self._making is Making.CHIP and not shared.encoder.tones:
+            look = NEUTRAL
         if self._making is not Making.COPY:
             height, layer = await self._cards()
-            if layer is None and self._making is not Making.NIGHT:
+            needed = self._making is Making.NIGHT or (
+                self._making is Making.CHIP and look.tone_for_chip() is not None
+            )
+            if layer is None and not needed:
                 # Without cards there is no reason to encode by day.
                 self._copy_instead()
-        shared = self._shared
         gain_db = shared.gain_db()
         if self._making is Making.CHIP:
             command = chip_command(
@@ -269,6 +275,7 @@ class LiveView:
                 gain_db=gain_db,
                 restarts=self._restarts,
                 ffmpeg=shared.ffmpeg,
+                look=look,
             )
             return command, layer
         video = None
@@ -281,7 +288,7 @@ class LiveView:
                 and self._source != shared.sources().low,
                 night=self._making is Making.NIGHT,
                 bands=layer.bands if layer else (),
-                look=shared.look(),
+                look=look,
             )
         args = live_args(
             self._source,
@@ -323,10 +330,12 @@ class LiveView:
     async def _start_ffmpeg(self) -> bool:
         try:
             command, layer = await self._command()
+            # The chip is also asked for keyframes there.
+            talks = layer is not None or self._making is Making.CHIP
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=(
-                    asyncio.subprocess.PIPE if layer else asyncio.subprocess.DEVNULL
+                    asyncio.subprocess.PIPE if talks else asyncio.subprocess.DEVNULL
                 ),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,

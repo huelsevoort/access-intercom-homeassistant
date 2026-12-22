@@ -664,6 +664,45 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     assert cards > 1000
 
 
+# Without cards nothing comes on stdin at first.
+ARGS = """
+import json, os, sys
+with open(os.environ["CHIP_LOG"], "a") as log:
+    log.write(json.dumps([sys.argv[1:]]))
+sys.stdin.buffer.read()
+"""
+
+
+async def test_the_chip_gives_the_video_its_look(
+    view: Open, shared: LiveShared, notes: list[str], chip_log: Path
+) -> None:
+    chip_log.with_name("chip.py").write_text(ARGS)
+
+    async def args() -> list[str]:
+        chip_log.unlink(missing_ok=True)
+        shown = view()
+        assert await shown.start()
+        await until(lambda: chip_log.exists() and chip_log.read_text())
+        await shown.stop()
+        used: list[str] = json.loads(chip_log.read_text())[0]
+        return used
+
+    shared.look = lambda: Look(brightness=30)
+    # The chip was tried and cannot do it: cards only.
+    assert "--tone" not in await args()
+    shared.encoder.tones = True
+    assert "--tone" in await args()
+    # The look alone is reason enough, unless it changes nothing.
+    shared.cards = lambda _view, _at, _facts: []
+    assert "--tone" in await args()
+    assert "(info cards)" not in notes[-1]
+    assert "(video chip)" in notes[-1]
+    shared.look = lambda: Look(sharpness=30)
+    shown = view()
+    assert await shown.start()
+    assert shown.facts()["video"] == "copy"
+
+
 @pytest.mark.usefixtures("chip_log")
 async def test_a_larger_picture_does_not_interrupt_the_chip(
     view: Open, pids: Path

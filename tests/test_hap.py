@@ -965,6 +965,29 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
+async def test_the_chip_can_be_there_for_the_look_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = tmp_path / "chip.py"
+    monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
+    program.write_text("raise SystemExit(0)")
+    slot = EncoderSlot(lambda: True, night=False, look=True)
+    assert slot.claim("a") is Making.COPY
+    await slot.probe()
+    assert slot.tones
+    assert slot.claim("a") is Making.CHIP
+    # A chip that cannot do it still draws cards.
+    program.write_text("import sys; raise SystemExit('--tone' in sys.argv)")
+    slot = EncoderSlot(lambda: False, look=True)
+    await slot.probe()
+    assert slot.claim("a") is Making.COPY
+    slot = EncoderSlot(lambda: False, look=True, always=True)
+    await slot.probe()
+    assert (slot.chip, slot.tones) == (True, False)
+    assert slot.claim("a") is Making.CHIP
+
+
+@pytest.mark.usefixtures("fake_ffmpeg")
 async def test_encoder_slot_probe_gives_up_on_a_stuck_encoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

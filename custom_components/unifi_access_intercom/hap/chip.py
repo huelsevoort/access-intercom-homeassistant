@@ -1,11 +1,13 @@
-"""Info cards in the live view, on the video chip of a Raspberry Pi.
+"""Info cards and the owner's look in the live view, on a Raspberry Pi's chip.
 
-To show a card, the video has to be decoded and encoded again. On the
-processor that takes more than a core of a Raspberry Pi 4. Its video chip does
-both, and here the pictures never leave the chip's memory: this program tells
-the chip what to do and writes just the pixels of the cards::
+For either, the video has to be decoded and encoded again. On the processor
+that takes more than a core of a Raspberry Pi 4. Its video chip does both, and
+here the pictures never leave the chip's memory: this program tells the chip
+what to do and writes just the pixels of the cards::
 
-    ffmpeg (camera) -> decoder -> cards -> encoder -> ffmpeg (HomeKit)
+    ffmpeg (camera) -> decoder -> (tone) -> cards -> encoder -> ffmpeg (HomeKit)
+
+The tone is work for the chip's picture processor, see ``Toner``.
 
 It runs as a process of its own (``python -I chip.py``), so it can neither
 hold up nor crash Home Assistant, and imports nothing of the integration. The
@@ -45,6 +47,8 @@ type Values = NDArray[np.floating]
 DEVICES: Final = Path("/sys/class/video4linux")
 DECODER: Final = "bcm2835-codec-decode"
 ENCODER: Final = "bcm2835-codec-encode"
+TONER_IN: Final = "bcm2835-isp-output0"
+TONER_OUT: Final = "bcm2835-isp-capture0"
 
 # Pictures the camera may be ahead of the chip before this counts as failed.
 MAX_WAITING: Final = 60
@@ -58,6 +62,8 @@ BLEND_EVERY: Final = 15
 # Compressed pictures: room for the largest keyframe, and how many at a time.
 CODED_SIZE: Final = 1 << 20
 CODED_BUFFERS: Final = 6
+# Pictures with their new tone, until the encoder is done with them.
+TONED_BUFFERS: Final = 6
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
@@ -402,6 +408,9 @@ def _tag(ms: int, head: bytes, body: bytes | memoryview) -> list[bytes | memoryv
 # CAPTURE queue; the encoder takes and gives them the other way round.
 CAPTURE: Final = 9
 OUTPUT: Final = 10
+# The picture processor has the older kind of queues, one device for each.
+FLAT_CAPTURE: Final = 1
+FLAT_OUTPUT: Final = 2
 MMAP: Final = 1
 DMABUF: Final = 4
 H264: Final = int.from_bytes(b"H264", "little")
@@ -409,6 +418,7 @@ YU12: Final = int.from_bytes(b"YU12", "little")
 KEYFRAME: Final = 0x8
 BROKEN: Final = 0x40
 SOURCE_CHANGE: Final = 5
+REC709: Final = 3
 # The encoder wants lines of a multiple of this many bytes.
 LINE_ALIGN: Final = 64
 
@@ -422,6 +432,9 @@ LEVEL_4: Final = 11
 PROFILE: Final = _CONTROL + 363
 HIGH: Final = 4
 MIN_PICTURES: Final = 0x980927
+_TONER_CONTROL: Final = 0x980900 + 0x10E0
+MATRIX: Final = _TONER_CONTROL + 1
+CURVE: Final = _TONER_CONTROL + 5
 
 
 class PlaneFormat(ctypes.Structure):
@@ -448,6 +461,23 @@ class Format(ctypes.Structure):
         ("planes", PlaneFormat * 8),
         ("num_planes", ctypes.c_uint8),
         ("reserved", ctypes.c_uint8 * 19),
+    )
+
+
+class FlatFormat(ctypes.Structure):
+    """``v4l2_format`` with ``v4l2_pix_format``."""
+
+    _fields_ = (
+        ("queue", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("fourcc", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("line", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("colorspace", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint8 * 172),
     )
 
 
@@ -495,6 +525,15 @@ class Buffer(ctypes.Structure):
     )
 
 
+class FlatBuffer(ctypes.Structure):
+    """``v4l2_buffer`` of a queue without planes: it has their fields itself."""
+
+    _fields_ = tuple(
+        ("place", ctypes.c_uint64) if name == "planes" else (name, kind)
+        for name, kind in Buffer._fields_
+    )
+
+
 class Export(ctypes.Structure):
     """``v4l2_exportbuffer``."""
 
@@ -525,6 +564,32 @@ class Control(ctypes.Structure):
     """``v4l2_control``."""
 
     _fields_ = (("id", ctypes.c_uint32), ("value", ctypes.c_int32))
+
+
+class LongControl(ctypes.Structure):
+    """``v4l2_ext_control`` with a value that is a structure."""
+
+    _layout_ = "ms"
+    _pack_ = 1
+    _fields_ = (
+        ("id", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("value", ctypes.c_uint64),
+    )
+
+
+class LongControls(ctypes.Structure):
+    """``v4l2_ext_controls``."""
+
+    _fields_ = (
+        ("which", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+        ("error", ctypes.c_uint32),
+        ("fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32),
+        ("controls", ctypes.POINTER(LongControl)),
+    )
 
 
 class Selection(ctypes.Structure):
@@ -579,6 +644,7 @@ STREAM_OFF: Final = _iowr(19, ctypes.c_int, 1)
 SET_RATE: Final = _iowr(22, Rate)
 GET_CONTROL: Final = _iowr(27, Control)
 SET_CONTROL: Final = _iowr(28, Control)
+SET_LONG_CONTROLS: Final = _iowr(72, LongControls)
 TAKE_EVENT: Final = _iowr(89, Event, 2)
 SUBSCRIBE: Final = _iowr(90, Subscription, 1)
 GET_SELECTION: Final = _iowr(94, Selection)
@@ -598,7 +664,7 @@ class Queue:
     """One side of a decoder or encoder: buffers go in and come back."""
 
     def __init__(self, fd: int, kind: int, memory: int = MMAP) -> None:
-        """``kind`` is ``CAPTURE`` or ``OUTPUT``."""
+        """``kind`` is ``CAPTURE`` or ``OUTPUT``, or the flat one of either."""
         self._fd = fd
         self._kind = kind
         self._memory = memory
@@ -606,10 +672,15 @@ class Queue:
         self.queued = 0
         self.maps: list[memoryview] = []
         # One for all calls: they are many, and the chip copies it.
-        self._plane = BufferPlane()
-        self._buffer = Buffer(
-            queue=kind, memory=memory, planes=ctypes.pointer(self._plane), length=1
-        )
+        self._plane: BufferPlane | FlatBuffer
+        self._buffer: Buffer | FlatBuffer
+        if kind in (FLAT_CAPTURE, FLAT_OUTPUT):
+            self._plane = self._buffer = FlatBuffer(queue=kind, memory=memory)
+        else:
+            self._plane = plane = BufferPlane()
+            self._buffer = Buffer(
+                queue=kind, memory=memory, planes=ctypes.pointer(plane), length=1
+            )
 
     def format(self) -> Format:
         """Return the current format."""
@@ -635,6 +706,18 @@ class Queue:
         fmt.planes[0].size = size
         fcntl.ioctl(self._fd, SET_FORMAT, fmt)
         return fmt
+
+    def set_flat_format(self, width: int, height: int, line: int) -> int:
+        """Ask for pictures of this size; return how many bytes they have."""
+        fmt = FlatFormat(
+            queue=self._kind, width=width, height=height, fourcc=YU12, line=line
+        )
+        fmt.field, fmt.colorspace = 1, REC709
+        fcntl.ioctl(self._fd, SET_FORMAT, fmt)
+        if (fmt.fourcc, fmt.width, fmt.height, fmt.line) != (YU12, width, height, line):
+            msg = f"the picture processor does not take {width}x{height}"
+            raise ChipError(msg)
+        return int(fmt.size)
 
     def allocate(self, count: int) -> None:
         """Get buffers and map them, unless they are another queue's."""
@@ -695,6 +778,121 @@ def present() -> bool:
     return None not in (find_device(DECODER), find_device(ENCODER))
 
 
+def can_tone() -> bool:
+    """Say whether this machine has all a live view needs to get a look."""
+    toner = find_device(TONER_IN), find_device(TONER_OUT)
+    return present() and None not in toner
+
+
+class Tone(NamedTuple):
+    """What the picture processor does to a picture (``Look.tone_for_chip``)."""
+
+    # What becomes of 0, 2048, 4096, ... 65535.
+    curve: list[int]
+    # Before that: how much wider the colours get, and where their middle goes.
+    gain: float
+    middle: float
+
+
+class Toner:
+    """The chip's picture processor, between decoder and encoder.
+
+    It is made for a camera's raw picture. Given a finished one it treats
+    brightness and the two colours as if they were red, green and blue: first
+    comes a matrix, then one curve for all three. The curve is meant for the
+    brightness, so the matrix moves the colours to where it leaves grey grey.
+    Measured on a Pi 4: 6 ms per picture of the full size, hardly any work for
+    the processor, and it knows neither sharpening nor denoising here.
+    """
+
+    # The matrix works in steps of 1/8, its offsets in 1/32 of a brightness.
+    # It rounds down, so half a brightness is added.
+    _UNIT: Final = 8
+    _STEPS: Final = 32
+    _FRACTION: Final = 1 << 16
+
+    def __init__(self, tone: Tone) -> None:
+        """Open the device; ChipError if there is none."""
+        paths = find_device(TONER_IN), find_device(TONER_OUT)
+        if None in paths:
+            msg = "no picture processor"
+            raise ChipError(msg)
+        self._in, self.fd = (
+            os.open(str(path), os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+            for path in paths
+        )
+        self._tone = tone
+        self._raw = Queue(self._in, FLAT_OUTPUT, DMABUF)
+        self._toned = Queue(self.fd, FLAT_CAPTURE)
+        self._size = 0
+        # When to show the pictures inside; they come out in this order.
+        self._times: deque[int] = deque()
+
+    @property
+    def busy(self) -> bool:
+        """Whether a picture may come out."""
+        return bool(self._toned.queued)
+
+    def set_up(
+        self, width: int, height: int, line: int, count: int
+    ) -> tuple[list[memoryview], list[int]]:
+        """Get ready for ``count`` pictures; return the memory of the results."""
+        self._size = self._raw.set_flat_format(width, height, line)
+        self._toned.set_flat_format(width, height, line)
+        # They would stay from the last time, so always both.
+        self._control(MATRIX, self._matrix())
+        self._control(CURVE, self._curve())
+        self._raw.allocate(count)
+        self._toned.allocate(TONED_BUFFERS)
+        shared = [self._toned.export(index) for index in range(self._toned.count)]
+        for index in range(self._toned.count):
+            self._toned.put(index)
+        self._toned.start()
+        self._raw.start()
+        return self._toned.maps, shared
+
+    def _matrix(self) -> bytes:
+        gain, middle = self._tone.gain, self._tone.middle
+        out = struct.pack("=I", 1)
+        for row, factor in enumerate((1.0, gain, gain)):
+            for column in range(3):
+                share = factor / self._UNIT if row == column else 0
+                out += struct.pack("=iI", round(share * self._FRACTION), self._FRACTION)
+        shift = round((middle - 128 * gain + 0.5) * self._STEPS)
+        return out + struct.pack("=3i", self._STEPS // 2, shift, shift)
+
+    def _curve(self) -> bytes:
+        curve = self._tone.curve
+        at = [min(0xFFFF, index * 2048) for index in range(len(curve))]
+        return struct.pack("=I33H33H", 1, *at, *curve)
+
+    def _control(self, number: int, value: bytes) -> None:
+        memory = ctypes.create_string_buffer(value, len(value))
+        control = LongControl(number, len(value), 0, ctypes.addressof(memory))
+        controls = LongControls(count=1, controls=ctypes.pointer(control))
+        fcntl.ioctl(self._in, SET_LONG_CONTROLS, controls)
+
+    def put(self, index: int, ms: int, dmabuf: int, size: int) -> None:
+        """Hand over a picture of the decoder."""
+        self._raw.put(index, self._size, ms, dmabuf=dmabuf, size=size)
+        self._times.append(ms)
+
+    def take(self) -> tuple[int, int] | None:
+        """Return buffer and time of a finished picture."""
+        if (done := self._toned.take()) is None:
+            return None
+        return done.buffer, self._times.popleft()
+
+    def used(self) -> Iterator[int]:
+        """Yield the decoder's buffers that are free again."""
+        while old := self._raw.take():
+            yield old.buffer
+
+    def free(self, index: int) -> None:
+        """Take back the memory of a result."""
+        self._toned.put(index)
+
+
 class ChipError(Exception):
     """The chip does not do what it should."""
 
@@ -702,8 +900,17 @@ class ChipError(Exception):
 class Chip:
     """Decoder and encoder, with the painter between them."""
 
-    def __init__(self, decoder: str, encoder: str, *, fps: int, kbps: int) -> None:
+    def __init__(
+        self,
+        decoder: str,
+        encoder: str,
+        *,
+        fps: int,
+        kbps: int,
+        tone: Tone | None = None,
+    ) -> None:
         """Get ready for coded pictures; the rest waits for their size."""
+        self._toner = Toner(tone) if tone else None
         self._fps = fps
         self._kbps = kbps
         self._decoder = os.open(decoder, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -713,6 +920,8 @@ class Chip:
         self._size = (0, 0)
         self._planes: list[tuple[Plane, ...]] = []
         self._dmabufs: list[int] = []
+        # The decoder's own, for the toner.
+        self._raw: list[int] = []
         self._picture_size = 0
         self._waiting: deque[Coded] = deque()
         self._synced = False
@@ -789,6 +998,8 @@ class Chip:
         # A side without any buffer reports an error for ever: leave it out.
         if self._coded.queued or self._pictures.queued:
             poll.register(self._decoder, select.POLLIN | select.POLLPRI)
+        if self._toner and self._toner.busy:
+            poll.register(self._toner.fd, select.POLLIN)
         if self._result.queued:
             poll.register(self._encoder, select.POLLIN)
 
@@ -798,7 +1009,8 @@ class Chip:
         It is only good until the iterator goes on.
         """
         decoder, encoder = ready.get(self._decoder, 0), ready.get(self._encoder, 0)
-        if (decoder | encoder) & select.POLLERR:
+        toner = ready.get(self._toner.fd, 0) if self._toner else 0
+        if (decoder | encoder | toner) & select.POLLERR:
             msg = "the video chip reports an error"
             raise ChipError(msg)
         if decoder & select.POLLPRI:
@@ -806,11 +1018,13 @@ class Chip:
         if decoder:
             self._feed()
         if decoder & select.POLLIN and (done := self._pictures.take()):
-            self._paint(done)
+            self._decoded(done)
+        if toner:
+            self._toned()
         if encoder & select.POLLIN and (done := self._result.take()):
             # The encoder works in order: only the last one can still be in use.
             while self._painted.queued > 1 and (old := self._painted.take()):
-                self._pictures.put(old.buffer)
+                self._free(old.buffer)
             self.made += 1
             data = self._result.maps[done.buffer][: done.used]
             yield Coded(done.ms, bool(done.flags & KEYFRAME), data)
@@ -822,17 +1036,36 @@ class Chip:
         if event.event == SOURCE_CHANGE:
             self._size_known()
 
-    def _paint(self, done: Done) -> None:
+    def _decoded(self, done: Done) -> None:
         if done.flags & BROKEN or not done.used:
             self._pictures.put(done.buffer)
             self._taken -= 1
-            return
-        self._painter.paint(self._planes[done.buffer])
+        elif self._toner:
+            size = len(self._pictures.maps[done.buffer])
+            self._toner.put(done.buffer, done.ms, self._raw[done.buffer], size)
+        else:
+            self._paint(done.buffer, done.ms)
+
+    def _toned(self) -> None:
+        assert self._toner is not None  # noqa: S101 - it said so
+        if done := self._toner.take():
+            self._paint(*done)
+        for index in self._toner.used():
+            self._pictures.put(index)
+
+    def _free(self, index: int) -> None:
+        if self._toner:
+            self._toner.free(index)
+        else:
+            self._pictures.put(index)
+
+    def _paint(self, index: int, ms: int) -> None:
+        self._painter.paint(self._planes[index])
         self._painted.put(
-            done.buffer,
+            index,
             self._picture_size,
-            done.ms,
-            dmabuf=self._dmabufs[done.buffer],
+            ms,
+            dmabuf=self._dmabufs[index],
             size=self._picture_size,
         )
 
@@ -858,11 +1091,17 @@ class Chip:
         needed = Control(id=MIN_PICTURES)
         fcntl.ioctl(self._decoder, GET_CONTROL, needed)
         self._pictures.allocate(needed.value + SPARE_PICTURES)
-        self._painted.allocate(self._pictures.count)
+        memories = self._pictures.maps
+        self._dmabufs = [self._pictures.export(i) for i in range(len(memories))]
+        if self._toner:
+            self._raw = self._dmabufs
+            memories, self._dmabufs = self._toner.set_up(
+                width, height, line, self._pictures.count
+            )
+        self._painted.allocate(len(memories))
         self._result.allocate(CODED_BUFFERS)
-        for index, memory in enumerate(self._pictures.maps):
-            self._dmabufs.append(self._pictures.export(index))
-            self._planes.append(_planes(memory, line, height))
+        self._planes = [_planes(memory, line, height) for memory in memories]
+        for index in range(self._pictures.count):
             self._pictures.put(index)
         for index in range(self._result.count):
             self._result.put(index)
@@ -1091,6 +1330,7 @@ def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fps", type=int, required=True)
     parser.add_argument("--kbps", type=int, required=True)
+    parser.add_argument("--tone", type=lambda text: Tone(**json.loads(text)))
     options, commands = parser.parse_known_args(argv)
     middle = commands.index("--", 1)
     decoder, encoder = find_device(DECODER), find_device(ENCODER)
@@ -1103,7 +1343,9 @@ def main(argv: Sequence[str]) -> int:
     assert camera.stdout is not None  # noqa: S101
     assert sender.stdin is not None  # noqa: S101
     try:
-        chip = Chip(decoder, encoder, fps=options.fps, kbps=options.kbps)
+        chip = Chip(
+            decoder, encoder, fps=options.fps, kbps=options.kbps, tone=options.tone
+        )
         Relay(chip, camera.stdout, sender.stdin, sys.stdin.buffer).run()
         sender.stdin.close()
         sender.wait()

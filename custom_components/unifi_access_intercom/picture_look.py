@@ -24,6 +24,7 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_NIGHT_PICTURE, CONF_PICTURE_LOOK
+from .hap import chip
 from .hap.camera_picture import PictureError
 from .hap.look import NEUTRAL, Look, best
 from .pages import HEADERS, PageView, async_page, async_save
@@ -110,6 +111,11 @@ class Settings:
             "night": self.night.as_dict(),
             "same": self.same,
         }
+
+    @property
+    def wanted(self) -> bool:
+        """Whether the picture is changed at any time."""
+        return self.day.mode is not Mode.OFF or self.night.mode is not Mode.OFF
 
     def of(self, period: Period) -> Setting:
         """Return the setting for day or night."""
@@ -259,6 +265,7 @@ class LookView(PageView):
             ),
             "period": homekit.look.period.value,
             "nightPicture": bool(entry.options.get(CONF_NIGHT_PICTURE, False)),
+            "videoChip": chip.can_tone(),
         }
         return await async_page(request.app[KEY_HASS], _FILE, state)
 
@@ -269,8 +276,7 @@ class LookView(PageView):
             settings = Settings.from_dict((await request.json())["settings"])
         except ValueError, KeyError, TypeError, AttributeError:
             return web.Response(status=HTTPStatus.BAD_REQUEST)
-        off = settings.day.mode is Mode.OFF and settings.night.mode is Mode.OFF
-        value = None if off else settings.as_dict()
+        value = settings.as_dict() if settings.wanted else None
         async_save(request.app[KEY_HASS], session, CONF_PICTURE_LOOK, value)
         return web.Response(status=HTTPStatus.NO_CONTENT, headers=HEADERS)
 

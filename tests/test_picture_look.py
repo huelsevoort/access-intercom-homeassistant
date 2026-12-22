@@ -100,6 +100,37 @@ def test_only_known_settings(bad: dict[str, object]) -> None:
         Settings.from_dict({**bad, "same": 1})
 
 
+@pytest.mark.parametrize(
+    "look",
+    [
+        Look(saturation=30),
+        Look(brightness=40),
+        Look(brightness=40, shadows=30, contrast=20, saturation=30),
+        Look(brightness=-25, contrast=30, saturation=-30),
+        Look(brightness=60, shadows=40, saturation=20),
+        Look(saturation=-100),
+    ],
+)
+def test_the_chip_comes_close_with_one_curve(look: Look) -> None:
+    tone = json.loads(look.tone_for_chip() or "")
+    at = np.minimum(np.arange(33) * 2048, 65535)
+
+    def curve(value: Any) -> Any:
+        return np.interp(value * 257, at, tone["curve"]) / 257
+
+    grey = np.arange(24, 236)
+    wanted = [16 + 219 * look.tone((v - 16) / 219) for v in grey]
+    assert np.abs(curve(grey) - wanted).max() < 2.5
+    away = np.arange(-20, 21)
+    colours = curve(tone["middle"] + tone["gain"] * away)
+    assert abs(colours[20] - 128) < 0.5
+    assert np.abs(colours - 128 - away * look.colour).max() < 3.5
+
+
+def test_the_chip_leaves_out_what_it_cannot_do() -> None:
+    assert Look(sharpness=50, denoise=50).tone_for_chip() is None
+
+
 def test_settings_round_trip() -> None:
     settings = Settings(AUTO, MANUAL)
     assert Settings.from_dict(settings.as_dict()) == settings
@@ -321,6 +352,7 @@ async def test_choose_on_the_page(
         "settings": None,
         "period": "day",
         "nightPicture": False,
+        "videoChip": False,
     }
     day, manual = f"{url}/sample/day", MANUAL.as_dict()
     assert (await web.post(day, json=manual)).status == 404  # no picture yet

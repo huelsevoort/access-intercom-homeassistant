@@ -135,7 +135,7 @@ Night begins when the sun is more than 6 degrees below the horizon, as for the n
 | --- | --- |
 | Previews | Always |
 | Live view at night | With the [night picture](#night-picture) on, without sharpness. The settings only change what its filters do anyway, so they cost nothing extra. |
-| Live view by day | Only if it shows [info cards](#info-cards) without the video chip of a Raspberry Pi, without sharpness. Otherwise you see the camera's own colours, because changing every picture would keep more than a processor core busy. |
+| Live view by day, and at night without the night picture | On a Raspberry Pi 4, without sharpness and noise reduction. Its video chip corrects every picture. While someone is watching, the live view then takes as much as with [info cards](#info-cards) by day, whether it shows any or not. On other machines the settings apply only if the live view shows info cards by day. |
 | Recordings and the camera in Home Assistant | Never |
 
 ### Info cards
@@ -153,7 +153,7 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
   - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera's channel, at 30 pictures per second. With the Medium channel (960x1280, needs the [UniFi OS API key](#talkback)) that takes about 0.4 of a core, with the High channel (1200x1600) about two thirds, where a live view without cards takes 0.15. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there. Some devices ask for more at once, for example 1080x1440, and get the High channel. You can also [choose the channel](#live-view-quality).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
-If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost. After a lost packet the picture stops until the next keyframe. The chip sends one every two seconds, and at once when the iPhone asks for it. The camera's own video, without cards, cannot do that.
+If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`) and whether it can apply the [picture settings](#picture-settings) (`video_chip_look`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost. After a lost packet the picture stops until the next keyframe. The chip sends one every two seconds, and at once when the iPhone asks for it. The camera's own video, without cards, cannot do that.
 
 Recordings and the camera in Home Assistant never show cards.
 

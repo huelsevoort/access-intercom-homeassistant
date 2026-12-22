@@ -7,7 +7,8 @@ are filtered too: they are small and rare.
 
 Info cards by day (option) need new video as well and share that one place.
 The video chip of a Raspberry Pi makes it (``chip.py``), where there is one:
-it has room for one video of the Intercom's full size.
+it has room for one video of the Intercom's full size. The chip also gives the
+video the owner's look (``look.py``), which alone is reason enough to use it.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from enum import StrEnum
 from typing import Final
 
 from .ffmpeg import chip_probe_command, encoder_probe_args, stop_process
+from .look import NEUTRAL, Look
 from .redact import redact
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,6 +34,8 @@ READY_S: Final = 5.0
 EARLY_FAILURE_S: Final = 10.0
 # After a failure live views are copied for this long, then tried again.
 PAUSE_S: Final = 600.0
+# Something for the chip to do when it is tried.
+PROBE_LOOK: Final = Look(brightness=10)
 
 
 class Making(StrEnum):
@@ -40,27 +44,30 @@ class Making(StrEnum):
     COPY = "copy"  # the camera's own
     NIGHT = "night"  # filtered by ffmpeg, with info cards if there are any
     CARDS = "cards"  # info cards drawn by ffmpeg
-    CHIP = "chip"  # info cards drawn on the Pi's video chip
+    CHIP = "chip"  # info cards and look made on the Pi's video chip
 
 
 class EncoderSlot:
     """The one place for an encoded live view; shared by all doorbells."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         is_dark: Callable[[], bool],
         *,
         night: bool = True,
         always: bool = False,
+        look: bool = False,
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """``is_dark`` is asked whenever a live view starts.
 
-        ``night`` is the night picture, ``always`` encodes in daylight too.
+        ``night`` is the night picture, ``always`` encodes in daylight too, and
+        ``look`` does if the video chip can give the video a look.
         """
         self._night = night
         self._always = always
+        self._look = look
         self._is_dark = is_dark
         self._ffmpeg = ffmpeg
         self._clock = clock
@@ -70,6 +77,8 @@ class EncoderSlot:
         # all the work for info cards; False until the probes say so.
         self.hardware = False
         self.chip = False
+        # Whether the chip can also give the video a look.
+        self.tones = False
         self._probed = asyncio.Event()
         self._probed.set()  # unless a probe runs
         self.views = 0
@@ -96,13 +105,20 @@ class EncoderSlot:
         try:
             encoded = await self._run(self._ffmpeg, *encoder_probe_args())
             self.hardware = bool(encoded)
-            if self._always:
-                # Writes nothing itself; it ends with an error if the chip did not.
-                command = chip_probe_command(self._ffmpeg)
-                self.chip = await self._run(*command) is not None
+            # They write nothing themselves, and end with an error if the chip
+            # did not do its part.
+            self.tones = self._look and await self._chip_does(PROBE_LOOK)
+            self.chip = self.tones or (self._always and await self._chip_does(NEUTRAL))
         finally:
             self._probed.set()
-        _LOGGER.debug("Video chip: encodes %s, cards %s", self.hardware, self.chip)
+        _LOGGER.debug(
+            "Video chip: encodes %s, cards %s, look %s",
+            *(self.hardware, self.chip, self.tones),
+        )
+
+    async def _chip_does(self, look: Look) -> bool:
+        command = chip_probe_command(self._ffmpeg, look)
+        return await self._run(*command) is not None
 
     async def _run(self, *command: str) -> bytes | None:
         """Run a probe; return what it wrote, None if it failed."""
@@ -148,6 +164,8 @@ class EncoderSlot:
             making = Making.NIGHT
         elif self._always and self._probed.is_set():
             making = Making.CHIP if self.chip else Making.CARDS
+        elif self.tones and self._probed.is_set():
+            making = Making.CHIP
         else:
             return Making.COPY
         self._owner = owner

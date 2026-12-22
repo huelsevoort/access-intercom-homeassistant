@@ -372,8 +372,11 @@ class HomeKitDoorbells:
         """Get ready for the night picture and for info cards by day."""
         night = bool(self.entry.options.get(CONF_NIGHT_PICTURE, False))
         by_day = self.info_cards.layout.encodes_by_day
-        if night or by_day:
-            self.encoder = EncoderSlot(self._is_dark, night=night, always=by_day)
+        look = self.look is not None and self.look.settings.wanted
+        if night or by_day or look:
+            self.encoder = EncoderSlot(
+                self._is_dark, night=night, always=by_day, look=look
+            )
             self.entry.async_create_background_task(
                 self.hass, self.encoder.probe(), "homekit video encoder probe"
             )
@@ -800,8 +803,9 @@ class HomeKitDoorbells:
                     "dark": self._is_dark(),
                     "active": self.encoder.active,
                     "hardware_encoder": self.encoder.hardware,
-                    # Tried only if info cards are wanted by day.
+                    # Tried only if cards by day or a look need it.
                     "video_chip": self.encoder.chip,
+                    "video_chip_look": self.encoder.tones,
                     "views": self.encoder.views,
                     "failures": self.encoder.failures,
                     "day_detail": self._scene_state(),

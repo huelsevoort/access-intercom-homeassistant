@@ -93,7 +93,8 @@ const TEXTS = {
     saved: "Saved. You can close this window and go on in Home Assistant.",
     gone: "This page has expired. Please open the options in Home Assistant again.",
     error: "Saving did not work. Please try again.",
-    whereDay: "Applies to the previews in Apple Home, and to the live view while it shows info cards by day without the video chip of a Raspberry Pi. Otherwise the live view by day shows the camera's own video. Recordings are never changed.",
+    whereChip: "Applies to the previews and the live view in Apple Home. In the live view, sharpness and noise reduction are left out, and your Raspberry Pi's video chip does the work. While someone is watching, that takes up to two thirds of a processor core, without the settings 15 %. Recordings are never changed.",
+    whereDay: "Applies to the previews in Apple Home. The live view by day needs the video chip of a Raspberry Pi 4 for that, or info cards by day. Recordings are never changed.",
     whereNight: "Applies to the previews and the live view in Apple Home. Sharpness only changes the previews: in the live view it would take too much processor time. Recordings are never changed.",
     whereNoFilter: "Applies to the previews in Apple Home. The live view needs the option “Night picture” for that, which is turned off. Recordings are never changed." },
   de: { title: "Bildeinstellungen", intro: "Stell ein, wie das Bild in Apple Home aussehen soll, am Tag und in der Nacht. Zieh die Linie im Bild, um zu vergleichen.",
@@ -111,7 +112,8 @@ const TEXTS = {
     saved: "Gespeichert. Du kannst dieses Fenster schließen und in Home Assistant weitermachen.",
     gone: "Diese Seite ist abgelaufen. Bitte öffne die Optionen in Home Assistant noch einmal.",
     error: "Das Speichern hat nicht geklappt. Bitte versuch es noch einmal.",
-    whereDay: "Gilt für die Vorschauen in Apple Home und für das Live-Bild, wenn es tagsüber Infoboxen ohne den Videochip eines Raspberry Pi zeigt. Sonst zeigt das Live-Bild am Tag das Video der Kamera. Aufnahmen werden nie verändert.",
+    whereChip: "Gilt für die Vorschauen und das Live-Bild in Apple Home. Im Live-Bild wirken Schärfe und Rauschminderung nicht, die Arbeit macht der Videochip deines Raspberry Pi. Solange jemand zusieht, kostet das bis zu zwei Drittel eines Prozessorkerns, ohne die Einstellungen sind es 15 %. Aufnahmen werden nie verändert.",
+    whereDay: "Gilt für die Vorschauen in Apple Home. Das Live-Bild am Tag braucht dafür den Videochip eines Raspberry Pi 4 oder Infoboxen am Tag. Aufnahmen werden nie verändert.",
     whereNight: "Gilt für die Vorschauen und das Live-Bild in Apple Home. Die Schärfe wirkt nur in den Vorschauen, im Live-Bild würde sie zu viel Rechenzeit kosten. Aufnahmen werden nie verändert.",
     whereNoFilter: "Gilt für die Vorschauen in Apple Home. Das Live-Bild braucht dafür die Option „Nachtbild“, die ausgeschaltet ist. Aufnahmen werden nie verändert." },
 };
@@ -169,7 +171,7 @@ function draw() {
   for (const kind of SLIDERS) $(kind).disabled = mode !== "manual";
   show(values);
   $("stage").hidden = $("cut").hidden = !pictures[period];
-  $("where").textContent = period === "day" ? t.whereDay : state.nightPicture ? t.whereNight : t.whereNoFilter;
+  $("where").textContent = period === "night" && state.nightPicture ? t.whereNight : state.videoChip ? t.whereChip : period === "day" ? t.whereDay : t.whereNoFilter;
 }
 
 function cut(share) {
