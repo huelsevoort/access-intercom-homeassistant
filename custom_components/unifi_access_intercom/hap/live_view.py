@@ -38,6 +38,7 @@ from .ffmpeg import (
 from .live import Reception, TalkbackReceiver, UdpListener
 from .look import NEUTRAL, Look
 from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
+from .quality import AS_ASKED, Connection, LiveQuality, packet_ms
 from .talkback import SessionOpener, TalkbackForwarder
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,8 +89,7 @@ class LiveShared:
     )
     # How the owner wants an encoded video to look; asked when one starts.
     look: Callable[[], Look] = lambda: NEUTRAL
-    # The High channel even if the controller asks for less.
-    always_high: bool = False
+    quality: LiveQuality = AS_ASKED
     open_talkback: SessionOpener = _no_talkback
     note: Callable[[str], None] = lambda _text: None
     ffmpeg: str = "ffmpeg"
@@ -120,6 +120,7 @@ class LiveView:
         self._forwarder = TalkbackForwarder(
             shared.open_talkback, tlv_int(config.get("a_packet_time"), 20)
         )
+        self._connection = shared.quality.connection(self._config)
         self._making = Making.COPY
         self._source = ""
         self._channel = ""
@@ -146,7 +147,8 @@ class LiveView:
         await self._shared.encoder.ready()
         if self._stopped:  # in the meantime
             return False
-        self._making = self._shared.encoder.claim(self)
+        if self._shared.encoder.dark or not self._stays_small():
+            self._making = self._shared.encoder.claim(self)
         self._source = self._source_for(self._config)
         self._listen()
         if self._receiver is not None:
@@ -203,6 +205,11 @@ class LiveView:
             "asked_for": self._asked_for(),
             "asked_for_kbps": tlv_int(self._config.get("v_max_bitrate"), 0),
             "channel": self._channel,
+            "connection": str(self._connection),
+            "other_network": self._shared.quality.is_other(
+                str(self._config.get("address", ""))
+            ),
+            "audio_packet_ms": packet_ms(self._config),
             "video": str(self._making),
             "restarts": self._restarts,
             "received": self._reception.facts() if self._reception else None,
@@ -217,9 +224,8 @@ class LiveView:
     # -------------------------------------------------------------- channel ---
 
     def _source_for(self, config: dict[str, Any]) -> str:
-        height = int(config.get("height") or HEIGHTS[-1])
-        if self._shared.always_high:
-            height = HEIGHTS[-1]
+        asked = int(config.get("height") or HEIGHTS[-1])
+        height = self._shared.quality.height(self._connection, asked)
         if self._making in (Making.NIGHT, Making.CARDS):
             height = min(height, NIGHT_HEIGHT)
         elif self._making is Making.CHIP:
@@ -227,6 +233,15 @@ class LiveView:
             # 10 s. A new start then would stop the picture for seconds.
             height = max(height, HEIGHTS[1])
         return self._shared.sources().for_height(height)
+
+    def _stays_small(self) -> bool:
+        """Whether this view gets the Low channel, whatever it asks for.
+
+        By day it is copied, without cards: there they could hardly be read,
+        and the video chip is free for a bigger view.
+        """
+        low = self._shared.quality.low(self._connection)
+        return low and self._shared.sources().low is not None
 
     def _copy_instead(self) -> None:
         """Go on with the camera's own video."""
@@ -342,6 +357,8 @@ class LiveView:
     def _tell(self, *, cards: bool) -> None:
         """Note what is sent from which channel."""
         size = self._asked_for()
+        if self._connection is not Connection.HOME:
+            size += f" ({self._connection})"
         channel = self._channel = self._channel_name()
         how = " (info cards)" if cards else ""
         if self._making is Making.NIGHT:

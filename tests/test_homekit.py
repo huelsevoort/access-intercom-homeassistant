@@ -47,13 +47,14 @@ from custom_components.unifi_access_intercom.const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_OTHERS_AWAY,
     CONF_LIVE_QUALITY,
+    CONF_LIVE_QUALITY_AWAY,
     CONF_MOTION_DETECTION,
     CONF_NIGHT_PICTURE,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
-    LIVE_QUALITY_HIGH,
     STALE_AFTER,
     SUBENTRY_HOMEKIT,
 )
@@ -1000,9 +1001,14 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
 
 @pytest.mark.parametrize(
     ("options", "source"),
-    [({}, "low.mp4"), ({CONF_LIVE_QUALITY: LIVE_QUALITY_HIGH}, RTSPS_URL)],
+    [
+        ({}, "low.mp4"),
+        ({CONF_LIVE_QUALITY: "high"}, RTSPS_URL),
+        ({CONF_LIVE_QUALITY: "high", CONF_LIVE_OTHERS_AWAY: True}, "low.mp4"),
+        ({CONF_LIVE_QUALITY_AWAY: "medium", CONF_LIVE_OTHERS_AWAY: True}, "medium.mp4"),
+    ],
 )
-async def test_the_owner_can_have_every_live_view_in_full_size(
+async def test_live_quality_depends_on_the_network(
     hass: HomeAssistant,
     named_targets: MagicMock,
     mock_stream: StreamList,
@@ -1010,14 +1016,22 @@ async def test_the_owner_can_have_every_live_view_in_full_size(
     options: dict[str, Any],
     source: str,
 ) -> None:
+    """The view comes from another network than Home Assistant's 10.10.10.0/24."""
     homekit = await setup(hass, homekit_entry(port=free_port(), options=options))
     acc = homekit.doorbells[SUBENTRY_ID].server.accessory
     homekit.protect.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
     session: dict[str, Any] = {"id": "first"}
-    assert await acc.start_stream(session, {**LIVE_CONFIG, "height": 360})
+    config = {**LIVE_CONFIG, "address": "192.168.2.7", "height": 360}
+    assert await acc.start_stream(session, config)
     await until(lambda: _live_calls(fake_ffmpeg_path))
     assert source in _live_calls(fake_ffmpeg_path)[-1]
-    assert homekit.as_diagnostics()["live_always_high"] is bool(options)
+    assert homekit.as_diagnostics()["live_quality"] == {
+        CONF_LIVE_QUALITY: options.get(CONF_LIVE_QUALITY),
+        CONF_LIVE_QUALITY_AWAY: options.get(CONF_LIVE_QUALITY_AWAY),
+        CONF_LIVE_OTHERS_AWAY: options.get(CONF_LIVE_OTHERS_AWAY),
+    }
+    assert acc.status.live.newest is not None
+    assert acc.status.live.newest.facts()["other_network"]
     await acc.stop_stream(session)
 
 
