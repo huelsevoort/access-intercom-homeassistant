@@ -369,6 +369,8 @@ class IntercomDoorbell(Camera):
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
     ) -> bool:
         """Start a live view; it runs itself from here on."""
+        if "live" in session_info:  # asked twice
+            return await self.reconfigure_stream(session_info, stream_config)
         receiver = session_info.get("audio_backchannel")
         live = LiveView(
             self._live,
@@ -413,7 +415,12 @@ class IntercomDoorbell(Camera):
         # The controller may have set up a new one with the same id meanwhile.
         if self.sessions.get(session_id) is session_info:
             del self.sessions[session_id]
-            self.set_streaming_available(session_info["stream_idx"])
+        stream_idx = session_info["stream_idx"]
+        if not any(
+            "live" in session and session["stream_idx"] == stream_idx
+            for session in self.sessions.values()
+        ):
+            self.set_streaming_available(stream_idx)
 
     @override
     def create_talkback_receiver(
