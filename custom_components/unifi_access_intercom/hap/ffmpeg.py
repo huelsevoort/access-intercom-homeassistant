@@ -11,8 +11,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from pathlib import Path
+from typing import Final, NamedTuple
 
 from .crop import Crop
 from .redact import redact
@@ -79,6 +82,10 @@ def opus_clock_filter(sample_rate: int) -> str:
     return f"setts=pts=PTS*{scale}:dts=DTS*{scale}"
 
 
+# Heights of the Intercom's channels: low, medium, high.
+HEIGHTS: Final = (480, 1280, 1600)
+
+
 @dataclass(frozen=True, slots=True)
 class Sources:
     """RTSPS URLs of the Intercom's channels; only ``high`` is required."""
@@ -94,15 +101,22 @@ class Sources:
         letterboxes it, so the requested height is what counts: a 640x360
         notification preview is served from low, 1280x720 from medium.
         """
-        if height <= 480 and self.low:  # noqa: PLR2004 - low channel height
+        if height <= HEIGHTS[0] and self.low:
             return self.low
-        if height <= 1280 and self.medium:  # noqa: PLR2004 - medium channel height
+        if height <= HEIGHTS[1] and self.medium:
             return self.medium
         return self.high
 
     def rank(self, source: str) -> int:
         """Order the channels by size: low, medium, high."""
         return 2 if source == self.high else int(source == self.medium)
+
+
+class Band(NamedTuple):
+    """Lines of the video that have info cards."""
+
+    top: int
+    height: int
 
 
 # The night picture: 15 fps is all the Intercom delivers in the dark, and
@@ -113,14 +127,23 @@ NIGHT_WIDTH: Final = 960
 # From the high channel (no Protect API key) a Pi 4 only just keeps up with
 # that (1.1x real time), so the picture gets smaller: 768x1024.
 NIGHT_HIGH_HEIGHT: Final = 1024
-# With info cards on top a Pi 4 falls behind (0.9x real time at 960x1280), so
-# the picture gets a fifth smaller. Widths stay multiples of 32 for its encoder.
-NIGHT_LAYER_HEIGHT: Final = 1152
-NIGHT_HIGH_LAYER_HEIGHT: Final = 896
 # Keyframe every 2 s, so a lost packet does not freeze the picture for long.
 GOP_S: Final = 2
-# Info cards by day cost a Pi 4 1.3 cores at 15 fps and 1.9 at 30 fps.
+# Info cards by day without the video chip (``chip.py``): on the processor of a
+# Pi 4 they cost 1.3 cores at 15 fps and 1.9 at 30 fps.
 DAY_FPS: Final = 15
+# With the chip the picture keeps the camera's size and rate, and in full size
+# also its bitrate; smaller ones get less by their area.
+CHIP_FPS: Final = 30
+CHIP_KBPS: Final = 6000
+CHIP_PROGRAM: Final = Path(__file__).with_name("chip.py")
+# Video between ffmpeg and ``chip.py``. Without ``nobuffer``: it drops the
+# keyframe that was read for probing.
+CHIP_OUTPUT: Final = ("-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1")
+CHIP_INPUT: Final = (
+    *("-probesize", "32", "-analyzeduration", "0"),
+    *("-f", "flv", "-i", "pipe:0"),
+)
 # Info cards for a live view: PNG pictures on stdin, one for every second of
 # the video. Hardly any probing, or ffmpeg reads many of them before it starts.
 LAYER_INPUT: Final = (
@@ -147,18 +170,36 @@ NIGHT_STILL_LOOK: Final = (
 )
 
 
+def _layered(filters: str, bands: Sequence[Band]) -> str:
+    """Lay bands over the filtered video; only their lines cost anything."""
+    chains = [
+        f"[0:v:0]{filters}[v0]",
+        f"[1:v]split={len(bands)}" + "".join(f"[s{i}]" for i in range(len(bands))),
+    ]
+    at = 0
+    for i, (top, height) in enumerate(bands):
+        out = LAYERED if i == len(bands) - 1 else f"v{i + 1}"
+        chains += [
+            f"[s{i}]crop=iw:{height}:0:{at}[b{i}]",
+            # When no more pictures come in, the last one stays.
+            f"[v{i}][b{i}]overlay=0:{top}:format=yuv420[{out}]",
+        ]
+        at += height
+    return ";".join(chains)
+
+
 def encoded_video_args(
     config: dict[str, object],
     *,
     height: int,
     hardware: bool,
     night: bool = True,
-    layer_top: int | None = None,
+    bands: Sequence[Band] = (),
 ) -> list[str]:
     """Filter and encode a live view, ``height`` lines high.
 
-    ``night`` applies the night look. With ``layer_top`` the pictures from
-    ``LAYER_INPUT`` are laid over it, that many lines from the top.
+    ``night`` applies the night look. The pictures from ``LAYER_INPUT`` hold
+    the ``bands`` one below the other; each is laid over its place.
     """
     fps = NIGHT_FPS if night else DAY_FPS
     look = NIGHT_LOOK if night else "format=yuv420p"
@@ -166,10 +207,8 @@ def encoded_video_args(
     kbps = tlv_int(config.get("v_max_bitrate"), NIGHT_MAX_KBPS)
     kbps = max(NIGHT_MIN_KBPS, min(NIGHT_MAX_KBPS, kbps))
     args = ["-vf", filters]
-    if layer_top is not None:
-        # When no more pictures come in, the last one stays.
-        overlay = f"[v][1:v]overlay=0:{layer_top}:format=yuv420"
-        args = ["-filter_complex", f"[0:v:0]{filters}[v];{overlay}[{LAYERED}]"]
+    if bands:
+        args = ["-filter_complex", _layered(filters, bands)]
     if hardware:
         args += ["-c:v", "h264_v4l2m2m", "-b:v", f"{kbps}k"]
     else:
@@ -237,6 +276,94 @@ def live_args(
 
     The controller's RTCP goes to our own socket on the video port (see
     ``live.py``), so ffmpeg does not bind it.
+    """
+    layer = video is not None and "-filter_complex" in video
+    return [
+        *("-hide_banner", "-loglevel", "error", *input_args(source)),
+        *(LAYER_INPUT if layer else ()),
+        *("-map", f"[{LAYERED}]" if layer else "0:v:0"),
+        *(video or ("-c:v", "copy", "-bsf:v", "dump_extra")),
+        *_video_output(config, restarts),
+        *_audio_output(config, restarts, gain_db),
+    ]
+
+
+def chip_command(  # noqa: PLR0913
+    source: str,
+    config: dict[str, object],
+    *,
+    height: int,
+    gain_db: float,
+    restarts: int = 0,
+    ffmpeg: str = "ffmpeg",
+) -> list[str]:
+    """Return the live view with info cards drawn on the Pi's video chip.
+
+    ``chip.py`` runs two ffmpegs: the first gets video and sound from the
+    camera and sends the sound, the second sends the chip's video. The cards
+    come on stdin.
+    """
+    quiet = ("-hide_banner", "-loglevel", "error")
+    camera = [
+        *(ffmpeg, *quiet, *input_args(source)),
+        *("-map", "0:v:0", "-c:v", "copy", *CHIP_OUTPUT),
+        *_audio_output(config, restarts, gain_db),
+    ]
+    sender = [
+        *(ffmpeg, *quiet, *CHIP_INPUT, "-map", "0:v:0"),
+        *("-c:v", "copy", "-bsf:v", "h264_mp4toannexb"),
+        *_video_output(config, restarts),
+    ]
+    return _chip(camera, sender, height)
+
+
+def chip_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
+    """Return a run of the chip on a drawn video of the Intercom's full size."""
+    quiet = ("-hide_banner", "-loglevel", "error")
+    camera = [
+        *(ffmpeg, *quiet, "-f", "lavfi", "-i"),
+        f"testsrc2=size=1200x1600:rate={CHIP_FPS}",
+        *("-frames:v", "15", "-pix_fmt", "yuv420p", "-c:v", "libx264"),
+        *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
+    ]
+    sender = [ffmpeg, *quiet, *CHIP_INPUT, "-c", "copy", "-f", "null", "-"]
+    return _chip(camera, sender, HEIGHTS[-1])
+
+
+def _chip(camera: list[str], sender: list[str], height: int) -> list[str]:
+    kbps = CHIP_KBPS * height**2 // HEIGHTS[-1] ** 2
+    # Isolated: neither the environment nor files next to it are imported.
+    return [
+        *(sys.executable, "-I", str(CHIP_PROGRAM)),
+        *("--fps", str(CHIP_FPS), "--kbps", str(kbps)),
+        *("--", *camera, "--", *sender),
+    ]
+
+
+def _srtp(config: dict[str, object], kind: str, restarts: int, size: int) -> list[str]:
+    """Send one stream; ``kind`` is v or a, as in the names of ``config``."""
+    address = url_host(str(config["address"]))
+    port = config[f"{kind}_port"]
+    return [
+        *("-seq", str(restarts * RTP_SEQ_STEP), "-f", "rtp"),
+        *("-srtp_out_suite", SRTP_SUITE),
+        *("-srtp_out_params", str(config[f"{kind}_srtp_key"])),
+        f"srtp://{address}:{port}?rtcpport={port}&pkt_size={size}",
+    ]
+
+
+def _video_output(config: dict[str, object], restarts: int) -> list[str]:
+    return [
+        *("-payload_type", str(tlv_int(config.get("v_payload_type"), 99))),
+        *("-ssrc", str(tlv_int(config.get("v_ssrc"), 1))),
+        *_srtp(config, "v", restarts, tlv_int(config.get("v_max_mtu"), DEFAULT_MTU)),
+    ]
+
+
+def _audio_output(
+    config: dict[str, object], restarts: int, gain_db: float
+) -> list[str]:
+    """Send the microphone as Opus.
 
     HomeKit wants the Opus RTP timestamps in the negotiated sample rate, not
     in the 48 kHz of RFC 7587 that ffmpeg writes: uncorrected they run two or
@@ -245,68 +372,17 @@ def live_args(
     reports would still use 48 kHz, so they are left out for audio, as HA
     core does.
     """
-    address = url_host(str(config["address"]))
-    seq = str(restarts * RTP_SEQ_STEP)
     sample_rate = tlv_int(config.get("a_sample_rate"), 24) * 1000
-    v_port = config["v_port"]
-    a_port = config["a_port"]
-    mtu = tlv_int(config.get("v_max_mtu"), DEFAULT_MTU)
-    layer = video is not None and "-filter_complex" in video
     return [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        *input_args(source),
-        *(LAYER_INPUT if layer else ()),
-        "-map",
-        f"[{LAYERED}]" if layer else "0:v:0",
-        *(video or ("-c:v", "copy", "-bsf:v", "dump_extra")),
-        "-payload_type",
-        str(tlv_int(config.get("v_payload_type"), 99)),
-        "-ssrc",
-        str(tlv_int(config.get("v_ssrc"), 1)),
-        "-seq",
-        seq,
-        "-f",
-        "rtp",
-        "-srtp_out_suite",
-        SRTP_SUITE,
-        "-srtp_out_params",
-        str(config["v_srtp_key"]),
-        f"srtp://{address}:{v_port}?rtcpport={v_port}&pkt_size={mtu}",
-        "-map",
-        "0:a:0",
-        "-af",
-        audio_filter(gain_db),
-        "-c:a",
-        "libopus",
-        "-application",
-        "lowdelay",
-        "-ac",
-        "1",
-        "-ar",
-        str(sample_rate),
-        "-b:a",
-        f"{tlv_int(config.get('a_max_bitrate'), 24)}k",
-        "-frame_duration",
-        str(tlv_int(config.get("a_packet_time"), 20)),
-        "-bsf:a",
-        opus_clock_filter(sample_rate),
-        "-rtpflags",
-        "skip_rtcp",
-        "-payload_type",
-        str(tlv_int(config.get("a_payload_type"), 110)),
-        "-ssrc",
-        str(tlv_int(config.get("a_ssrc"), 2)),
-        "-seq",
-        seq,
-        "-f",
-        "rtp",
-        "-srtp_out_suite",
-        SRTP_SUITE,
-        "-srtp_out_params",
-        str(config["a_srtp_key"]),
-        f"srtp://{address}:{a_port}?rtcpport={a_port}&pkt_size={AUDIO_PKT_SIZE}",
+        *("-map", "0:a:0", "-af", audio_filter(gain_db)),
+        *("-c:a", "libopus", "-application", "lowdelay"),
+        *("-ac", "1", "-ar", str(sample_rate)),
+        *("-b:a", f"{tlv_int(config.get('a_max_bitrate'), 24)}k"),
+        *("-frame_duration", str(tlv_int(config.get("a_packet_time"), 20))),
+        *("-bsf:a", opus_clock_filter(sample_rate), "-rtpflags", "skip_rtcp"),
+        *("-payload_type", str(tlv_int(config.get("a_payload_type"), 110))),
+        *("-ssrc", str(tlv_int(config.get("a_ssrc"), 2))),
+        *_srtp(config, "a", restarts, AUDIO_PKT_SIZE),
     ]
 
 

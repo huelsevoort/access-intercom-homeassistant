@@ -29,15 +29,16 @@ from pyhap.delegates import CharacteristicDelegate
 
 from .crop import Crop, crop_jpeg
 from .ffmpeg import (
+    CHIP_FPS,
     DAY_FPS,
+    HEIGHTS,
     JPEG_INPUT,
     NIGHT_FPS,
     NIGHT_HEIGHT,
     NIGHT_HIGH_HEIGHT,
-    NIGHT_HIGH_LAYER_HEIGHT,
-    NIGHT_LAYER_HEIGHT,
     TS_INPUT,
     Sources,
+    chip_command,
     encoded_video_args,
     input_args,
     live_args,
@@ -48,8 +49,8 @@ from .ffmpeg import (
     tlv_int,
 )
 from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
-from .night import EARLY_FAILURE_S, NightView
-from .overlay import LiveLayer, Placed, VideoFacts, View, draw_on_jpeg
+from .night import EARLY_FAILURE_S, Making, NightView
+from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View, draw_on_jpeg
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
 from .scene import Scene
@@ -88,8 +89,6 @@ CAMERA_HEIGHT: Final = 1600
 SNAPSHOT_SIZES: Final = 20
 # A night snapshot averages at least this much of the prebuffer.
 NIGHT_SNAPSHOT_S: Final = 2.0
-# Height of the Intercom's low channel, for small live views.
-LOW_HEIGHT: Final = 480
 # ffmpeg is restarted for a bigger channel at most this often per live view:
 # the RTP sequence numbers must not wrap (see ``live_args``).
 MAX_LIVE_RESTARTS: Final = 2
@@ -416,15 +415,9 @@ class IntercomDoorbell(Camera):
         session_id = session_info["id"]
         now = self.driver.loop.time()
         night = self.hooks.night
-        filtered = night is not None and night.claim(session_id)
-        source = self._source_for(stream_config, filtered=filtered)
-        live = LiveView(
-            source,
-            dict(stream_config),
-            now,
-            filtered=filtered,
-            night=night is not None and filtered and night.dark,
-        )
+        making = night.claim(session_id) if night else Making.COPY
+        source = self._source_for(stream_config, making)
+        live = LiveView(source, dict(stream_config), now, making=making)
         session_info["live"] = live
         live.rtcp = self._listen_rtcp(live)
         receiver = session_info.get("audio_backchannel")
@@ -439,65 +432,83 @@ class IntercomDoorbell(Camera):
         self._check_live_later(session_id, live)
         return True
 
-    def _source_for(self, stream_config: dict[str, Any], *, filtered: bool) -> str:
+    def _source_for(self, stream_config: dict[str, Any], making: Making) -> str:
         height = int(stream_config.get("height") or 1600)
-        if filtered:
+        if making in (Making.NIGHT, Making.CARDS):
             height = min(height, NIGHT_HEIGHT)
         return self.sources.for_height(height)
 
-    async def _encoded_video(
-        self, live: LiveView
-    ) -> tuple[list[str] | None, LiveLayer | None]:
-        """Video arguments and info cards; (None, None) to copy the stream."""
-        if not live.filtered or self.hooks.night is None:
-            return None, None
-        # The video chip takes widths in steps of 32; the low channel has 360.
-        small = live.source == self.sources.low
-        high = live.source == self.sources.high
-        if small:
-            height = LOW_HEIGHT
-        elif live.night and self.hooks.cards(View.LIVE, time.time(), None):
-            height = NIGHT_HIGH_LAYER_HEIGHT if high else NIGHT_LAYER_HEIGHT
-        else:
-            height = NIGHT_HIGH_HEIGHT if high else NIGHT_HEIGHT
-        layer = await self._live_layer(live, height)
-        video = encoded_video_args(
-            live.config,
-            height=height,
-            hardware=self.hooks.night.hardware and not small,
-            night=live.night,
-            layer_top=layer.top if layer else None,
+    async def _live_command(
+        self, session_id: UUID, live: LiveView
+    ) -> tuple[list[str], LiveLayer | None]:
+        """Program and arguments of a live view, and its info cards."""
+        layer = None
+        if live.making is not Making.COPY:
+            height, layer = await self._live_layer(live)
+            if layer is None and live.making is not Making.NIGHT:
+                # Without cards there is no reason to encode by day.
+                self._copy_instead(session_id, live)
+        gain_db, restarts = self.hooks.gain_db(), live.restarts
+        if live.making is Making.CHIP:
+            command = chip_command(
+                live.source,
+                live.config,
+                height=height,
+                gain_db=gain_db,
+                restarts=restarts,
+                ffmpeg=self._ffmpeg,
+            )
+            return command, layer
+        video = None
+        if live.making is not Making.COPY:
+            assert self.hooks.night is not None  # noqa: S101 - it was claimed
+            video = encoded_video_args(
+                live.config,
+                height=height,
+                # ffmpeg gives the chip only widths in steps of 32: not 360.
+                hardware=self.hooks.night.hardware and live.source != self.sources.low,
+                night=live.making is Making.NIGHT,
+                bands=layer.bands if layer else (),
+            )
+        args = live_args(
+            live.source, live.config, gain_db=gain_db, restarts=restarts, video=video
         )
-        return video, layer
+        return [self._ffmpeg, *args], layer
 
-    async def _live_layer(self, live: LiveView, height: int) -> LiveLayer | None:
-        """Draw the info cards of a live view, None if it has none."""
+    async def _live_layer(self, live: LiveView) -> tuple[int, LiveLayer | None]:
+        """Return the height of an encoded live view, and its info cards if any."""
+        height = HEIGHTS[self.sources.rank(live.source)]
+        fps = CHIP_FPS
+        kind: type[LiveLayer] = ChipLayer
+        if live.making is not Making.CHIP:
+            fps = NIGHT_FPS if live.making is Making.NIGHT else DAY_FPS
+            kind = LiveLayer
+            if live.source == self.sources.high:
+                height = NIGHT_HIGH_HEIGHT
         size = (height * 3 // 4, height)  # all channels are portrait 3:4
-        facts = VideoFacts(NIGHT_FPS if live.night else DAY_FPS, size)
-        layer = LiveLayer(lambda at: self.hooks.cards(View.LIVE, at, facts), size)
+        facts = VideoFacts(fps, size)
+        layer = kind(lambda at: self.hooks.cards(View.LIVE, at, facts), size)
         try:
-            return layer if await layer.async_prepare() else None
+            return height, layer if await layer.async_prepare() else None
         except Exception:
             _LOGGER.exception("The live view goes without info cards")
-            return None
+            return height, None
+
+    def _copy_instead(self, session_id: UUID, live: LiveView) -> None:
+        """Go on with the camera's own video."""
+        if self.hooks.night is not None:
+            self.hooks.night.release(session_id)
+        live.making = Making.COPY
+        live.source = self._source_for(live.config, live.making)
 
     async def _start_ffmpeg(self, session_id: UUID, live: LiveView) -> bool:
         """Start sending; the controller chose address, ports and keys."""
         config = live.config
         size = f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
-        channel = self._channel_name(live.source)
-        video, layer = await self._encoded_video(live)
         try:
-            args = live_args(
-                live.source,
-                config,
-                gain_db=self.hooks.gain_db(),
-                restarts=live.restarts,
-                video=video,
-            )
+            command, layer = await self._live_command(session_id, live)
             live.process = await asyncio.create_subprocess_exec(
-                self._ffmpeg,
-                *args,
+                *command,
                 stdin=(
                     asyncio.subprocess.PIPE if layer else asyncio.subprocess.DEVNULL
                 ),
@@ -508,11 +519,14 @@ class IntercomDoorbell(Camera):
             _LOGGER.warning("Live view could not start: %s", err)
             self.hooks.note("Live view could not start")
             return False
+        channel = self._channel_name(live.source)
         if layer is not None and live.process.stdin is not None:
             self._spawn(layer.async_feed(live.process.stdin))
             channel += " (info cards)"
-        if live.night:
+        if live.making is Making.NIGHT:
             channel += " (night picture)"
+        elif live.making is Making.CHIP:
+            channel += " (video chip)"
         _LOGGER.debug("Live view %s from the %s channel", size, channel)
         self.hooks.note(f"Live view {size} from the {channel} channel")
         self._spawn(self._watch_live(session_id, live, live.process))
@@ -569,16 +583,17 @@ class IntercomDoorbell(Camera):
         self.status.live_failed += 1
         _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
         self.hooks.note(f"Live view ffmpeg ended ({code}): {reason}")
+        early = self.driver.loop.time() - started < EARLY_FAILURE_S
         if (
-            live.filtered
+            live.making is not Making.COPY
             and self.hooks.night is not None
             and live.restarts < MAX_LIVE_RESTARTS
-            and self.driver.loop.time() - started < EARLY_FAILURE_S
+            # The chip's program tells its own failures from the camera's.
+            and (code != 0 if live.making is Making.CHIP else early)
         ):
             self.hooks.night.failed(session_id)
             self.hooks.note("Encoding failed, going on with the normal picture")
-            live.filtered = live.night = False
-            live.source = self._source_for(live.config, filtered=False)
+            self._copy_instead(session_id, live)
             live.restarts += 1
             if await self._start_ffmpeg(session_id, live):
                 return
@@ -619,7 +634,7 @@ class IntercomDoorbell(Camera):
         live: LiveView | None = session_info.get("live")
         if live is None:
             return await self.start_stream(session_info, stream_config)
-        source = self._source_for(stream_config, filtered=live.filtered)
+        source = self._source_for(stream_config, live.making)
         if (
             self.sources.rank(source) <= self.sources.rank(live.source)
             or live.restarts >= MAX_LIVE_RESTARTS

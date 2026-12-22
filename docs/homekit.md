@@ -31,6 +31,8 @@ To add a doorbell:
 
 The notification disappears once the doorbell is paired and returns if you remove it from Apple Home. For the next flat, repeat the steps. A Call target can have one HomeKit doorbell.
 
+To let a doorbell ring for another Call target, open its menu on the page of the integration and select **Reconfigure**. The pairing and the name in Apple Home stay. If its Call target disappears from the Intercom's directory, the doorbell keeps its video and recordings but no longer rings, and Home Assistant shows a repair notice.
+
 ## What you get in Apple Home
 
 ### Rings
@@ -109,8 +111,12 @@ Small cards in the picture can show the time and date, the name of the camera, h
 
 In previews, the cards cost next to nothing. In the live view they need encoded video:
 
-- While the night picture is active, the cards come with it. The picture is then a fifth smaller (864x1152, or 672x896 without a UniFi OS API key), so that a Raspberry Pi 4 keeps up.
-- By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded with 960x1280 pixels at 15 pictures per second, which takes about 1.3 cores of a Raspberry Pi 4.
+- While the night picture is active, the cards come with it. They add less than a tenth of a processor core to its cost, because only the lines of the picture that have cards are touched.
+- By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded.
+  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. That takes about two thirds of one core, where a live view without cards takes 0.15. Size and frame rate stay those of the camera (1200x1600 at 30 pictures per second).
+  - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
+
+If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`).
 
 Recordings and the camera in Home Assistant never show cards.
 

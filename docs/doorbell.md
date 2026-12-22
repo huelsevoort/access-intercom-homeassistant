@@ -6,11 +6,11 @@ Who can be rung, which doorbell fires, and what its event contains. [Back to the
 
 A **Call target** is an entry in the Intercom's directory that a visitor can ring, for example "Flat 2". It can ring Intercom Viewers, people in the UniFi Access app, or both.
 
-Every Call target gets its own device in Home Assistant, linked to the Intercom, even if nobody has rung it yet. It can also become a video doorbell in Apple Home, see [HomeKit doorbell](homekit.md). When you delete the entry in UniFi Access, the device disappears from Home Assistant.
+Every Call target gets its own device in Home Assistant, linked to the Intercom, even if nobody has rung it yet. It can also become a video doorbell in Apple Home, see [HomeKit doorbell](homekit.md). When you delete the entry in UniFi Access, the device disappears from Home Assistant about 10 minutes later. If two Intercoms list the same Call target, it stays one device, and its doorbell rings for both.
 
-The Intercom sends its directory over the live connection. If it stops doing so, the integration falls back to the Call targets it finds in the system log of UniFi Access.
+The Intercom sends its directory over the live connection. If it stops doing so, the integration falls back to the Call targets it finds in the system log of UniFi Access. It then removes none of them by itself. You can delete a Call target on its device page once neither the directory nor the system log names it.
 
-The names come from the last 30 days of the system log, without the order number of the directory. A Call target that has not been rung in that time carries the name of the Intercom Viewer it rings, until its first Ring brings the real name.
+The names come from Rings and the last 30 days of the system log, without the order number of the directory, and the integration remembers them. A Call target that nobody has rung yet carries the name of the Intercom Viewer it rings, until its first Ring brings the real name. For the same reason, a new name in the directory arrives with the next Ring. The device takes it over unless you gave it a name of your own; entity ids stay.
 
 ## Rings
 

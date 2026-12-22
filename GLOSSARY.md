@@ -21,7 +21,7 @@ A door in UniFi Access that an **Intercom** can release, with its lock and door 
 _Avoid_: Lock (as a synonym for the whole door), gate
 
 **Call target**:
-An entry in the **Intercom**'s directory that a visitor selects to ring. It rings its own set of recipients (**Intercom Viewers** and/or Access app users), not necessarily one Access user.
+An entry in the directory of one or more **Intercoms** that a visitor selects to ring. It rings its own set of recipients (**Intercom Viewers** and/or Access app users), not necessarily one Access user.
 _Avoid_: Directory person, recipient, receiver, door guard
 
 **Ring**:
@@ -35,3 +35,11 @@ _Avoid_: Two-way audio, intercom audio, backchannel
 **HomeKit doorbell**:
 A video doorbell that the integration itself publishes in Apple Home for one **Call target**, rung by that **Call target**'s **Rings**, with live video, recordings, **Talkback** and the **Door**'s lock.
 _Avoid_: HomeKit camera, bridged doorbell, accessory (as a user-facing name)
+
+**Camera picture**:
+A still picture of what the **Intercom**'s camera sees.
+_Avoid_: Snapshot, still, thumbnail
+
+**Preview**:
+The **Camera picture** that Apple Home shows for a **HomeKit doorbell** outside the live view.
+_Avoid_: Snapshot, HomeKit picture

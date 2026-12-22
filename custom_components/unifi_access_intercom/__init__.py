@@ -17,26 +17,23 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.helpers.typing import ConfigType
 from unifi_access_intercom import UnifiAccessClient
 
+from .call_targets import async_remove_stored
 from .const import CONF_VERIFY_SSL, DOMAIN
 from .coordinator import (
     MAINTENANCE_INTERVAL,
     UnifiAccessIntercomConfigEntry,
     UnifiAccessIntercomCoordinator,
-    call_targets_signal,
 )
 from .crop import async_register_crop_views
 from .day_detail import scene_file
 from .entity import (
     StaleDevices,
-    async_known_call_targets,
     async_register_devices,
-    async_sync_call_target_devices,
     topology_item_ids,
 )
 from .fallback import RingFallback
@@ -87,6 +84,7 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     entry.async_on_unload(coordinator.async_cancel_grace)
+    entry.async_on_unload(coordinator.call_targets.async_stop)
     async_register_devices(hass, entry, coordinator.data)
 
     stale = StaleDevices(hass, entry)
@@ -97,17 +95,11 @@ async def async_setup_entry(
         if coordinator.last_update_success:
             async_register_devices(hass, entry, coordinator.data)
             stale.async_check(coordinator.data)
+            coordinator.call_targets.async_follow(coordinator.data)
 
     # Added before the platforms' listeners, so devices exist first.
     entry.async_on_unload(coordinator.async_add_listener(sync_devices))
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass,
-            call_targets_signal(entry),
-            callback(lambda: async_sync_call_target_devices(hass, entry)),
-        )
-    )
-    coordinator.async_remember_call_targets(async_known_call_targets(hass, entry))
+    await coordinator.call_targets.async_load(coordinator.data)
     ring_webhook = RingWebhook(hass, entry, coordinator)
     fallback = RingFallback(hass, entry, coordinator)
     coordinator.webhook = ring_webhook
@@ -189,7 +181,8 @@ async def async_unload_entry(
 async def async_remove_entry(
     hass: HomeAssistant, entry: UnifiAccessIntercomConfigEntry
 ) -> None:
-    """Delete the HomeKit doorbells' state (pairings and keys)."""
+    """Delete the HomeKit doorbells' state (pairings and keys) and the names."""
+    await async_remove_stored(hass, entry.entry_id)
     await hass.async_add_executor_job(_remove_homekit_state, hass, entry.entry_id)
 
 
@@ -208,7 +201,7 @@ async def async_remove_config_entry_device(
     """Let the owner delete a device only once the controller dropped it."""
     coordinator = entry.runtime_data
     ids = {i for d, i in device.identifiers if d == DOMAIN}
-    if any(coordinator.async_forget_call_target(i) for i in ids):
+    if any(coordinator.call_targets.async_forget(i) for i in ids):
         return True
     current = topology_item_ids(coordinator.data) | coordinator.call_targets.keys()
     return not ids & current
