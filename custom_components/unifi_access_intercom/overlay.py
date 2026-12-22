@@ -200,7 +200,7 @@ class InfoCards:
         detail = homekit.day_detail if homekit else None
         if homekit is None or detail is None:
             return Card("night", texts["night"], texts["off"])
-        if homekit.night is not None and homekit.night.paused:
+        if homekit.encoder is not None and homekit.encoder.paused:
             return Card("warning", texts["night"], texts["paused"], Tone.WARNING)
         stage, scene = detail.stage, detail.scene
         text = texts[stage].format(
@@ -237,8 +237,8 @@ async def _async_has_chip(
 ) -> bool:
     """Say whether cards by day are drawn on the video chip."""
     homekit = entry.runtime_data.homekit
-    if homekit and homekit.night and entry_layout(entry).encodes_by_day:
-        return homekit.night.chip  # it was tried
+    if homekit and homekit.encoder and entry_layout(entry).encodes_by_day:
+        return homekit.encoder.chip  # it was tried
     return await hass.async_add_executor_job(present)
 
 

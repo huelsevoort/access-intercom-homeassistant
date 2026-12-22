@@ -16,6 +16,12 @@ args = sys.argv[1:]
 if log := os.environ.get("FAKE_FFMPEG_LOG"):
     with open(log, "a") as f:
         f.write(json.dumps(args) + "\n")
+if pids := os.environ.get("FAKE_FFMPEG_PIDS"):
+    # One line per run: its process, and which earlier ones still ran.
+    with open(pids, "a+") as f:
+        f.seek(0)
+        before = [json.loads(line)[0] for line in f]
+        f.write(json.dumps([os.getpid(), [p for p in before if os.path.exists(f"/proc/{p}")]]) + "\n")
 out = sys.stdout.buffer
 
 
