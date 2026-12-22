@@ -91,6 +91,11 @@ def unit_starts(data: bytes) -> Iterator[tuple[int, int]]:
         index = starts.find(1, index + 1)
 
 
+def pictures_in(data: bytes) -> int:
+    """Count the pictures that start in the stream's data."""
+    return sum(pid == VIDEO_PID for _, pid in unit_starts(data))
+
+
 def is_keyframe(data: bytes, offset: int) -> bool:
     """Whether the packet has the random access flag in its adaptation field."""
     return bool(
@@ -242,14 +247,18 @@ class TsPrebuffer:
         with contextlib.suppress(ValueError):
             self._replays.remove(replay)
 
-    def recent(self, back_s: float) -> bytes | None:
+    def recent(
+        self, back_s: float, max_age_s: float = MAX_KEYFRAME_AGE_S
+    ) -> bytes | None:
         """Return at least ``back_s`` seconds up to the last complete picture.
+
+        None if nothing arrived for ``max_age_s``.
 
         Starts at the newest keyframe that is that old, else at the oldest.
         """
         now = self._clock()
         keys = [i for i, chunk in enumerate(self._ring) if chunk.key]
-        if not keys or self._ring[-1].arrived < now - MAX_KEYFRAME_AGE_S:
+        if not keys or self._ring[-1].arrived < now - max_age_s:
             return None
         old = [i for i in keys if self._ring[i].arrived <= now - back_s]
         start = old[-1] if old else keys[0]
@@ -271,19 +280,18 @@ class TsPrebuffer:
             return None
         # What arrived with the first chunk belongs to the time before it.
         chunks = list(itertools.islice(self._ring, 1, None))
-        pictures = sum(
-            pid == VIDEO_PID for chunk in chunks for _, pid in unit_starts(chunk.data)
-        )
+        pictures = sum(pictures_in(chunk.data) for chunk in chunks)
         size = sum(len(chunk.data) for chunk in chunks)
         return round(pictures / span), size * 8 / 1000 / span
 
-    def last_keyframe(self) -> bytes | None:
+    def last_keyframe(self, since: float = float("-inf")) -> bytes | None:
         """Return PAT, PMT and exactly the newest complete keyframe.
 
         For a snapshot. A keyframe is complete once the next picture starts;
-        while one is still arriving, the one before it is used.
+        while one is still arriving, the one before it is used. None if it is
+        from before ``since``.
         """
-        oldest = self._clock() - MAX_KEYFRAME_AGE_S
+        oldest = max(since, self._clock() - MAX_KEYFRAME_AGE_S)
         for i in range(len(self._ring) - 1, -1, -1):
             chunk = self._ring[i]
             if chunk.arrived < oldest:

@@ -185,7 +185,14 @@ async def test_ring_fires_intercom_and_call_target(
         )
 
 
-@pytest.mark.parametrize(("code", "expected"), [(105, "missed"), (108, "ring")])
+@pytest.mark.parametrize(
+    ("code", "expected", "noted"),
+    [
+        (400, "answered", "answered (code 400)"),
+        (105, "missed", "missed (code 105)"),
+        (108, "ring", "ended (code 108), no event"),
+    ],
+)
 async def test_outcomes(
     hass: HomeAssistant,
     loaded: MagicMock,
@@ -194,11 +201,19 @@ async def test_outcomes(
     hass_client_no_auth: ClientSessionGenerator,
     code: int,
     expected: str,
+    noted: str,
 ) -> None:
     await _post(hass_client_no_auth, config_entry, incoming())
     await _post(hass_client_no_auth, config_entry, completed(code))
     await hass.async_block_till_done()
     assert _event_state(hass, entity_registry, A).attributes["event_type"] == expected
+    # The diagnostics tell how it ended, also when no event says so.
+    coordinator = config_entry.runtime_data
+    assert coordinator.journal.as_diagnostics()[-1].endswith(f"[ring] {noted}")
+    assert coordinator.rings.as_diagnostics()["webhook_events"] == {
+        "access.doorbell.incoming": 1,
+        "access.doorbell.completed": 1,
+    }
 
 
 async def test_repeats_and_unknown_requests_fire_once(

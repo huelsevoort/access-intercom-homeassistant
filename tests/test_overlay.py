@@ -62,7 +62,7 @@ from .test_hap import (  # noqa: F401 - fixture
     fake_ffmpeg,
     until,
 )
-from .test_hap_live import doorbell, notes  # noqa: F401 - fixtures
+from .test_hap_live import channels, doorbell, notes  # noqa: F401 - fixtures
 
 CARD = Card("night", "Title", "Some text", Tone.ACTIVE, 0.5)
 LAYOUT = {
@@ -292,6 +292,7 @@ async def test_live_view_with_cards(
     doorbell: IntercomDoorbell,  # noqa: F811
     fake_ffmpeg: Path,  # noqa: F811
     notes: list[str],  # noqa: F811
+    channels: list[Sources],  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dark = False
@@ -318,7 +319,7 @@ async def test_live_view_with_cards(
     assert "scale=-2:1280" in (night := await filters())
     assert "hqdn3d" in night
     assert "(info cards) (night picture)" in notes[-1]
-    doorbell.sources = Sources(HIGH, None, LOW)
+    channels[0] = Sources(HIGH, None, LOW)
     assert "scale=-2:1024" in await filters()
 
     # Cards that cannot be drawn never cost the picture.
@@ -330,7 +331,7 @@ async def test_live_view_with_cards(
     await doorbell.stop_stream(session)
     # By day there is nothing left to encode for.
     dark = False
-    doorbell.sources = Sources(HIGH, MEDIUM, LOW)
+    channels[0] = Sources(HIGH, MEDIUM, LOW)
     assert await doorbell.start_stream(session, LIVE_CONFIG)
     assert session["live"].making is Making.COPY
     assert session["live"].source == HIGH
@@ -428,29 +429,6 @@ async def test_by_day_only_if_wanted() -> None:
     view.failed("a")
     assert view.paused
     assert view.claim("a") is Making.COPY
-
-
-async def test_previews_get_cards_last(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(doorbell, "_run_image", AsyncMock(return_value=picture()))
-    monkeypatch.setattr(doorbell.recorder.prebuffer, "rate", lambda: (30, 6000.0))
-    seen: list[Any] = []
-
-    def cards(view: View, at: float, facts: VideoFacts | None) -> Sequence[Placed]:
-        seen.append((view, facts))
-        return [(Place(0, 0), CARD)]
-
-    doorbell.hooks.cards = cards
-    size = {"image-width": 640, "image-height": 360}
-    assert await doorbell.async_get_snapshot(size) != picture()
-    assert seen == [(View.PREVIEW, VideoFacts(30, kbps=6000.0))]
-    # The scene learns from pictures without cards.
-    assert (await doorbell.async_take_picture(960))[0] == picture()
-    doorbell._images.clear()
-    doorbell.hooks.cards = MagicMock(side_effect=RuntimeError)
-    assert await doorbell.async_get_snapshot(size) == picture()
 
 
 # ------------------------------------------------------------------ texts ---

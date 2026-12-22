@@ -22,7 +22,7 @@ from custom_components.unifi_access_intercom.day_detail import (
     Stage,
     scene_file,
 )
-from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
+from custom_components.unifi_access_intercom.hap.camera_picture import PictureError
 from custom_components.unifi_access_intercom.hap.scene import (
     DAY_KEEP,
     DAY_NEEDED,
@@ -277,7 +277,7 @@ async def test_learning_by_day_and_night(hass: HomeAssistant, storage: Path) -> 
         await detail.async_learn()
         assert detail.scene.ready
 
-        take.side_effect = SnapshotError("no camera")
+        take.side_effect = PictureError("no camera")
         with patch.object(detail.scene, "night_due", return_value=True):
             await detail.async_learn()
             stages = [detail.stage]

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -28,13 +28,11 @@ from unifi_access_intercom import (
     AccessMethods,
     DeviceKind,
     DeviceUpdate,
-    DoorbellIncoming,
     EmergencyStatus,
     EventStream,
     LocationUpdate,
     LockRule,
     LogAdded,
-    LogRing,
     SettingUpdate,
     Topology,
     UnifiAccessAuthenticationError,
@@ -45,18 +43,11 @@ from unifi_access_intercom import (
 
 from .call_targets import CallTargets
 from .const import DOMAIN
-from .firmware import (
-    UPDATES_TOPIC,
-    firmware_from_device,
-    firmware_from_upgrade_logs,
-)
 from .journal import async_get_journal
-from .rings import RingEvent, RingEventType, RingTracker
+from .ring_source import RingSource
 
 if TYPE_CHECKING:
-    from .fallback import RingFallback
     from .homekit import HomeKitDoorbells
-    from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -81,8 +72,6 @@ NAME_BACKFILL: Final = timedelta(days=30)
 # How far back the system log is read for firmware upgrades.
 FIRMWARE_BACKFILL: Final = timedelta(days=365)
 
-# The log type of Door unlocks, which missed Rings are filed under as well.
-MISSED_RING_LOG_TYPE: Final = "access.door.unlock"
 # Refusals in a row by config entry; kept while setup is tried again.
 _REJECTIONS: HassKey[dict[str, int]] = HassKey(f"{DOMAIN}_token_rejections")
 
@@ -130,17 +119,24 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._stream = EventStream(
             client, self._handle_event, on_connection=self._handle_connection
         )
+        # Messages by name, to tell one that never came from one not understood.
+        self._received: Counter[str] = Counter()
         self.call_targets = CallTargets(
             hass, entry, lambda: self.connected and self.last_update_success
         )
-        self.rings = RingTracker(hass, entry)
+        self.rings = RingSource(
+            hass,
+            entry,
+            client,
+            self.journal,
+            self.call_targets,
+            self.async_set_firmware,
+        )
         self.lock_rules: dict[str, LockRule] = {}
         # What each Door last pushed about its lock rule.
         self._pushed_rules: dict[str, str] = {}
         self.emergency: EmergencyStatus | None = None
         self.access_methods: dict[str, AccessMethods] = {}
-        self.webhook: RingWebhook | None = None
-        self.fallback: RingFallback | None = None
         self.homekit: HomeKitDoorbells | None = None
         self.site_intercom_id: str | None = None
         # Firmware by device id, from the log at setup and then from events.
@@ -208,8 +204,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
             except UnifiAccessError as err:
                 _LOGGER.debug("Hourly read failed: %s", err)
                 self.journal.add("connection", "the hourly read failed")
-        if self.webhook is not None:
-            await self.webhook.async_ensure()
+        await self.rings.async_check()
 
     # ------------------------------------------------------- token checks ---
 
@@ -316,13 +311,13 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         Events correct it later; a failure only leaves the version empty.
         """
         try:
-            hits = await self.client.get_system_logs(
-                topic=UPDATES_TOPIC, since=dt_util.utcnow() - FIRMWARE_BACKFILL
+            upgraded = await self.client.get_upgraded_firmware(
+                since=dt_util.utcnow() - FIRMWARE_BACKFILL
             )
         except UnifiAccessError as err:
             _LOGGER.debug("Could not read firmware upgrades from the log: %s", err)
             return
-        for device_id, firmware in firmware_from_upgrade_logs(hits).items():
+        for device_id, firmware in upgraded.items():
             self.firmware.setdefault(device_id, firmware)
         # Listeners include the device sync, which writes sw_version.
         self.async_update_listeners()
@@ -344,73 +339,14 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         await asyncio.wait(tasks, timeout=BACKFILL_LIMIT_S)
 
     @callback
-    def async_set_firmware_from(self, device: object) -> None:
-        """Take the firmware of a device object from an event or delivery."""
-        if (found := firmware_from_device(device)) is None:
+    def async_set_firmware(self, device_id: str | None, firmware: str | None) -> None:
+        """Take a device's firmware from an event or delivery that names it."""
+        if device_id is None or firmware is None:
             return
-        device_id, firmware = found
         if self.firmware.get(device_id) != firmware:
             self.firmware[device_id] = firmware
             # Listeners include the device sync, which writes sw_version.
             self.async_update_listeners()
-
-    @callback
-    def async_handle_ring_start(self, ring: DoorbellIncoming, at: datetime) -> None:
-        """Fire a Ring from the webhook and learn the Call target's name.
-
-        ``at`` is the controller's time of the delivery.
-        """
-        if ring.request_id is None:
-            return
-        if ring.call_target_id and ring.call_target_name:
-            self.call_targets.async_learn_from_ring(
-                ring.call_target_id, ring.call_target_name
-            )
-        known = self.call_targets.get(ring.call_target_id or "")
-        if self.rings.async_ring(
-            RingEvent(
-                type=RingEventType.RING,
-                intercom_id=ring.device_id or (known.intercom_id if known else None),
-                request_id=ring.request_id,
-                call_target_id=ring.call_target_id,
-                call_target_name=known.name if known else ring.call_target_name,
-                capture_path=ring.capture_path,
-            ),
-            at,
-        ):
-            self.journal.add("ring", "rang (webhook)")
-
-    @callback
-    def async_handle_log_ring(
-        self, ring: LogRing, *, max_age: timedelta | None = None
-    ) -> bool:
-        """Fire a Ring found in the log; return whether the webhook missed it.
-
-        One older than ``max_age`` is only noted: the visitor is gone.
-        """
-        if ring.call_target_id and ring.call_target_name:
-            self.call_targets.async_learn_from_ring(
-                ring.call_target_id, ring.call_target_name
-            )
-        known = self.call_targets.get(ring.call_target_id or "")
-        event = RingEvent(
-            type=RingEventType.RING,
-            intercom_id=ring.intercom_id or (known.intercom_id if known else None),
-            request_id=ring.log_id,
-            call_target_id=ring.call_target_id,
-            call_target_name=known.name if known else ring.call_target_name,
-            capture_path=None,
-        )
-        now = dt_util.utcnow()
-        at = ring.published or now
-        if self.rings.is_known(event, at):
-            return False
-        age = f"{(now - at).total_seconds():.0f} s"
-        if max_age is not None and now - at > max_age:
-            self.journal.add("ring", f"found in the log after {age}, too late to ring")
-            return True
-        self.journal.add("ring", f"rang (log, after {age})")
-        return self.rings.async_ring(event, at)
 
     def traffic(self) -> dict[str, Any]:
         """Return how requests and the event stream went, for diagnostics."""
@@ -422,6 +358,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 "frames": stream.frames,
                 "unreadable": stream.unreadable,
                 "last_frame_at": stream.last_frame_at,
+                "events": dict(sorted(self._received.items())),
             },
         }
 
@@ -461,6 +398,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
 
     @callback
     def _handle_event(self, event: AccessEvent) -> None:
+        self._received[event.name] += 1
         if isinstance(event, DeviceUpdate):
             self._handle_device_update(event)
         elif isinstance(event, LocationUpdate):
@@ -472,9 +410,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 async_dispatcher_send(
                     self.hass, access_signal(self.config_entry), event.access
                 )
-            elif event.log_type == MISSED_RING_LOG_TYPE and self.fallback is not None:
-                # An unlock entry that is no access attempt: a missed Ring.
-                self.fallback.async_ring_missed()
+            elif event.maybe_missed_ring:
+                self.rings.async_ring_missed()
 
     @callback
     def _handle_setting_update(self, event: SettingUpdate) -> None:
@@ -495,7 +432,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
 
     @callback
     def _handle_location_update(self, event: LocationUpdate) -> None:
-        door = next((d for d in self.data.doors if d.id == event.location_id), None)
+        door = self.data.door(event.location_id)
         if door is None:
             return
         # A rename, or a new Door thumbnail (read back with its timestamp).
@@ -515,16 +452,11 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     def _check_pushed_rule(self, door_id: str, event: LocationUpdate) -> None:
         """Read the lock rule again when the Door reports another one.
 
-        A Door's ``state`` names the rule it is held by and leaves it out
-        when there is none. The fields are undocumented, so a change in them
-        is only taken as a hint to ask the documented API.
+        What a Door reports is undocumented, so a change in it is only taken
+        as a hint to ask the documented API.
         """
-        state = event.data.get("state")
-        if not isinstance(state, dict) or "lock" not in state:
+        if (pushed := event.lock_rule_state) is None:
             return
-        pushed = json.dumps(
-            [state.get("remain_lock"), state.get("remain_unlock")], sort_keys=True
-        )
         if self._pushed_rules.get(door_id) != pushed:
             self._pushed_rules[door_id] = pushed
             self.config_entry.async_create_background_task(
@@ -537,21 +469,9 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     def _handle_device_update(self, event: DeviceUpdate) -> None:
         if event.device_id is None:
             return
-        self.async_set_firmware_from(event.data)
+        self.async_set_firmware(event.device_id, event.firmware)
         topology = self.data
-        device = next(
-            (
-                d
-                for d in (
-                    *topology.intercoms,
-                    *topology.viewers,
-                    *topology.hubs,
-                    *topology.unknown_devices,
-                )
-                if d.id == event.device_id
-            ),
-            None,
-        )
+        device = topology.device(event.device_id)
         # A new Intercom may send its directory before the Topology has it.
         if event.call_targets is not None and (
             device is None or device.kind is DeviceKind.INTERCOM
@@ -615,10 +535,9 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self.config_entry.async_create_background_task(
             self.hass, self.async_refresh(), "unifi_access_intercom resync"
         )
-        if self.webhook is not None:
-            self.config_entry.async_create_background_task(
-                self.hass, self.webhook.async_ensure(), "unifi_access_intercom webhook"
-            )
+        self.config_entry.async_create_background_task(
+            self.hass, self.rings.async_check(), "unifi_access_intercom webhook"
+        )
 
     @callback
     def async_cancel_grace(self) -> None:

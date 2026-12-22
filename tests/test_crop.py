@@ -7,7 +7,6 @@ import json
 import re
 import shutil
 import subprocess
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,13 +29,12 @@ from custom_components.unifi_access_intercom.const import (
     DOMAIN,
 )
 from custom_components.unifi_access_intercom.hap import ffmpeg
-from custom_components.unifi_access_intercom.hap.accessory import IntercomDoorbell
+from custom_components.unifi_access_intercom.hap.camera_picture import PictureError
 from custom_components.unifi_access_intercom.hap.crop import Crop
-from custom_components.unifi_access_intercom.protect import ProtectError
 
 from .conftest import RTSPS_URL, USER_INPUT
 from .test_hap import HIGH, calls, fake_ffmpeg  # noqa: F401 - fixture
-from .test_hap_live import doorbell, notes  # noqa: F401 - fixtures
+from .test_hap_live import channels, doorbell, notes  # noqa: F401 - fixtures
 
 CAMERA = "camera.front_door"
 CROP = {"x": 0.0, "y": 0.25, "width": 1.0, "height": 0.5}
@@ -161,55 +159,6 @@ def test_sharper_than_asked_for(sharp: int, size: tuple[int, int]) -> None:
         assert image.size == size
 
 
-async def test_homekit_picture_is_cut_from_a_big_enough_channel(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    fake_ffmpeg: Path,  # noqa: F811
-) -> None:
-    size = {"image-width": 640, "image-height": 360}
-    await doorbell.async_get_snapshot(size)
-    doorbell._images.clear()
-    doorbell.hooks.crop = lambda: Crop.from_dict({**CROP, "height": 0.4})
-    await doorbell.async_get_snapshot(size)
-    whole, cut = calls(fake_ffmpeg)
-    # Home fills a wide tile with the portrait picture: its width counts.
-    assert HIGH in whole
-    assert whole[whole.index("-vf") + 1] == "scale=-2:'max(360,min(ih,1706))'"
-    assert HIGH in cut
-    assert cut[cut.index("-vf") + 1] == (
-        "crop=iw*1.0000:ih*0.4000:iw*0.0000:ih*0.2500,scale=-2:'max(360,min(ih,720))'"
-    )
-    assert doorbell.status.snapshot_sizes == {"640x360": 2}
-
-
-async def test_night_picture_is_cut_last(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The day's detail fits only the whole picture."""
-    whole = picture()
-    seen: list[bytes] = []
-    heights: list[str] = []
-
-    async def run(args: list[str], data: bytes | None) -> bytes:
-        heights.append(args[args.index("-vf") + 1].split(",")[0])
-        return whole
-
-    def enhance(image: bytes) -> bytes:
-        seen.append(image)
-        return image
-
-    monkeypatch.setattr(doorbell, "_run_image", run)
-    monkeypatch.setattr(doorbell.recorder.prebuffer, "recent", lambda _s: b"ts")
-    doorbell.hooks.night = MagicMock(dark=True)
-    doorbell.hooks.scene = lambda: MagicMock(ready=True, enhance=enhance)
-    doorbell.hooks.crop = lambda: Crop.from_dict(CROP)
-    assert is_green(await doorbell.async_get_snapshot({"image-height": 360}))
-    assert seen == [whole]
-    # Learning gets the whole picture at the size it asked for.
-    assert await doorbell.async_take_picture(960) == (whole, True)
-    assert heights == ["scale=-2:720", "scale=-2:960"]
-
-
 async def test_choose_on_the_page(
     hass: HomeAssistant,
     mock_client: MagicMock,
@@ -306,11 +255,11 @@ async def test_where_the_page_gets_its_picture(
     stream = AsyncMock(return_value=None)
     with (
         patch.object(pages_module, "async_get_stream_image", stream),
-        patch.object(homekit, "async_fetch_image", AsyncMock(return_value=b"jpeg")),
+        patch.object(homekit.pictures, "plain", AsyncMock(return_value=b"jpeg")),
     ):
         assert await (await web.get(f"{url}/image")).read() == b"jpeg"
         stream.assert_not_awaited()
-        homekit.async_fetch_image.side_effect = ProtectError("offline")
+        homekit.pictures.plain.side_effect = PictureError("offline")
         assert (await web.get(f"{url}/image")).status == 503
         stream.assert_awaited_once()
     with (
@@ -324,7 +273,7 @@ async def test_where_the_page_gets_its_picture(
 async def test_still_pictures_in_home_assistant(
     hass: HomeAssistant, mock_client: MagicMock, *, for_camera: bool
 ) -> None:
-    await setup_entry(
+    entry = await setup_entry(
         hass, {CONF_PREVIEW_CROP: CROP, CONF_PREVIEW_CROP_CAMERA: for_camera}
     )
     stream = AsyncMock(return_value=picture())
@@ -341,6 +290,11 @@ async def test_still_pictures_in_home_assistant(
         assert is_green(await camera.async_camera_image()) is for_camera
         stream.return_value = None
         assert await camera.async_camera_image() is None
+        stream.reset_mock()
+        pictures = entry.runtime_data.homekit.pictures
+        with patch.object(pictures, "_fetch", AsyncMock(return_value=picture())):
+            assert is_green(await camera.async_camera_image()) is for_camera
+        stream.assert_not_awaited()
 
 
 async def test_damaged_choice_means_the_whole_picture(

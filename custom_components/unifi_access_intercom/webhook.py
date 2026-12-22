@@ -1,4 +1,4 @@
-"""The controller webhook that delivers Rings to Home Assistant.
+"""The controller webhook as a source of Rings: keep it alive, check deliveries.
 
 On setup an HA webhook is registered and a controller endpoint pointed at
 it (reusing ours if it survived a crash, so reloads never pile up
@@ -6,19 +6,23 @@ endpoints); on unload both go away again. In between the endpoint is looked
 after: a failed registration is tried again, and every hour and after each
 reconnect the endpoint is checked, because someone may have deleted it, the
 controller may have been restored, or Home Assistant's address changed.
+What happens is reported to ``RingSource``, which decides what it means.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
-from datetime import UTC, datetime
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from aiohttp.web import Request, Response
 from homeassistant.components import webhook
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.network import NoURLAvailableError
@@ -26,22 +30,16 @@ from homeassistant.util import dt as dt_util
 from unifi_access_intercom import (
     RING_WEBHOOK_EVENTS,
     SIGNATURE_HEADER,
-    DoorbellCompleted,
-    DoorbellIncoming,
+    UnifiAccessClient,
     UnifiAccessError,
     WebhookDelivery,
     WebhookEndpoint,
-    parse_webhook,
-    verify_signature,
+    WebhookSignatureError,
+    read_delivery,
 )
 
 from .const import CONF_WEBHOOK_ID, DOMAIN
-
-if TYPE_CHECKING:
-    from .coordinator import (
-        UnifiAccessIntercomConfigEntry,
-        UnifiAccessIntercomCoordinator,
-    )
+from .journal import Journal
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -53,10 +51,18 @@ RETRY_MAX_S: Final = 1800
 RENEW_PAUSE_S: Final = 3600
 
 
-def _sent_at(header: str) -> datetime:
-    """Return the controller's time in a ``Signature`` header that was accepted."""
-    parts = dict(part.strip().partition("=")[::2] for part in header.split(","))
-    return datetime.fromtimestamp(int(parts["t"]), UTC)
+@dataclass(frozen=True, slots=True)
+class WebhookReports:
+    """Whom to tell what happens to the webhook."""
+
+    # The endpoint is in place and delivers to this URL.
+    registered: Callable[[str], None]
+    # There is no endpoint, and why.
+    failed: Callable[[str], None]
+    # A delivery had a wrong signature.
+    refused: Callable[[], None]
+    # A valid delivery came; None if it is no event.
+    delivered: Callable[[WebhookDelivery | None], None]
 
 
 class RingWebhook:
@@ -65,13 +71,17 @@ class RingWebhook:
     def __init__(
         self,
         hass: HomeAssistant,
-        entry: UnifiAccessIntercomConfigEntry,
-        coordinator: UnifiAccessIntercomCoordinator,
+        entry: ConfigEntry,
+        client: UnifiAccessClient,
+        journal: Journal,
+        reports: WebhookReports,
     ) -> None:
         """Set up nothing yet; ``async_start`` registers."""
         self._hass = hass
         self._entry = entry
-        self._coordinator = coordinator
+        self._client = client
+        self._journal = journal
+        self._reports = reports
         self._webhook_id: str = entry.data.get(CONF_WEBHOOK_ID) or ""
         self._endpoint: WebhookEndpoint | None = None
         self._registered = False
@@ -84,6 +94,7 @@ class RingWebhook:
         self.error: str | None = None
         # For diagnostics.
         self.deliveries = 0
+        self.events: Counter[str] = Counter()
         self.rejected = 0
         self.last_delivery: datetime | None = None
 
@@ -159,7 +170,6 @@ class RingWebhook:
         self.error = error
         if self._stopped:
             return
-        coordinator = self._coordinator
         if self._failures == 0:
             _LOGGER.log(
                 logging.WARNING if self._endpoint is None else logging.DEBUG,
@@ -167,9 +177,9 @@ class RingWebhook:
                 "trying again: %s",
                 error,
             )
-            coordinator.journal.add("webhook", "could not register or check it")
-        if self._endpoint is None and coordinator.fallback is not None:
-            coordinator.fallback.async_registration_failed(error)
+            self._journal.add("webhook", "could not register or check it")
+        if self._endpoint is None:
+            self._reports.failed(error)
         delay = min(RETRY_MIN_S * 2 ** min(self._failures, 10), RETRY_MAX_S)
         self._failures += 1
         self._retry = async_call_later(
@@ -182,7 +192,6 @@ class RingWebhook:
 
     @callback
     def _succeeded(self, endpoint: WebhookEndpoint, url: str) -> None:
-        coordinator = self._coordinator
         old, self._endpoint = self._endpoint, endpoint
         if old is None and self._failures:
             _LOGGER.info("The Ring webhook is registered on the controller now")
@@ -190,14 +199,13 @@ class RingWebhook:
         self._failures = 0
         if old is None or (old.id, old.secret) != (endpoint.id, endpoint.secret):
             self._bad_signature_logged = False
-            coordinator.journal.add("webhook", "registered on the controller")
-        if coordinator.fallback is not None:
-            coordinator.fallback.async_registered(url)
+            self._journal.add("webhook", "registered on the controller")
+        self._reports.registered(url)
 
     async def _async_register_endpoint(
         self, url: str, *, renew: bool
     ) -> WebhookEndpoint:
-        client = self._coordinator.client
+        client = self._client
         ours = [e for e in await client.list_webhooks() if e.name == self.name]
         current = self._endpoint
         # Ours first: the listing may leave the secret out, we still know it.
@@ -234,7 +242,7 @@ class RingWebhook:
                 return
             self._endpoint = None
             try:
-                await self._coordinator.client.delete_webhook(endpoint.id)
+                await self._client.delete_webhook(endpoint.id)
             except UnifiAccessError as err:
                 _LOGGER.warning("Could not delete the controller webhook: %s", err)
 
@@ -246,44 +254,30 @@ class RingWebhook:
         endpoint = self._endpoint
         if endpoint is None or not endpoint.secret:
             return Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
-        signature = request.headers.get(SIGNATURE_HEADER)
-        if signature is None or not verify_signature(endpoint.secret, signature, body):
+        try:
+            delivery = read_delivery(
+                endpoint.secret, request.headers.get(SIGNATURE_HEADER), body
+            )
+        except WebhookSignatureError:
             self._reject()
             return Response(status=HTTPStatus.UNAUTHORIZED)
         self.deliveries += 1
         self.last_delivery = dt_util.utcnow()
-        if self._coordinator.fallback is not None:
-            self._coordinator.fallback.async_webhook_delivered()
-        if (delivery := parse_webhook(body)) is not None:
-            self._async_dispatch(delivery, _sent_at(signature))
+        if delivery is not None:
+            self.events[delivery.name] += 1
+        self._reports.delivered(delivery)
         return Response(status=HTTPStatus.OK)
 
     @callback
     def _reject(self) -> None:
         """Note a delivery with a wrong signature and get a fresh secret."""
         self.rejected += 1
-        if self._coordinator.fallback is not None:
-            self._coordinator.fallback.async_webhook_bad_signature()
+        self._reports.refused()
         if not self._bad_signature_logged:
             self._bad_signature_logged = True
-            self._coordinator.journal.add(
-                "webhook", "refused a wrongly signed delivery"
-            )
+            self._journal.add("webhook", "refused a wrongly signed delivery")
             _LOGGER.warning(
                 "Rejected a webhook delivery with a bad signature; "
                 "further ones are rejected silently"
             )
         self.async_renew()
-
-    @callback
-    def _async_dispatch(self, delivery: WebhookDelivery, sent_at: datetime) -> None:
-        coordinator = self._coordinator
-        coordinator.async_set_firmware_from(delivery.data.get("device"))
-        if isinstance(delivery, DoorbellIncoming):
-            coordinator.async_handle_ring_start(delivery, sent_at)
-        elif (
-            isinstance(delivery, DoorbellCompleted)
-            and delivery.request_id
-            and coordinator.rings.async_outcome(delivery.request_id, delivery.outcome)
-        ):
-            coordinator.journal.add("ring", delivery.outcome.value)

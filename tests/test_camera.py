@@ -246,7 +246,7 @@ async def test_snapshot_comes_from_the_stream(
     await _setup(hass, camera_entry)
     frame = b"\xff\xd8\xff\xe0frame"
     with patch(
-        "homeassistant.components.camera.async_get_stream_image",
+        "custom_components.unifi_access_intercom.camera.async_get_stream_image",
         new=AsyncMock(return_value=frame),
     ) as from_stream:
         image = await async_get_image(hass, CAMERA)
