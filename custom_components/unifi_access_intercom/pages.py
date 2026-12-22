@@ -126,7 +126,7 @@ async def async_full_image(
     coordinator = entry.runtime_data
     if (homekit := coordinator.homekit) is not None:
         try:
-            return await homekit.async_fetch_image()
+            return await homekit.protect.snapshot()
         except ProtectError as err:
             _LOGGER.debug("No picture from Protect: %s", err)
     intercom = site_intercom(coordinator)

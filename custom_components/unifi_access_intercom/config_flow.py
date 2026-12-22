@@ -9,14 +9,6 @@ from ipaddress import ip_address
 from typing import Any, override
 
 import probatio
-from homeassistant.components.stream import (
-    CONF_VERIFY_SSL as STREAM_VERIFY_SSL,
-)
-from homeassistant.components.stream import (
-    StreamClientError,
-    StreamOpenClientError,
-    async_check_stream_client_error,
-)
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigEntryState,
@@ -28,7 +20,6 @@ from homeassistant.config_entries import (
 from homeassistant.config_entries import OptionsFlow as BaseOptionsFlow
 from homeassistant.const import CONF_API_TOKEN, CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     NumberSelector,
@@ -84,7 +75,9 @@ from .discovery import (
 )
 from .overlay import OVERLAY_PAGE
 from .pages import PageSession, async_close_session, async_open_session
-from .protect import ProtectAuthError, ProtectClient, ProtectError
+from .protect import ProtectAuthError, ProtectError
+from .protect_camera import async_check_protect_key
+from .stream_url import InvalidStreamError, async_validate_stream
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -168,82 +161,6 @@ STEP_CAMERA_SCHEMA = probatio.Schema(
         ),
     }
 )
-
-
-async def async_validate_protect_key(
-    hass: HomeAssistant, host: str, key: str, *, verify_ssl: bool
-) -> None:
-    """Check the UniFi OS API key by listing Protect's cameras."""
-    client = ProtectClient(
-        async_get_clientsession(hass, verify_ssl=verify_ssl), host, key
-    )
-    try:
-        await client.find_camera("000000000000")
-    except ProtectAuthError as err:
-        error = "protect_invalid_auth"
-        raise InvalidStreamError(error) from err
-    except ProtectError as err:
-        error = "protect_cannot_connect"
-        raise InvalidStreamError(error) from err
-
-
-_STREAM_SCHEMES = frozenset({"rtsps", "rtsp"})
-_STREAM_ERRORS = {
-    StreamClientError.Unauthorized: "stream_unauthorized",
-    StreamClientError.Forbidden: "stream_unauthorized",
-    StreamClientError.NotFound: "stream_not_found",
-}
-
-
-class InvalidStreamError(Exception):
-    """The RTSPS URL is malformed or the stream does not open."""
-
-    def __init__(self, error: str) -> None:
-        """Carry the translation key of the form error."""
-        super().__init__(error)
-        self.error = error
-
-
-def normalize_stream_url(raw: str) -> str:
-    """Turn what the owner pasted into a URL HA's stream can open.
-
-    Protect's copy button adds ``?enableSrtp``. FFmpeg 9.1 opens the stream
-    either way (checked live), so it is dropped only to store one canonical
-    URL. Scrypted / Homebridge write RTSPS without SRTP as ``rtspx://``.
-    Plain ``rtsp://`` (port 7447) is accepted but never proposed.
-    """
-    try:
-        url = URL(raw.strip())
-    except ValueError as err:
-        error = "invalid_stream_url"
-        raise InvalidStreamError(error) from err
-    if url.scheme == "rtspx":
-        url = url.with_scheme("rtsps")
-    if url.scheme not in _STREAM_SCHEMES or not url.host:
-        error = "invalid_stream_url"
-        raise InvalidStreamError(error)
-    if "enableSrtp" in url.query:
-        url = url.without_query_params("enableSrtp")
-    return str(url)
-
-
-async def async_validate_stream(hass: HomeAssistant, raw: str) -> str:
-    """Open the stream once, TLS unverified, and return the URL to store."""
-    url = normalize_stream_url(raw)
-    try:
-        # HA annotates the options as str values, yet validates verify_ssl as bool.
-        await async_check_stream_client_error(
-            hass,
-            url,
-            {STREAM_VERIFY_SSL: False},  # type: ignore[dict-item]
-        )
-    except StreamOpenClientError as err:
-        error = _STREAM_ERRORS.get(err.error_code, "stream_failed")
-        raise InvalidStreamError(error) from err
-    except HomeAssistantError as err:
-        error = "stream_failed"
-        raise InvalidStreamError(error) from err
-    return url
 
 
 class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -479,23 +396,14 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         """Optionally take the Intercom's RTSPS URL from Protect."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            try:
-                camera = await self._camera_data(user_input)
-                protect = await self._protect_data(
-                    user_input,
-                    self._data[CONF_HOST],
-                    verify_ssl=self._data[CONF_VERIFY_SSL],
-                )
-            except InvalidStreamError as err:
-                field = (
-                    CONF_PROTECT_API_KEY
-                    if err.error.startswith("protect_")
-                    else CONF_RTSPS_URL
-                )
-                errors[field] = err.error
-            else:
+            camera, errors = await self._async_camera_data(
+                user_input,
+                self._data[CONF_HOST],
+                verify_ssl=self._data[CONF_VERIFY_SSL],
+            )
+            if not errors:
                 return self.async_create_entry(
-                    title=self._title, data={**self._data, **camera, **protect}
+                    title=self._title, data={**self._data, **camera}
                 )
         return self.async_show_form(
             step_id="camera",
@@ -567,19 +475,10 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                 if unique_id != entry.unique_id:
                     await self.async_set_unique_id(unique_id)
                     self._abort_if_unique_id_configured()
-                try:
-                    camera = await self._camera_data(user_input)
-                    protect = await self._protect_data(
-                        user_input, host, verify_ssl=user_input[CONF_VERIFY_SSL]
-                    )
-                except InvalidStreamError as err:
-                    field = (
-                        CONF_PROTECT_API_KEY
-                        if err.error.startswith("protect_")
-                        else CONF_RTSPS_URL
-                    )
-                    errors[field] = err.error
-                else:
+                camera, errors = await self._async_camera_data(
+                    user_input, host, verify_ssl=user_input[CONF_VERIFY_SSL]
+                )
+                if not errors:
                     data = {
                         k: v
                         for k, v in entry.data.items()
@@ -594,7 +493,6 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_PORT: user_input[CONF_PORT],
                             CONF_VERIFY_SSL: user_input[CONF_VERIFY_SSL],
                             **camera,
-                            **protect,
                         },
                     )
         return self.async_show_form(
@@ -622,14 +520,30 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
         self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return result
 
-    async def _protect_data(
+    async def _async_camera_data(
         self, user_input: dict[str, Any], host: str, *, verify_ssl: bool
-    ) -> dict[str, str]:
-        """Validate the UniFi OS API key; an empty field means none."""
-        if not (key := (user_input.get(CONF_PROTECT_API_KEY) or "").strip()):
-            return {}
-        await async_validate_protect_key(self.hass, host, key, verify_ssl=verify_ssl)
-        return {CONF_PROTECT_API_KEY: key}
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Check the camera fields; return what to store, or the form errors.
+
+        Both are optional: an empty field means no camera, or no Protect.
+        """
+        data: dict[str, str] = {}
+        if raw := (user_input.get(CONF_RTSPS_URL) or "").strip():
+            try:
+                data[CONF_RTSPS_URL] = await async_validate_stream(self.hass, raw)
+            except InvalidStreamError as err:
+                return {}, {CONF_RTSPS_URL: err.error}
+        if key := (user_input.get(CONF_PROTECT_API_KEY) or "").strip():
+            try:
+                await async_check_protect_key(
+                    self.hass, host, key, verify_ssl=verify_ssl
+                )
+            except ProtectAuthError:
+                return {}, {CONF_PROTECT_API_KEY: "protect_invalid_auth"}
+            except ProtectError:
+                return {}, {CONF_PROTECT_API_KEY: "protect_cannot_connect"}
+            data[CONF_PROTECT_API_KEY] = key
+        return data, {}
 
     @staticmethod
     @callback
@@ -645,12 +559,6 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> dict[str, type[ConfigSubentryFlow]]:
         """Offer a HomeKit doorbell per Call target."""
         return {SUBENTRY_HOMEKIT: HomeKitDoorbellFlow}
-
-    async def _camera_data(self, user_input: dict[str, Any]) -> dict[str, str]:
-        """Validate the entered URL; an empty field means no camera."""
-        if not (raw := (user_input.get(CONF_RTSPS_URL) or "").strip()):
-            return {}
-        return {CONF_RTSPS_URL: await async_validate_stream(self.hass, raw)}
 
 
 OPTIONS_SCHEMA = probatio.Schema(
