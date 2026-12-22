@@ -117,6 +117,7 @@ class TsPrebuffer:
         source: str | Callable[[], str],
         keep_s: float,
         *,
+        prompt: bool = False,
         name: str = "Video buffer",
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
@@ -126,7 +127,7 @@ class TsPrebuffer:
         """Keep ``keep_s`` seconds; nothing runs until ``start``.
 
         ``source`` can be a function, which is asked at every new connection.
-        ``name`` is for the log.
+        ``prompt`` is for sound that is heard live, ``name`` for the log.
         """
         self._keep_s = keep_s
         self._clock = clock
@@ -139,7 +140,9 @@ class TsPrebuffer:
         self._users: set[Hashable] = set()
         self.pull = Pull(
             name,
-            lambda: prebuffer_args(source() if callable(source) else source),
+            lambda: prebuffer_args(
+                source() if callable(source) else source, prompt=prompt
+            ),
             self.feed,
             on_open=self._opened,
             on_outage=on_outage,

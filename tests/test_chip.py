@@ -730,6 +730,26 @@ def test_the_sound_takes_its_own_way(
     assert b"".join(heard) == b"samples"
 
 
+def test_the_old_sound_of_a_buffer_is_left_out(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del kernel
+    heard: list[bytes] = []
+    monkeypatch.setattr(
+        chip.Audience, "hear", lambda _self, samples: heard.append(samples)
+    )
+    source, target = os.pipe()
+    relay = making(source=chip.Filtered(chip.Shape(96, 128, 128), buffered=True))
+    grey = bytes(96 * 128 * 3 // 2)
+    with os.fdopen(source, "rb", 0) as sound, os.fdopen(target, "wb", 0) as ffmpeg:
+        relay._sound = sound
+        for sample in (b"5 s ago", b"4 s ago", b"now"):
+            ffmpeg.write(sample)
+            assert relay._heard_sound() == len(sample)
+            relay._source.decode(chip.Coded(0, True, grey))
+    assert heard == [b"now"]
+
+
 # ------------------------------------------------- start from the buffer ---
 
 

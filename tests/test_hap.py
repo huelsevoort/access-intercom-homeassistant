@@ -1008,18 +1008,16 @@ async def test_a_night_picture_from_the_buffer_skips_to_now() -> None:
     assert 5 < slow < 35
 
 
-def test_the_sound_of_a_night_picture_skips_to_now_as_well() -> None:
+def test_a_night_picture_with_a_buffer_reads_nothing_else() -> None:
     parts: dict[str, Any] = {"heights": [1280, 480], "gain_db": 0}
     live = night_command(MEDIUM, **parts)
     assert MEDIUM in live
-    assert "atrim" not in str(live)
     assert "--start" not in live
     buffered = night_command(MEDIUM, **parts, start=ffmpeg.Start(9, 2.5))
     assert MEDIUM not in buffered
     assert buffered[buffered.index("--start") + 1] == "9"
     assert buffered.index("--start") < buffered.index("--")
     assert buffered[buffered.index("-i") - 1 :][:3] == ["mpegts", "-i", "pipe:0"]
-    assert "atrim=start=2.50," in buffered[buffered.index("-af") + 1]
 
 
 async def test_encoder_slot_serves_one_view_and_pauses_after_a_failure() -> None:

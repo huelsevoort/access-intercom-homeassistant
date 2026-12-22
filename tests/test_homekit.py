@@ -1104,7 +1104,14 @@ async def test_the_medium_channel_is_buffered_in_the_dark(
     await recorder.set_armed(True)
     assert not await runs(elevation=5)
     assert await runs()
-    await until(lambda: any("medium.mp4" in c for c in calls(fake_ffmpeg_path)))
+
+    def reads() -> list[Any]:
+        commands = calls(fake_ffmpeg_path)
+        return [c for c in commands if "medium.mp4" in c and "mpegts" in c]
+
+    await until(reads)
+    # Its sound is heard live.
+    assert "-pes_payload_size" in reads()[0]
     await until(lambda: buffer.flowing)
     state: Any = homekit.as_diagnostics()["night_video_buffer"]
     assert state["bytes"]

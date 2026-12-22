@@ -445,16 +445,16 @@ def night_command(  # noqa: PLR0913
     """
     size = heights[0] * 3 // 4, heights[0]  # all channels are portrait 3:4
     filters = [f"fps={NIGHT_FPS}", f"scale={size[0]}:{size[1]}"]
-    input_, more, skip_s = input_args(source), [], 0.0
+    input_, more = input_args(source), []
     if start is not None:
-        input_, more, skip_s = list(TS_INPUT), ["--start", str(start.pipe)], start.age_s
+        input_, more = list(TS_INPUT), ["--start", str(start.pipe)]
         filters.insert(1, _in_time(time.time() - start.age_s))
     filters.append(night_look(look, live=True))
     camera = [
         *(ffmpeg, *QUIET, *(HASTY_INPUT if hasty else ()), *ONE_BY_ONE),
         *input_,
         *("-map", "0:v:0", "-vf", ",".join(filters)),
-        *(*NIGHT_OUTPUT, *_chip_sound(gain_db, skip_s)),
+        *(*NIGHT_OUTPUT, *_chip_sound(gain_db)),
     ]
     return _night(camera, size, heights, more)
 
@@ -485,11 +485,9 @@ def _in_time(began: float) -> str:
     return f"{late},select='{';'.join(parts)}',setpts=N/({NIGHT_FPS}*TB)"
 
 
-def _chip_sound(gain_db: float, skip_s: float = 0) -> list[str]:
-    """Return the sound for ``chip.py``, without the first ``skip_s`` seconds."""
+def _chip_sound(gain_db: float) -> list[str]:
+    """Return the sound for ``chip.py``."""
     filters = f"{audio_filter(gain_db)},aresample=async=1"
-    if skip_s:
-        filters = f"atrim=start={skip_s:.2f},{filters}"
     return [
         # Silence where some is missing, or later sound would come too early.
         *("-map", "0:a:0", "-af", filters),
@@ -756,8 +754,12 @@ def motion_args(source: str, *, width: int, height: int, fps: int) -> list[str]:
     ]
 
 
-def prebuffer_args(source: str) -> list[str]:
-    """Copy the stream to MPEG-TS on stdout (video PID 0x100, audio 0x101)."""
+def prebuffer_args(source: str, *, prompt: bool = False) -> list[str]:
+    """Copy the stream to MPEG-TS on stdout (video PID 0x100, audio 0x101).
+
+    The sound comes in pieces of up to 0.35 s, which a recording does not mind.
+    With ``prompt`` it comes at once.
+    """
     return [
         "-hide_banner",
         "-loglevel",
@@ -773,6 +775,7 @@ def prebuffer_args(source: str) -> list[str]:
         "mpegts",
         "-pat_period",
         "0.5",
+        *(("-pes_payload_size", "0") if prompt else ()),
         "-",
     ]
 

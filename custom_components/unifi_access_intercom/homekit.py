@@ -300,6 +300,7 @@ class HomeKitDoorbells:
                 self._night_buffer = TsPrebuffer(
                     lambda: self.protect.sources.medium or url,
                     NIGHT_KEEP_S,
+                    prompt=True,
                     name="Night video buffer",
                     note=self._note,
                 )

@@ -87,10 +87,13 @@ UNMATCHED: Final = 90
 STALL_S: Final = 3.0
 # So long a program waits for the one before it, which is just ending.
 LOCK_S: Final = 3.0
-# Megabytes of the chip's own memory that decoder and encoder take for pictures
-# of 1200x1600, and what has to be left for everything else.
+# Megabytes of the chip's own memory, measured on a Pi 4 with 55 MB free: what
+# the camera's decoder takes with a picture processor, what an encoder takes and
+# what more for every million pixels (5 MB for 360x480, 15 for 960x1280 and 21
+# for 1200x1600), and what has to be left for everything else.
 DECODER_MB: Final = 20
-ENCODER_MB: Final = 12
+ENCODER_MB: Final = 3.5
+ENCODER_PIXELS_MB: Final = 9.2
 SPARE_MB: Final = 6
 # After the last picture of a video that ends (a test), wait this long for more.
 DRAIN_S: Final = 0.5
@@ -1233,9 +1236,9 @@ def free_mb() -> int | None:
         return None
 
 
-def _need(megabytes: int, width: int = 1200, height: int = 1600) -> None:
-    """Raise if the chip has no memory for a part that works on such pictures."""
-    needed = megabytes * width * height / (1200 * 1600) + SPARE_MB
+def _need(megabytes: float) -> None:
+    """Raise if the chip has not so much memory left for another part."""
+    needed = megabytes + SPARE_MB
     if (free := free_mb()) is not None and free < needed:
         msg = f"the video chip has only {free} MB left, of {needed:.0f} needed"
         raise ChipError(msg)
@@ -1450,7 +1453,8 @@ class Encoder:
 
     def __init__(self, path: str, toned: Toned, *, fps: int, kbps: int) -> None:
         """Get ready for the pictures of a picture processor."""
-        _need(ENCODER_MB, *toned.shape[:2])
+        width, height, _ = toned.shape
+        _need(ENCODER_MB + ENCODER_PIXELS_MB * width * height / 1e6)
         self._toned = toned
         self._fd = os.open(path, _OPEN)
         self._result = Queue(self._fd, CAPTURE)
@@ -2326,7 +2330,9 @@ class Relay:
     def _heard_sound(self) -> int:
         assert self._sound is not None  # noqa: S101
         samples = os.read(self._sound.fileno(), PIPE_SIZE)
-        if samples:
+        # Finished pictures of a buffer come with its sound: that is of the past.
+        old = isinstance(self._source, Filtered) and self._source.behind
+        if samples and not old:
             for level in self._levels.values():
                 level.audience.hear(samples)
         return len(samples)
