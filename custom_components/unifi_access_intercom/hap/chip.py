@@ -1498,9 +1498,9 @@ class Relay:
         self._held: deque[tuple[float, int, bytes]] = deque()
         # What still comes in, and who takes it.
         self._camera, self._cards = camera.fileno(), cards.fileno()
-        self._inputs = {self._camera: self._video, self._cards: self._show}
-        if start:
-            self._inputs[start.fileno()] = self._buffered
+        # The buffer comes first: it is older than what the camera sends.
+        self._inputs = {start.fileno(): self._buffered} if start else {}
+        self._inputs |= {self._camera: self._video, self._cards: self._show}
         # When the last picture came out, and when the first one went in after
         # it. The chip may keep a picture until it gets the next: only silence
         # after new ones is a hang, a pause of the camera is none.
@@ -1519,7 +1519,7 @@ class Relay:
             if self._held:
                 wait = max(0.0, self._held[0][0] - time.monotonic())
             ready = dict(poll.poll(wait * 1000))
-            for source in self._inputs.keys() & ready.keys():
+            for source in [each for each in self._inputs if each in ready]:
                 if source in self._inputs and not self._inputs[source]():
                     self._inputs.pop(source, None)
             self._take(ready)
