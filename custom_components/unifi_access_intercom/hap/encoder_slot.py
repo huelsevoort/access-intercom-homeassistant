@@ -16,6 +16,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from enum import StrEnum
 from typing import Final
 
@@ -25,6 +26,8 @@ from .redact import redact
 _LOGGER = logging.getLogger(__name__)
 
 PROBE_TIMEOUT: Final = 10.0
+# A live view opened while the chip is tried waits for the answer this long.
+READY_S: Final = 5.0
 # A filtered live view that dies this early counts as a failed filter.
 EARLY_FAILURE_S: Final = 10.0
 # After a failure live views are copied for this long, then tried again.
@@ -67,6 +70,8 @@ class EncoderSlot:
         # all the work for info cards; False until the probes say so.
         self.hardware = False
         self.chip = False
+        self._probed = asyncio.Event()
+        self._probed.set()  # unless a probe runs
         self.views = 0
         self.failures = 0
 
@@ -87,12 +92,16 @@ class EncoderSlot:
 
     async def probe(self) -> None:
         """Let the video chip work on a few pictures of the real size."""
-        encoded = await self._run(self._ffmpeg, *encoder_probe_args())
-        self.hardware = bool(encoded)
-        if self._always:
-            # Writes nothing itself; it ends with an error if the chip did not.
-            command = chip_probe_command(self._ffmpeg)
-            self.chip = await self._run(*command) is not None
+        self._probed.clear()
+        try:
+            encoded = await self._run(self._ffmpeg, *encoder_probe_args())
+            self.hardware = bool(encoded)
+            if self._always:
+                # Writes nothing itself; it ends with an error if the chip did not.
+                command = chip_probe_command(self._ffmpeg)
+                self.chip = await self._run(*command) is not None
+        finally:
+            self._probed.set()
         _LOGGER.debug("Video chip: encodes %s, cards %s", self.hardware, self.chip)
 
     async def _run(self, *command: str) -> bytes | None:
@@ -121,13 +130,23 @@ class EncoderSlot:
             return None
         return output
 
+    async def ready(self) -> None:
+        """Wait a little for a probe that runs, before a view is claimed.
+
+        Otherwise a view right after a restart would load the processor with
+        what the chip does.
+        """
+        with suppress(TimeoutError):
+            async with asyncio.timeout(READY_S):
+                await self._probed.wait()
+
     def claim(self, owner: object) -> Making:
         """Say how a new live view is made; only one at a time is encoded."""
         if self._owner is not None or self.paused:
             return Making.COPY
         if self.dark:
             making = Making.NIGHT
-        elif self._always:
+        elif self._always and self._probed.is_set():
             making = Making.CHIP if self.chip else Making.CARDS
         else:
             return Making.COPY

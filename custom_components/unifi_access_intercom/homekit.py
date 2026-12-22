@@ -48,6 +48,7 @@ from .const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_QUALITY,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
@@ -55,6 +56,7 @@ from .const import (
     DEFAULT_AUDIO_GAIN,
     DEFAULT_MOTION_SENSITIVITY,
     DOMAIN,
+    LIVE_QUALITY_HIGH,
     MANUFACTURER,
     SUBENTRY_HOMEKIT,
 )
@@ -259,6 +261,10 @@ class HomeKitDoorbells:
     def _gain(self) -> float:
         return float(self.entry.options.get(CONF_AUDIO_GAIN, DEFAULT_AUDIO_GAIN))
 
+    @property
+    def _always_high(self) -> bool:
+        return self.entry.options.get(CONF_LIVE_QUALITY) == LIVE_QUALITY_HIGH
+
     async def async_start(self) -> None:
         """Start a server per subentry and subscribe to Rings and Door events."""
         await self.hass.async_add_executor_job(self._remove_orphan_state)
@@ -455,6 +461,7 @@ class HomeKitDoorbells:
             cards=self.info_cards.cards,
             encoder=self.encoder,
             look=self._look_now,
+            always_high=self._always_high,
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -789,6 +796,7 @@ class HomeKitDoorbells:
                 if self.encoder
                 else None
             ),
+            "live_always_high": self._always_high,
             "info_cards": self.info_cards.layout.as_dict(),
             "picture_look": self.look.as_diagnostics() if self.look else None,
             "camera_pictures": self.pictures.status.as_dict()

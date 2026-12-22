@@ -96,7 +96,7 @@ Some details about the address:
 
 ## Options
 
-On the page of the integration, select the gear (**Configure**). If you have added the camera, you first choose between **Microphone, motion and night picture**, **Picture settings**, **Motion zones and events**, **Preview crop** and **Info cards in the picture**.
+On the page of the integration, select the gear (**Configure**). If you have added the camera, you first choose between **Microphone, motion, live view and night picture**, **Picture settings**, **Motion zones and events**, **Preview crop** and **Info cards in the picture**.
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -104,6 +104,7 @@ On the page of the integration, select the gear (**Configure**). If you have add
 | Motion detection | Off | Looks for motion in the camera picture. Adds a motion sensor to Home Assistant and lets HomeKit doorbells record without a Ring. Takes some processor time, least with a UniFi OS API key, because it can then use the small Low channel. |
 | Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller things in the picture. At 50, a person at the other end of a yard is large enough. |
 | Motion zones and events | Whole picture, no events | Where motion counts and what it sets off, see [Motion zones and events](#motion-zones-and-events). Saving there turns motion detection on. |
+| Live view quality | Automatic | **Automatic** sends the picture as large as Apple Home asks for, **Always High** always in full size, see [Live video](homekit.md#live-video) |
 | Night picture | Off | Makes the picture in Apple Home brighter in the dark. Takes a lot of processor time, see [Night picture](homekit.md#night-picture). |
 | Picture settings | Off | Brightness, contrast, colours and more for day and night, by hand or automatic, see [Picture settings](homekit.md#picture-settings) |
 | Preview crop | Whole picture | The part of the picture that previews and snapshots show, see [Preview crop](homekit.md#preview-crop) |

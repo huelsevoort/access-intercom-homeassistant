@@ -88,6 +88,8 @@ class LiveShared:
     )
     # How the owner wants an encoded video to look; asked when one starts.
     look: Callable[[], Look] = lambda: NEUTRAL
+    # The High channel even if the controller asks for less.
+    always_high: bool = False
     open_talkback: SessionOpener = _no_talkback
     note: Callable[[str], None] = lambda _text: None
     ffmpeg: str = "ffmpeg"
@@ -141,6 +143,9 @@ class LiveView:
     async def start(self) -> bool:
         """Start sending; False if that failed, then nothing is left behind."""
         self._shared.counters.newest = self
+        await self._shared.encoder.ready()
+        if self._stopped:  # in the meantime
+            return False
         self._making = self._shared.encoder.claim(self)
         self._source = self._source_for(self._config)
         self._listen()
@@ -212,7 +217,9 @@ class LiveView:
     # -------------------------------------------------------------- channel ---
 
     def _source_for(self, config: dict[str, Any]) -> str:
-        height = int(config.get("height") or 1600)
+        height = int(config.get("height") or HEIGHTS[-1])
+        if self._shared.always_high:
+            height = HEIGHTS[-1]
         if self._making in (Making.NIGHT, Making.CARDS):
             height = min(height, NIGHT_HEIGHT)
         elif self._making is Making.CHIP:

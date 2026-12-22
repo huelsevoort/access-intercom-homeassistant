@@ -300,6 +300,12 @@
     }
   },
   "selector": {
+    "live_quality": {
+      "options": {
+        "auto": "Automatic",
+        "high": "Always High"
+      }
+    },
     "lock_rule_type": {
       "options": {
         "keep_unlock": "Keep unlocked",
@@ -394,7 +400,7 @@
       "init": {
         "title": "What do you want to change?",
         "menu_options": {
-          "settings": "Microphone, motion and night picture",
+          "settings": "Microphone, motion, live view and night picture",
           "look": "Picture settings",
           "zones": "Motion zones and events",
           "crop": "Preview crop",
@@ -402,17 +408,19 @@
         }
       },
       "settings": {
-        "title": "Microphone, motion and night picture",
+        "title": "Microphone, motion, live view and night picture",
         "data": {
           "audio_gain_db": "Microphone gain",
           "motion_detection": "Motion detection",
           "motion_sensitivity": "Motion sensitivity",
+          "live_quality": "Live view quality",
           "night_picture": "Night picture"
         },
         "data_description": {
           "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
           "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
           "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
+          "live_quality": "Automatic sends a picture as large as Apple Home asks for, usually the Medium channel (960x1280). Always High sends 1200x1600, which is sharper in a large window but needs more bandwidth: about 6 instead of 4 Mbit/s with info cards. The night picture stays at 960x1280.",
           "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
         }
       },

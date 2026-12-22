@@ -47,11 +47,13 @@ from custom_components.unifi_access_intercom.const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_QUALITY,
     CONF_MOTION_DETECTION,
     CONF_NIGHT_PICTURE,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
+    LIVE_QUALITY_HIGH,
     STALE_AFTER,
     SUBENTRY_HOMEKIT,
 )
@@ -993,6 +995,29 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         await acc.stop_stream(first)
     filtered = ["-vf" in args for args in _live_calls(fake_ffmpeg_path)]
     assert filtered == [True, False, True, True, False]
+
+
+@pytest.mark.parametrize(
+    ("options", "source"),
+    [({}, "low.mp4"), ({CONF_LIVE_QUALITY: LIVE_QUALITY_HIGH}, RTSPS_URL)],
+)
+async def test_the_owner_can_have_every_live_view_in_full_size(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    fake_ffmpeg_path: Path,
+    options: dict[str, Any],
+    source: str,
+) -> None:
+    homekit = await setup(hass, homekit_entry(port=free_port(), options=options))
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    homekit.protect.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
+    session: dict[str, Any] = {"id": "first"}
+    assert await acc.start_stream(session, {**LIVE_CONFIG, "height": 360})
+    await until(lambda: _live_calls(fake_ffmpeg_path))
+    assert source in _live_calls(fake_ffmpeg_path)[-1]
+    assert homekit.as_diagnostics()["live_always_high"] is bool(options)
+    await acc.stop_stream(session)
 
 
 async def test_night_previews_get_the_days_detail(

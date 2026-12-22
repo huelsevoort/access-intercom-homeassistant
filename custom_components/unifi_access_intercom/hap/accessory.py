@@ -104,6 +104,8 @@ class DoorbellHooks:
     encoder: EncoderSlot | None = None
     # How the owner wants the video of those to look.
     look: Callable[[], Look] = lambda: NEUTRAL
+    # Live views get the High channel even if the Home app asks for less.
+    always_high: bool = False
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -210,6 +212,7 @@ class IntercomDoorbell(Camera):
             gain_db=self._gain_db,
             cards=hooks.cards,
             look=hooks.look,
+            always_high=hooks.always_high,
             note=hooks.note,
             ffmpeg=ffmpeg,
             counters=self.status.live,
