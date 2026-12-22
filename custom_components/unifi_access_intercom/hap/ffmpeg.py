@@ -19,6 +19,7 @@ from typing import Final, NamedTuple
 
 from .chip import PACE
 from .crop import Crop
+from .look import LIMIT, NEUTRAL, Look
 from .redact import redact
 
 SRTP_SUITE: Final = "AES_CM_128_HMAC_SHA1_80"
@@ -159,16 +160,30 @@ NIGHT_MAX_KBPS: Final = 4000
 # moves), smooth the colour stripes, lift the shadows, then take the rest of
 # the grain, which shows only now. The lift is in 10 bit against banding.
 # Values tuned on a real night recording of the Intercom.
-_NIGHT_LIFT: Final = (
-    "gblur=sigma=4:planes=6,"
-    "lutyuv=y='64+876*pow(max((val-64)/876-0.015,0)/0.985,0.4)'"
-    ":u='512+(val-512)*1.5':v='512+(val-512)*1.5',format=yuv420p"
-)
-NIGHT_LOOK: Final = f"format=yuv420p10le,hqdn3d=2:4:15:25,{_NIGHT_LIFT},hqdn3d=8:0:8:0"
-# A single picture has no others to average with: smooth it in itself.
-NIGHT_STILL_LOOK: Final = (
-    f"format=yuv420p10le,hqdn3d=8:8:0:0,{_NIGHT_LIFT},nlmeans=s=5:p=7:r=11"
-)
+_NIGHT_LIFT: Final = "pow(max((val-64)/876-0.015,0)/0.985,0.4)"
+_NIGHT_COLOUR: Final = 1.5
+
+
+def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False) -> str:
+    """Return the night picture's filters, with the owner's look in them.
+
+    A Pi 4 has hardly any time left for more in a ``live`` view. So the look
+    only changes what the filters do anyway, and sharpening is left out there:
+    it would take a third longer. A ``still`` has no other pictures to average
+    with and is smoothed in itself.
+    """
+    more = 1 + look.denoise / LIMIT
+    first, last = "hqdn3d=2:4:15:25", f"hqdn3d={8 * more:g}:0:{8 * more:g}:0"
+    if still:
+        first, last = "hqdn3d=8:8:0:0", f"nlmeans=s={5 * more:g}:p=7:r=11"
+    colour = f"512+(val-512)*{_NIGHT_COLOUR * look.colour:g}"
+    level = f"64+876*{look.tone_expression(_NIGHT_LIFT)}"
+    parts = [
+        *("format=yuv420p10le", first, "gblur=sigma=4:planes=6"),
+        f"lutyuv=y='{level}':u='{colour}':v='{colour}'",
+        *("format=yuv420p", last),
+    ]
+    return ",".join(parts + ([] if live else look.sharpening()))
 
 
 def _layered(filters: str, bands: Sequence[Band]) -> str:
@@ -189,22 +204,27 @@ def _layered(filters: str, bands: Sequence[Band]) -> str:
     return ";".join(chains)
 
 
-def encoded_video_args(
+def encoded_video_args(  # noqa: PLR0913
     config: dict[str, object],
     *,
     height: int,
     hardware: bool,
     night: bool = True,
     bands: Sequence[Band] = (),
+    look: Look = NEUTRAL,
 ) -> list[str]:
     """Filter and encode a live view, ``height`` lines high.
 
-    ``night`` applies the night look. The pictures from ``LAYER_INPUT`` hold
-    the ``bands`` one below the other; each is laid over its place.
+    ``night`` applies the night look, ``look`` is the owner's. The
+    pictures from ``LAYER_INPUT`` hold the ``bands`` one below the other; each
+    is laid over its place.
     """
     fps = NIGHT_FPS if night else DAY_FPS
-    look = NIGHT_LOOK if night else "format=yuv420p"
-    filters = f"fps={fps},scale=-2:{height},{look}"
+    if night:
+        filters = night_look(look, live=True)
+    else:
+        filters = ",".join(["format=yuv420p", *look.filters(live=True)])
+    filters = f"fps={fps},scale=-2:{height},{filters}"
     kbps = tlv_int(config.get("v_max_bitrate"), NIGHT_MAX_KBPS)
     kbps = max(NIGHT_MIN_KBPS, min(NIGHT_MAX_KBPS, kbps))
     args = ["-vf", filters]
@@ -220,16 +240,18 @@ def encoded_video_args(
     return [*args, "-g", str(GOP_S * fps)]
 
 
-def night_snapshot_args(input_: list[str], height: int, *, frames: bool) -> list[str]:
+def night_snapshot_args(
+    input_: list[str], height: int, *, frames: bool, look: Look = NEUTRAL
+) -> list[str]:
     """Make filtered JPEGs of the requested height; the last one counts.
 
     With ``frames`` the input is the last seconds of the stream, and each
     picture is cleaner than the one before it; else it is a single picture.
     """
-    look = NIGHT_LOOK if frames else NIGHT_STILL_LOOK
+    filters = night_look(look, still=not frames)
     return [
         *("-hide_banner", "-loglevel", "error", *input_, "-an"),
-        *("-vf", f"scale=-2:{min(height, NIGHT_HEIGHT)},{look}"),
+        *("-vf", f"scale=-2:{min(height, NIGHT_HEIGHT)},{filters}"),
         *("-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "-"),
     ]
 
@@ -433,13 +455,29 @@ def recording_args(
     ]
 
 
-def snapshot_args(
+def _still_filters(look: Look) -> list[str]:
+    """Filter a still, which may be a JPEG with full range."""
+    filters = look.filters()
+    return ["scale=out_range=tv", "format=yuv420p", *filters] if filters else []
+
+
+def look_args(look: Look) -> list[str]:
+    """Apply a look to the JPEG on stdin."""
+    return [
+        *("-hide_banner", "-loglevel", "error", *JPEG_INPUT, "-frames:v", "1"),
+        *("-vf", ",".join(_still_filters(look) or ["null"])),
+        *("-f", "image2", "-c:v", "mjpeg", "-q:v", "3", "-"),
+    ]
+
+
+def snapshot_args(  # noqa: PLR0913
     input_: list[str],
     height: int,
     crop: Crop | None = None,
     *,
     sharp: int = 0,
     skip: int = 0,
+    look: Look = NEUTRAL,
 ) -> list[str]:
     """One JPEG frame or a part of it, scaled to the requested height.
 
@@ -454,6 +492,7 @@ def snapshot_args(
         filters.insert(0, crop.ffmpeg_filter())
     if skip:
         filters.insert(0, f"select='gte(n,{skip})'")
+    filters += _still_filters(look)
     return [
         "-hide_banner",
         "-loglevel",

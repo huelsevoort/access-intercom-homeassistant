@@ -28,10 +28,12 @@ from .ffmpeg import (
     TS_INPUT,
     Sources,
     input_args,
+    look_args,
     night_snapshot_args,
     snapshot_args,
     stop_process,
 )
+from .look import NEUTRAL, Look
 from .overlay import Placed, VideoFacts, View, draw_on_jpeg
 from .prebuffer import MAX_KEYFRAME_AGE_S, TsPrebuffer, pictures_in
 from .scene import Scene
@@ -217,6 +219,7 @@ class CameraPicture:
         cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
             lambda _view, _time, _facts: ()
         ),
+        look: Callable[[], Look] = lambda: NEUTRAL,
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -224,7 +227,7 @@ class CameraPicture:
 
         ``fetch`` gets a JPEG of now from Protect. ``dark`` says whether
         pictures need the night look, ``scene`` is what is known of the day.
-        ``crop`` and ``cards`` are for previews. ``clock`` is the one of
+        ``look``, ``crop`` and ``cards`` are for previews. ``clock`` is the one of
         ``prebuffer``.
         """
         self._sources = sources
@@ -234,6 +237,7 @@ class CameraPicture:
         self._scene = scene
         self._crop = crop
         self._cards = cards
+        self._look = look
         self._ffmpeg = ffmpeg
         self._clock = clock
         self._rang_at = float("-inf")
@@ -302,7 +306,8 @@ class CameraPicture:
     async def to_learn_from(self, height: int) -> tuple[bytes, bool]:
         """Return the whole picture and whether it has the night look.
 
-        It waits until nobody else needs the CPU for pictures.
+        The owner's look is left out: this is what it is chosen from. It waits
+        until nobody else needs the CPU for pictures.
         """
         self._check_running()
 
@@ -314,6 +319,11 @@ class CameraPicture:
         task.add_done_callback(self._count)
         taken = await _result(task)
         return taken.image, taken.filtered
+
+    async def corrected(self, image: bytes, look: Look) -> bytes:
+        """Return a JPEG with a look applied."""
+        self._check_running()
+        return await self._run(look_args(look), image)
 
     async def stop(self) -> None:
         """End what is being made; from now on there is only ``PictureError``."""
@@ -413,8 +423,14 @@ class CameraPicture:
     async def _make_preview(self, wish: _Wish) -> _Taken:
         """Take the chosen part and draw the info cards into it.
 
-        At night the day's detail is added before that, once it is known.
+        At night the day's detail is added before that, once it is known. It is
+        compared with what was learned, so the owner's look comes after it.
         """
+        look = self._look()
+        if wish.look is _Look.QUICK and self._dark():
+            look = NEUTRAL  # it was chosen for the night picture
+        scene = self._scene()
+        detail = scene is not None and scene.ready and self._dark()
         crop = self._crop()
         tile = wish.tile and crop is None and wish.width > wish.height * CAMERA_ASPECT
         # Home fills the tile, so the narrower side of the picture decides.
@@ -426,11 +442,17 @@ class CameraPicture:
             height = min(CAMERA_HEIGHT, round(wish.width / CAMERA_ASPECT))
             sharp = 0
         taken = await self._take(
-            height, crop, sharp=sharp, night=wish.look is _Look.PREVIEW
+            height,
+            crop,
+            sharp=sharp,
+            night=wish.look is _Look.PREVIEW,
+            look=NEUTRAL if detail else look,
         )
         image = taken.image
-        if taken.filtered:
-            image = await self._finish_night(image, crop)
+        if detail:
+            image = await self._add_detail(image, look, filtered=taken.filtered)
+        if taken.filtered and crop is not None:
+            image = await _in_thread(crop_jpeg, image, crop)
         rate = self._prebuffer.rate() if self._prebuffer else None
         facts = VideoFacts(rate[0], kbps=rate[1]) if rate else None
         try:
@@ -445,19 +467,29 @@ class CameraPicture:
                 _LOGGER.exception("The tile gets the whole picture")
         return taken._replace(image=image)
 
-    async def _finish_night(self, image: bytes, crop: Crop | None) -> bytes:
+    async def _add_detail(self, image: bytes, look: Look, *, filtered: bool) -> bytes:
+        """Add the day's detail to a filtered picture, and then the look."""
         scene = self._scene()
-        if scene is not None and scene.ready:
+        if filtered and scene is not None:
             try:
                 image = await _in_thread(scene.enhance, image)
             except Exception:
                 _LOGGER.exception("The night preview goes without the day's detail")
-        if crop is not None:
-            image = await _in_thread(crop_jpeg, image, crop)
+        if look != NEUTRAL:
+            try:
+                image = await self._run(look_args(look), image)
+            except PictureError as err:
+                _LOGGER.debug("The preview goes without the chosen look: %s", err)
         return image
 
     async def _take(
-        self, height: int, crop: Crop | None = None, *, sharp: int = 0, night: bool
+        self,
+        height: int,
+        crop: Crop | None = None,
+        *,
+        sharp: int = 0,
+        night: bool,
+        look: Look = NEUTRAL,
     ) -> _Taken:
         """Take a picture, with the night look if it is dark and ``night``.
 
@@ -474,7 +506,7 @@ class CameraPicture:
         needed = min(CAMERA_HEIGHT, round(height / crop.height)) if crop else height
         night = night and self._dark()
         if night and (data := self._recent(NIGHT_S)):
-            args = night_snapshot_args(list(TS_INPUT), needed, frames=True)
+            args = night_snapshot_args(list(TS_INPUT), needed, frames=True, look=look)
             try:
                 return _Taken(await self._run(args, data), "buffer", filtered=True)
             except PictureError as err:
@@ -485,9 +517,11 @@ class CameraPicture:
             source = self._sources().for_height(min(CAMERA_HEIGHT, round(lines)))
             raw = _Raw("stream", input_args(source), None)
         elif night and not raw.skip:
-            args = night_snapshot_args(raw.input_, needed, frames=False)
+            args = night_snapshot_args(raw.input_, needed, frames=False, look=look)
             return _Taken(await self._run(args, raw.data), raw.source, filtered=True)
-        args = snapshot_args(raw.input_, height, crop, sharp=sharp, skip=raw.skip)
+        args = snapshot_args(
+            raw.input_, height, crop, sharp=sharp, skip=raw.skip, look=look
+        )
         return _Taken(await self._run(args, raw.data), raw.source)
 
     # --------------------------------------------------------- sources ---

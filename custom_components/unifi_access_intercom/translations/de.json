@@ -395,6 +395,7 @@
         "title": "Was möchtest du ändern?",
         "menu_options": {
           "settings": "Mikrofon, Bewegung und Nachtbild",
+          "look": "Bildeinstellungen",
           "zones": "Bewegungszonen und Ereignisse",
           "crop": "Bildausschnitt der Vorschau",
           "overlay": "Infoboxen im Bild"
@@ -430,6 +431,7 @@
       "not_loaded": "Die Integration läuft gerade nicht. Bitte versuch es noch einmal, sobald sie geladen ist."
     },
     "progress": {
+      "look_page": "{link}Bild einstellen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter.",
       "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter.",
       "overlay_page": "{link}Infoboxen auswählen und platzieren{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Sobald du dort gespeichert hast, geht es hier von selbst weiter.",
       "zones_page": "{link}Zonen zeichnen und Ereignisse wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Sobald du dort gespeichert hast, geht es hier von selbst weiter."

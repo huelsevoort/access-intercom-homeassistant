@@ -395,6 +395,7 @@
         "title": "What do you want to change?",
         "menu_options": {
           "settings": "Microphone, motion and night picture",
+          "look": "Picture settings",
           "zones": "Motion zones and events",
           "crop": "Preview crop",
           "overlay": "Info cards in the picture"
@@ -430,6 +431,7 @@
       "not_loaded": "The integration is not running. Please try again once it is loaded."
     },
     "progress": {
+      "look_page": "{link}Adjust the picture{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself.",
       "crop_page": "{link}Choose the part of the picture{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself.",
       "overlay_page": "{link}Choose and place the info cards{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself.",
       "zones_page": "{link}Draw zones and choose events{link_end}\n\nThe page opens in a new window. Once you saved there, this dialog goes on by itself."
