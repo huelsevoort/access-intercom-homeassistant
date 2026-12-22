@@ -137,6 +137,8 @@ In a real live view with cards from the Medium channel, watched on a Mac through
 
 A live view through the chip starts with the video buffer that recordings use (`hap/prebuffer.py`). The chip shows the last keyframe at once. Then it decodes everything that came since and shows only about 15 pictures per second of it, which lets it decode about 70 per second, until it has caught up. A video counts as behind once 15 pictures are on their way through the chip. The chip takes in many pictures before it works on them, so the program counts those too. Meanwhile, FFmpeg connects to the Intercom. As both videos have the same pictures, the program changes over at one that is in both, so nothing is missing and nothing comes twice. We measured this on a Raspberry Pi 4 with an artificial video of 1200x1600: the first picture leaves the chip after 0.1 seconds, and it catches up with 5 seconds in 2.1 to 2.4 seconds. The buffer has the High channel only. For a Medium view, the chip's picture processor makes it smaller, which takes 6 ms per picture.
 
+If several devices watch the same channel, the program makes the video once (`hap/shared_video.py`). It gives the finished video to one FFmpeg for each device, which encrypts and sends it, and the camera's sound to a second one, because every device has its own key and its own sound format. A device that joins starts at a keyframe the chip makes for it. If the FFmpeg of one device gets stuck, only that one is started again, and the others notice nothing.
+
 ## Device page
 
 The page of an Intercom or an Intercom Viewer shows its firmware, its serial number and a link to UniFi Access. The serial number is the MAC address, which UniFi Access also uses as the id of the device.

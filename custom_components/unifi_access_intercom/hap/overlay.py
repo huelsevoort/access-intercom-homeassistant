@@ -169,6 +169,8 @@ class VideoFacts:
     # Pictures missing before the video was sent, and packets lost on the way.
     missing: int | None = None
     lost: int | None = None
+    # How many devices show it. Of several, ``lost`` is the most that one lost.
+    viewers: int = 1
 
 
 @lru_cache(maxsize=16)

@@ -6,8 +6,11 @@ here the pictures never leave the chip's memory: this program tells the chip
 what to do and writes just the pixels of the cards::
 
     ffmpeg (camera) -> decoder -> (tone) -> cards -> encoder -> ffmpeg (HomeKit)
+                                                             -> ffmpeg (HomeKit)
 
-The tone is work for the chip's picture processor, see ``Toner``.
+The tone is work for the chip's picture processor, see ``Toner``. The finished
+video goes to everybody who watches (``Audience``): one more costs only the
+sending. They come and go while it runs.
 
 The camera sends a keyframe only every 5 s or so. With ``--start`` the video
 begins at once instead, with the last keyframe from the video buffer. The chip
@@ -16,8 +19,9 @@ one of now, and goes over to the camera's own video (``Splice``).
 
 It runs as a process of its own (``python -I chip.py``), so it can neither
 hold up nor crash Home Assistant, and imports nothing of the integration. The
-cards come on stdin (``cards_message``). It ends with an error if the chip does
-not do its part; the live view then goes on without cards.
+cards come on stdin (``cards_message``), and so does who watches
+(``join_message``). It ends with an error if the chip does not do its part; the
+live views then go on without cards.
 
 The chip is driven through V4L2, see "Memory-to-Memory Stateful Video Decoder
 Interface" and its encoder counterpart in the Linux kernel documentation.
@@ -101,6 +105,8 @@ USUAL: Final = 15
 EARLY: Final = 0.35
 # The exit code if the camera's ffmpeg ended without any video.
 NO_CAMERA: Final = 3
+# Stands for the pipe to which the camera's ffmpeg writes its sound.
+SOUND: Final = "pipe:sound"
 
 
 # ------------------------------------------------------------------ cards ---
@@ -118,20 +124,82 @@ class Bitmap(NamedTuple):
 
 _COUNT: Final = struct.Struct("<H")
 _PLACE: Final = struct.Struct("<4H")
+_NUMBER: Final = struct.Struct("<I")
 
 
 # Sent instead of cards: the next picture is to be a keyframe.
 KEYFRAME_MESSAGE: Final = _COUNT.pack(0xFFFF)
 # And from now on, the video is to have this many kbit/s.
 _BITRATE_MESSAGE: Final = _COUNT.pack(0xFFFE)
-_KBPS: Final = struct.Struct("<I")
 # And this is a dial: its place, its size, and as many pictures of it.
 _DIAL_MESSAGE: Final = _COUNT.pack(0xFFFD)
+# And somebody watches from now on, or does not any more.
+_JOIN_MESSAGE: Final = _COUNT.pack(0xFFFC)
+_LEAVE_MESSAGE: Final = _COUNT.pack(0xFFFB)
+
+
+class Refresh(NamedTuple):
+    """The next picture is to be a keyframe."""
+
+
+class Bitrate(NamedTuple):
+    """The bitrate from now on."""
+
+    kbps: int
+
+
+class Leave(NamedTuple):
+    """Somebody does not watch any more."""
+
+    number: int
+
+
+class Join(NamedTuple):
+    """Somebody wants to watch."""
+
+    number: int
+    # The ffmpegs that send the video (FLV on stdin) and the sound (samples).
+    video: Sequence[str]
+    sound: Sequence[str]
 
 
 def bitrate_message(kbps: int) -> bytes:
     """Change the bitrate."""
-    return _BITRATE_MESSAGE + _KBPS.pack(kbps)
+    return _BITRATE_MESSAGE + _NUMBER.pack(kbps)
+
+
+def join_message(join: Join) -> bytes:
+    """Let somebody watch from the next picture on."""
+    text = json.dumps(join).encode()
+    return _JOIN_MESSAGE + _NUMBER.pack(len(text)) + text
+
+
+def leave_message(number: int) -> bytes:
+    """Send nothing more to somebody."""
+    return _LEAVE_MESSAGE + _NUMBER.pack(number)
+
+
+def _read_number(data: bytearray, message: bytes) -> int | None:
+    """Take a message with a number off the front, None if it is not all there."""
+    end = len(message) + _NUMBER.size
+    if len(data) < end:
+        return None
+    number: int = _NUMBER.unpack_from(data, len(message))[0]
+    del data[:end]
+    return number
+
+
+def read_join(data: bytearray) -> Join | None:
+    """Take a ``join_message`` off the front, None if it is not all there."""
+    start = len(_JOIN_MESSAGE) + _NUMBER.size
+    if len(data) < start:
+        return None
+    (size,) = _NUMBER.unpack_from(data, len(_JOIN_MESSAGE))
+    if len(data) < start + size:
+        return None
+    join = Join(*json.loads(data[start : start + size]))
+    del data[: start + size]
+    return join
 
 
 def cards_message(cards: Sequence[Bitmap]) -> bytes:
@@ -202,6 +270,58 @@ def read_dial(data: bytearray) -> Dial | None:
     del data[:end]
     turns = [_planes(shown[i * one :][:one], size, size) for i in range(count)]
     return Dial(x, y, size, turns)
+
+
+type Message = Join | Leave | Refresh | Bitrate | Dial | list[Bitmap]
+
+
+class Messages:
+    """What Home Assistant says while the video runs."""
+
+    def __init__(self, source: IO[bytes]) -> None:
+        """Read nothing yet."""
+        self.fileno = source.fileno()
+        self._data = bytearray()
+        self._waiting: deque[Message] = deque()
+
+    def read(self) -> int:
+        """Take what is there, or wait for it; return how much that was."""
+        block = os.read(self.fileno, PIPE_SIZE)
+        self._data += block
+        while self._data and (message := self._next()) is not None:
+            self._waiting.append(message)
+        return len(block)
+
+    def _next(self) -> Message | None:
+        data = self._data
+        if data.startswith(KEYFRAME_MESSAGE):
+            del data[: len(KEYFRAME_MESSAGE)]
+            return Refresh()
+        if data.startswith(_BITRATE_MESSAGE):
+            kbps = _read_number(data, _BITRATE_MESSAGE)
+            return None if kbps is None else Bitrate(kbps)
+        if data.startswith(_LEAVE_MESSAGE):
+            number = _read_number(data, _LEAVE_MESSAGE)
+            return None if number is None else Leave(number)
+        if data.startswith(_JOIN_MESSAGE):
+            return read_join(data)
+        if data.startswith(_DIAL_MESSAGE):
+            return read_dial(data)
+        return read_cards(data)
+
+    def __iter__(self) -> Iterator[Message]:
+        """Go through what was said, once."""
+        while self._waiting:
+            yield self._waiting.popleft()
+
+    def joins(self) -> Iterator[Join]:
+        """Go through who wants to watch, and leave the rest for later."""
+        said, self._waiting = self._waiting, deque()
+        for message in said:
+            if isinstance(message, Join):
+                yield message
+            else:
+                self._waiting.append(message)
 
 
 # BT.709 with limited range, as the Intercom's video has it: weights of R, G
@@ -996,23 +1116,33 @@ class Queue:
         return Done(buffer.index, self._plane.used, ms, buffer.flags)
 
 
-def find_device(name: str, root: Path = DEVICES) -> str | None:
-    """Return the device file of a part of the chip, None without the chip."""
-    for entry in sorted(root.glob("video*/name")):
-        if entry.read_text().strip() == name:
-            return f"/dev/{entry.parent.name}"
-    return None
+def find_devices(name: str, root: Path = DEVICES) -> list[str]:
+    """Return the device files of a part of the chip, none without the chip."""
+    entries = [path.parent.name for path in root.glob("video*/name")]
+    return [
+        f"/dev/{entry}"
+        for entry in sorted(entries, key=lambda entry: int(entry[len("video") :]))
+        if (root / entry / "name").read_text().strip() == name
+    ]
 
 
 def present() -> bool:
     """Say whether this machine has the video chip of a Raspberry Pi."""
-    return None not in (find_device(DECODER), find_device(ENCODER))
+    return bool(find_devices(DECODER) and find_devices(ENCODER))
+
+
+def toners() -> list[tuple[str, str]]:
+    """Return in and out of each of the chip's picture processors.
+
+    The decoder and the encoder work for any number of programs, but one of
+    these only for one. The driver of a Pi 4 has two.
+    """
+    return list(zip(find_devices(TONER_IN), find_devices(TONER_OUT), strict=False))
 
 
 def can_tone() -> bool:
     """Say whether this machine has all a live view needs to get a look."""
-    toner = find_device(TONER_IN), find_device(TONER_OUT)
-    return present() and None not in toner
+    return present() and bool(toners())
 
 
 class Tone(NamedTuple):
@@ -1058,21 +1188,32 @@ class Toner:
     _FRACTION: Final = 1 << 16
 
     def __init__(self, tone: Tone) -> None:
-        """Open the device; ChipError if there is none."""
-        paths = find_device(TONER_IN), find_device(TONER_OUT)
-        if None in paths:
-            msg = "no picture processor"
-            raise ChipError(msg)
-        self._in, self.fd = (
-            os.open(str(path), os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-            for path in paths
-        )
+        """Open the device; ChipError if there is none that is free."""
+        self._in, self.fd = self._reserve()
         self._tone = tone
         self._raw = Queue(self._in, FLAT_OUTPUT, DMABUF)
         self._toned = Queue(self.fd, FLAT_CAPTURE)
         self._size = 0
         # When to show the pictures inside; they come out in this order.
         self._times: deque[int] = deque()
+
+    @staticmethod
+    def _reserve() -> tuple[int, int]:
+        """Take the first one that no other live view has.
+
+        The driver would let two in, and only the later one would get anything.
+        """
+        flags = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
+        for path_in, path_out in toners():
+            taken = os.open(path_in, flags)
+            try:
+                fcntl.flock(taken, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(taken)
+            else:
+                return taken, os.open(path_out, flags)
+        msg = "no picture processor"
+        raise ChipError(msg)
 
     @property
     def busy(self) -> bool:
@@ -1456,16 +1597,135 @@ def _die_with_parent() -> None:
 
 
 def _spawn(
-    command: Sequence[str], stdin: int, stdout: int | None = None
+    command: Sequence[str], stdin: int, stdout: int | None = None, keep: int = -1
 ) -> subprocess.Popen[bytes]:
     return subprocess.Popen(  # noqa: S603
         command,
+        pass_fds=() if keep < 0 else (keep,),
         preexec_fn=_die_with_parent,  # noqa: PLW1509
         # Room for a whole keyframe, so that neither side waits for the other.
         pipesize=PIPE_SIZE,
         stdin=stdin,
         stdout=stdout,
     )
+
+
+def _tell(what: dict[str, object]) -> None:
+    """Report something to who runs this program."""
+    print(PACE + json.dumps(what), file=sys.stderr, flush=True)  # noqa: T201
+
+
+class Viewer:
+    """Somebody who watches: one ffmpeg sends the video, another the sound."""
+
+    def __init__(self, join: Join) -> None:
+        """Start both; the video begins with the next keyframe."""
+        self._programs = [
+            _spawn(command, subprocess.PIPE)
+            for command in (join.video, join.sound)
+            if command
+        ]
+        self._pipes = []
+        for program in self._programs:
+            assert program.stdin is not None  # noqa: S101
+            # Nobody may hold up the others. There is room for more than a second.
+            os.set_blocking(program.stdin.fileno(), False)
+            self._pipes.append(program.stdin)
+        self._writer = FlvWriter()
+        self._start: int | None = None
+        # What is still to be told: that a picture was sent, and one of now.
+        self._news = ["first", "live"]
+
+    def show(self, coded: Coded, *, live: bool) -> str | None:
+        """Send a picture; return news if there are any."""
+        if self._start is None and coded.key:
+            self._start = coded.ms
+        if self._start is None:
+            return None
+        parts = self._writer.wrap(coded._replace(ms=coded.ms - self._start))
+        if not parts:
+            return None
+        self._write(0, b"".join(parts))
+        if self._news and (live or self._news[0] == "first"):
+            return self._news.pop(0)
+        return None
+
+    def hear(self, samples: bytes) -> None:
+        """Send sound."""
+        if len(self._pipes) > 1:
+            self._write(1, samples)
+
+    def _write(self, pipe: int, data: bytes) -> None:
+        if os.write(self._pipes[pipe].fileno(), data) < len(data):
+            msg = "does not keep up"
+            raise BlockingIOError(msg)
+
+    def end(self) -> None:
+        """Send what is on its way, and nothing more."""
+        for pipe in self._pipes:
+            pipe.close()
+
+    def stop(self) -> None:
+        """Send nothing more, at once."""
+        self.end()
+        for program in self._programs:
+            program.terminate()
+
+    def wait(self) -> None:
+        """Wait until all is sent."""
+        for program in self._programs:
+            program.wait()
+
+
+class Audience:
+    """Everybody who watches the video."""
+
+    def __init__(self) -> None:
+        """Start with nobody."""
+        self._viewers: dict[int, Viewer] = {}
+
+    def join(self, join: Join) -> None:
+        """Send the video to one more."""
+        try:
+            self._viewers[join.number] = Viewer(join)
+        except OSError as err:
+            self._lost(join.number, err)
+
+    def leave(self, number: int) -> None:
+        """Send it to one less."""
+        if viewer := self._viewers.pop(number, None):
+            viewer.stop()
+
+    def show(self, coded: Coded, *, live: bool) -> None:
+        """Send everybody a picture; ``live`` if it is the one of now."""
+        for number, viewer in list(self._viewers.items()):
+            try:
+                news = viewer.show(coded, live=live)
+            except OSError as err:
+                self._lost(number, err)
+                continue
+            if news:
+                _tell({"news": news, "to": number})
+
+    def hear(self, samples: bytes) -> None:
+        """Send everybody the sound."""
+        for number, viewer in list(self._viewers.items()):
+            try:
+                viewer.hear(samples)
+            except OSError as err:
+                self._lost(number, err)
+
+    def _lost(self, number: int, err: OSError) -> None:
+        """Go on for the others when a viewer's ffmpeg failed."""
+        self.leave(number)
+        _tell({"gone": number, "why": f"{type(err).__name__}: {err.strerror or err}"})
+
+    def end(self) -> None:
+        """Let everybody see the last pictures."""
+        for viewer in self._viewers.values():
+            viewer.end()
+        for viewer in self._viewers.values():
+            viewer.wait()
 
 
 class Pacer:
@@ -1582,38 +1842,40 @@ class Pace:
 
 
 class Relay:
-    """Carries video from one ffmpeg through the chip to the other."""
+    """Carries video from the camera's ffmpeg through the chip to the audience."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         chip: Chip,
+        audience: Audience,
         camera: IO[bytes],
-        sender: IO[bytes],
-        cards: IO[bytes],
+        messages: Messages,
+        *,
+        sound: IO[bytes] | None = None,
         start: IO[bytes] | None = None,
     ) -> None:
-        """``cards`` brings messages for ``read_cards``, ``start`` the buffer."""
+        """``messages`` come while it runs, and ``start`` brings the buffer."""
         self._chip = chip
+        self._audience = audience
         self._start = start
         self._stored = TsReader()
         self._splice = Splice() if start else None
         self._clock = Clock() if start else None
-        # What the owner of this program wants to know the moment it happens.
-        self._news = ["first", "live"]
         self.camera_came = False
-        self._sender = sender.fileno()
         self._reader = FlvReader()
-        self._writer = FlvWriter()
-        self._message = bytearray()
+        self._messages = messages
         self._pace = Pace()
         self._pacer = Pacer()
-        # Pictures that wait for their time.
-        self._held: deque[tuple[float, int, bytes]] = deque()
+        # Pictures that wait for their time, with the camera's own time.
+        self._held: deque[tuple[float, int, Coded]] = deque()
         # What still comes in, and who takes it.
-        self._camera, self._cards = camera.fileno(), cards.fileno()
+        self._camera, self._sound = camera.fileno(), sound
         # The buffer comes first: it is older than what the camera sends.
         self._inputs = {start.fileno(): self._buffered} if start else {}
-        self._inputs |= {self._camera: self._video, self._cards: self._show}
+        self._inputs |= {self._camera: self._video, messages.fileno: self._told}
+        if sound:
+            self._inputs[sound.fileno()] = self._heard_sound
+        self._follow()
         # When the last picture came out, and when the first one went in after
         # it. The chip may keep a picture until it gets the next: only silence
         # after new ones is a hang, a pause of the camera is none.
@@ -1646,29 +1908,36 @@ class Relay:
             if ended and not self._held and now - self._heard >= DRAIN_S:
                 return
 
-    def _show(self) -> int:
-        block = os.read(self._cards, PIPE_SIZE)
-        self._message += block
-        while self._message:
-            if self._message.startswith(KEYFRAME_MESSAGE):
-                del self._message[: len(KEYFRAME_MESSAGE)]
-                self._chip.refresh()
-            elif self._message.startswith(_BITRATE_MESSAGE):
-                end = len(_BITRATE_MESSAGE) + _KBPS.size
-                if len(self._message) < end:
-                    break
-                (kbps,) = _KBPS.unpack_from(self._message, len(_BITRATE_MESSAGE))
-                del self._message[:end]
-                self._chip.set_bitrate(kbps)
-            elif self._message.startswith(_DIAL_MESSAGE):
-                if (dial := read_dial(self._message)) is None:
-                    break
-                self._chip.turn(dial)
-            elif (cards := read_cards(self._message)) is not None:
-                self._chip.show(cards)
-            else:
-                break
-        return len(block)
+    def _told(self) -> int:
+        count = self._messages.read()
+        self._follow()
+        return count
+
+    def _follow(self) -> None:
+        """Do what the messages say."""
+        for message in self._messages:
+            match message:
+                case Join():
+                    self._audience.join(message)
+                    # It starts with a keyframe: now, not in two seconds.
+                    self._chip.refresh()
+                case Leave():
+                    self._audience.leave(message.number)
+                case Refresh():
+                    self._chip.refresh()
+                case Bitrate():
+                    self._chip.set_bitrate(message.kbps)
+                case Dial():
+                    self._chip.turn(message)
+                case _:
+                    self._chip.show(message)
+
+    def _heard_sound(self) -> int:
+        assert self._sound is not None  # noqa: S101
+        samples = os.read(self._sound.fileno(), PIPE_SIZE)
+        if samples:
+            self._audience.hear(samples)
+        return len(samples)
 
     def _video(self) -> int:
         count = os.readinto(self._camera, self._reader.room)
@@ -1718,21 +1987,33 @@ class Relay:
             else:
                 due = self._pacer.due(coded.ms, now)
             ms = self._clock.time(coded.ms, due) if self._clock else coded.ms
-            if parts := self._writer.wrap(coded._replace(ms=ms)):
-                self._held.append((due, coded.ms, b"".join(parts)))
+            shown = Coded(ms, coded.key, bytes(coded.data))
+            self._held.append((due, coded.ms, shown))
 
     def _send(self, now: float) -> None:
         while self._held and self._held[0][0] <= now:
-            _, ms, data = self._held.popleft()
-            os.write(self._sender, data)
+            _, ms, coded = self._held.popleft()
+            self._audience.show(coded, live=not self._chip.behind)
             self._pace.went(ms)
-            if self._news and (self._news[0] == "first" or not self._chip.behind):
-                news = {"news": self._news.pop(0)}
-                print(PACE + json.dumps(news), file=sys.stderr, flush=True)  # noqa: T201
+
+
+def _start_camera(
+    command: Sequence[str],
+) -> tuple[subprocess.Popen[bytes], IO[bytes] | None]:
+    """Start the camera's ffmpeg; return it and where its sound comes out."""
+    if SOUND not in command:
+        return _spawn(command, subprocess.DEVNULL, subprocess.PIPE), None
+    ears, mouth = os.pipe()
+    command = [f"pipe:{mouth}" if part == SOUND else part for part in command]
+    try:
+        camera = _spawn(command, subprocess.DEVNULL, subprocess.PIPE, keep=mouth)
+    finally:
+        os.close(mouth)
+    return camera, os.fdopen(ears, "rb", 0)
 
 
 def main(argv: Sequence[str]) -> int:
-    """Run the two ffmpegs and the chip between them."""
+    """Run the ffmpegs and the chip between them."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--fps", type=int, required=True)
     parser.add_argument("--kbps", type=int, required=True)
@@ -1740,21 +2021,23 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--height", type=int, default=0)
     # A pipe with the video buffer from its last keyframe on.
     parser.add_argument("--start", type=lambda fd: os.fdopen(int(fd), "rb", 0))
-    options, commands = parser.parse_known_args(argv)
-    middle = commands.index("--", 1)
-    decoder, encoder = find_device(DECODER), find_device(ENCODER)
-    if decoder is None or encoder is None:
+    options, command = parser.parse_known_args(argv)
+    command = command[command.index("--") + 1 :]
+    if not present():
         print("no video chip", file=sys.stderr)  # noqa: T201
         return 1
     # ffmpeg takes a second to connect: start it before anything else.
-    camera = _spawn(commands[1:middle], subprocess.DEVNULL, subprocess.PIPE)
-    sender = _spawn(commands[middle + 1 :], subprocess.PIPE)
+    camera, sound = _start_camera(command)
     assert camera.stdout is not None  # noqa: S101
-    assert sender.stdin is not None  # noqa: S101
+    messages, audience = Messages(sys.stdin.buffer), Audience()
     try:
+        # And then those for who watches.
+        messages.read()
+        for join in messages.joins():
+            audience.join(join)
         chip = Chip(
-            decoder,
-            encoder,
+            find_devices(DECODER)[0],
+            find_devices(ENCODER)[0],
             fps=options.fps,
             kbps=options.kbps,
             tone=options.tone,
@@ -1762,11 +2045,10 @@ def main(argv: Sequence[str]) -> int:
             catch_up=bool(options.start),
         )
         relay = Relay(
-            chip, camera.stdout, sender.stdin, sys.stdin.buffer, options.start
+            chip, audience, camera.stdout, messages, sound=sound, start=options.start
         )
         relay.run()
-        sender.stdin.close()
-        sender.wait()
+        audience.end()
     except (ChipError, OSError, ValueError) as err:
         print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
         return 1

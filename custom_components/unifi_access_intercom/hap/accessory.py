@@ -35,12 +35,13 @@ from .camera_picture import CameraPicture, PictureError
 from .encoder_slot import EncoderSlot
 from .ffmpeg import Sources
 from .live import TalkbackReceiver
-from .live_view import LiveCounters, LiveShared, LiveView
+from .live_view import LiveView
 from .look import NEUTRAL, Look
 from .overlay import Placed, VideoFacts, View
 from .prebuffer import TsPrebuffer
 from .quality import AS_ASKED, LiveQuality
 from .recorder import IntercomRecorder
+from .shared_video import LiveCounters, LiveShared
 from .talkback import SessionOpener
 
 if TYPE_CHECKING:
@@ -64,7 +65,7 @@ REASON_EVENT: Final = 1
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
 # So many controllers can watch at the same time, as with Home Assistant's own
-# cameras in HomeKit. Only one live view is encoded here (``EncoderSlot``).
+# cameras in HomeKit. How each of them gets its video: ``LiveView``.
 STREAMS: Final = 3
 # The first number of what a further stream has in the accessory database, times
 # its index. All the rest together has about a hundred.

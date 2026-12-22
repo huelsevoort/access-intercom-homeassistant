@@ -384,6 +384,21 @@ def _homekit(entry: MockConfigEntry, **scene: Any) -> MagicMock:
     return homekit
 
 
+@pytest.mark.parametrize(
+    ("language", "text"),
+    [("en", "Shown on 2 devices"), ("de", "Auf 2 Geräten zu sehen")],
+)
+async def test_what_one_of_several_devices_asked_for_is_not_shown_to_all(
+    hass: HomeAssistant, mock_client: MagicMock, language: str, text: str
+) -> None:
+    entry = await setup_entry(hass, {CONF_OVERLAY: LAYOUT})
+    hass.config.language = language
+    facts = VideoFacts(30, (1200, 1600), channel="high", viewers=2)
+    video = InfoCards(hass, entry).card(Kind.VIDEO, 0, facts)
+    assert video is not None
+    assert (video.title, video.more) == ("Video: High", text)
+
+
 async def test_what_the_cards_say(hass: HomeAssistant, mock_client: MagicMock) -> None:
     entry = await setup_entry(hass, {CONF_OVERLAY: LAYOUT})
     await hass.config.async_set_time_zone("Europe/Berlin")

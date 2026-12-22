@@ -1,14 +1,16 @@
-"""Which live view is encoded here: for the night picture or for info cards.
+"""What is encoded here: videos for the night picture or for info cards.
 
 The Intercom offers no exposure or night mode, so in the dark the picture is
 filtered here. That costs more than a CPU core of a Pi 4, so only one live
-view at a time gets it; recordings and further views stay copied. Snapshots
-are filtered too: they are small and rare.
+view at a time gets it, and only while the chip makes none of the videos below;
+recordings and further views stay copied. Snapshots are filtered too: they are
+small and rare.
 
-Info cards by day (option) need new video as well and share that one place.
-The video chip of a Raspberry Pi makes it (``chip.py``), where there is one:
-it has room for one video of the Intercom's full size. The chip also gives the
-video the owner's look (``look.py``), which alone is reason enough to use it.
+Info cards by day (option) need new video as well. The video chip of a
+Raspberry Pi makes it (``chip.py``), where there is one: it has room for
+``CHIP_VIDEOS``, each for any number of live views (``SharedVideo``). The chip
+also gives the video the owner's look (``look.py``), which alone is reason
+enough to use it.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import Final
 
+from . import chip
 from .ffmpeg import chip_probe_command, encoder_probe_args, stop_process
 from .look import NEUTRAL, Look
 from .redact import redact
@@ -34,6 +37,9 @@ READY_S: Final = 5.0
 EARLY_FAILURE_S: Final = 10.0
 # After a failure live views are copied for this long, then tried again.
 PAUSE_S: Final = 600.0
+# So many videos the chip makes at the same time: one of the full size and a
+# smaller one.
+CHIP_VIDEOS: Final = 2
 # Something for the chip to do when it is tried.
 PROBE_LOOK: Final = Look(brightness=10)
 
@@ -48,7 +54,7 @@ class Making(StrEnum):
 
 
 class EncoderSlot:
-    """The one place for an encoded live view; shared by all doorbells."""
+    """The place for encoded videos; shared by all doorbells."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -71,7 +77,7 @@ class EncoderSlot:
         self._is_dark = is_dark
         self._ffmpeg = ffmpeg
         self._clock = clock
-        self._owner: object | None = None
+        self._owners: dict[object, Making] = {}
         self._paused_until: float | None = None
         # Whether the Pi's video chip encodes for ffmpeg, and whether it does
         # all the work for info cards; False until the probes say so.
@@ -81,6 +87,8 @@ class EncoderSlot:
         # whether that also gives the video a look, as the owner wants it.
         self.scales = False
         self.tones = False
+        # How many videos it makes at once: one for each picture processor.
+        self._room = CHIP_VIDEOS
         self._probed = asyncio.Event()
         self._probed.set()  # unless a probe runs
         self.views = 0
@@ -89,7 +97,7 @@ class EncoderSlot:
     @property
     def active(self) -> bool:
         """Whether a live view is being filtered."""
-        return self._owner is not None
+        return bool(self._owners)
 
     @property
     def dark(self) -> bool:
@@ -113,6 +121,9 @@ class EncoderSlot:
                 self.scales = await self._chip_does(PROBE_LOOK)
             self.tones = self._look and self.scales
             self.chip = self.scales or (self._always and await self._chip_does(NEUTRAL))
+            if self.chip:
+                toners = await asyncio.to_thread(chip.toners)
+                self._room = max(1, min(CHIP_VIDEOS, len(toners)))
         finally:
             self._probed.set()
         _LOGGER.debug(
@@ -161,8 +172,8 @@ class EncoderSlot:
                 await self._probed.wait()
 
     def claim(self, owner: object) -> Making:
-        """Say how a new live view is made; only one at a time is encoded."""
-        if self._owner is not None or self.paused:
+        """Say how a new video is made: by the camera if there is no room."""
+        if self.paused:
             return Making.COPY
         if self.dark:
             making = Making.NIGHT
@@ -172,14 +183,19 @@ class EncoderSlot:
             making = Making.CHIP
         else:
             return Making.COPY
-        self._owner = owner
+        # The processor has room for one. The chip has for more, but not next to
+        # one of the processor: that uses the chip as well.
+        others = list(self._owners.values())
+        room = self._room if making is Making.CHIP else 1
+        if len(others) >= room or any(other is not making for other in others):
+            return Making.COPY
+        self._owners[owner] = making
         self.views += 1
         return making
 
     def release(self, owner: object) -> None:
-        """Free it again; ignored for a live view that does not have it."""
-        if self._owner == owner:
-            self._owner = None
+        """Free it again; ignored for a video that does not have it."""
+        self._owners.pop(owner, None)
 
     def failed(self, owner: object) -> None:
         """Copy live views for a while after the filter failed."""

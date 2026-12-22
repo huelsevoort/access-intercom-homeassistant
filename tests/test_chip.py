@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import io
 import json
@@ -16,6 +17,7 @@ from fractions import Fraction
 from itertools import cycle, pairwise
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import av
 import numpy as np
@@ -85,16 +87,17 @@ def run(
         target = copy.format(
             "sys.stdin.buffer", f"open({str(tmp_path / 'out')!r}, 'wb')"
         )
+        python = (sys.executable, "-I", "-c")
+        watches = chip.join_message(chip.Join(1, [*python, target], []))
         cards, feed = os.pipe()
         ends.append(feed)
-        threading.Thread(target=os.write, args=(feed, message)).start()
-        python = (sys.executable, "-I", "-c")
+        threading.Thread(target=os.write, args=(feed, watches + message)).start()
         with os.fdopen(cards, "rb") as stdin:
             monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": stdin}))
             code = chip.main(
                 [
                     *("--fps", "30", "--kbps", "6000", *more),
-                    *("--", *python, source, "--", *python, target),
+                    *("--", *python, source),
                 ]
             )
         out = tmp_path / "out"
@@ -120,8 +123,8 @@ def test_cards_get_into_the_video(run: Any, kernel: FakeKernel) -> None:
     code, out = run(video(), chip.cards_message([bitmap()]))
     assert code == 0
     pictures = frames(out)
-    # Every picture comes through, at its own time.
-    assert [ms for ms, _ in pictures] == [400 + i * 40 for i in range(FRAMES)]
+    # Every picture comes through, at its own time from the first one on.
+    assert [ms for ms, _ in pictures] == [i * 40 for i in range(FRAMES)]
     last = pictures[-1][1]
     assert abs(int(last[20, 40]) - 200) < 4
     assert abs(int(last[80, 40]) - 16) < 4
@@ -202,7 +205,7 @@ def test_the_picture_gets_its_tone_before_the_cards(run: Any) -> None:
     )
     assert code == 0
     shown = frames(out)
-    assert [ms for ms, _ in shown] == [400 + index * 40 for index in range(FRAMES)]
+    assert [ms for ms, _ in shown] == [index * 40 for index in range(FRAMES)]
     last = shown[-1][1].astype(int)
     assert abs(last[:60, :72] - (16 + 219 * look.tone(64 / 219))).max() < 4
     # Grey stays grey, and a black card black.
@@ -249,9 +252,9 @@ def test_without_a_picture_processor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert chip.can_tone()
-    find = chip.find_device
+    find = chip.find_devices
     monkeypatch.setattr(
-        chip, "find_device", lambda name: None if name == chip.TONER_IN else find(name)
+        chip, "find_devices", lambda name: find(name)[: name != chip.TONER_IN]
     )
     assert chip.present()
     assert not chip.can_tone()
@@ -281,9 +284,10 @@ def test_a_pause_of_the_camera_is_no_failure(
 ) -> None:
     monkeypatch.setattr(chip, "STALL_S", 0.1)
     flv = video()
-    (camera_out, camera_in), (sender_out, sender_in) = os.pipe(), os.pipe()
+    camera_out, camera_in = os.pipe()
     cards_out, cards_in = os.pipe()
     unit = make_chip()
+    audience = MagicMock()
     # The chip keeps one picture until it gets the next.
     monkeypatch.setattr(chip.Chip, "busy", True)
 
@@ -295,12 +299,10 @@ def test_a_pause_of_the_camera_is_no_failure(
 
     feeder = threading.Thread(target=camera)
     feeder.start()
-    pipes = os.fdopen(camera_out, "rb"), os.fdopen(sender_in, "wb")
-    with pipes[0], pipes[1], os.fdopen(cards_out, "rb") as cards:
-        chip.Relay(unit, *pipes, cards).run()
+    with os.fdopen(camera_out, "rb") as source, os.fdopen(cards_out, "rb") as cards:
+        chip.Relay(unit, audience, source, chip.Messages(cards)).run()
     feeder.join()
-    with os.fdopen(sender_out, "rb") as sent:
-        assert len(pictures_of(sent.read())) == FRAMES
+    assert audience.show.call_count == FRAMES
     os.close(cards_in)
 
 
@@ -309,14 +311,171 @@ def test_without_a_chip(
 ) -> None:
     (tmp_path / "video10").mkdir()
     (tmp_path / "video10" / "name").write_text("a webcam\n")
-    assert chip.find_device(chip.DECODER, tmp_path) is None
-    (tmp_path / "video11").mkdir()
-    (tmp_path / "video11" / "name").write_text(f"{chip.ENCODER}\n")
-    assert chip.find_device(chip.ENCODER, tmp_path) == "/dev/video11"
+    assert chip.find_devices(chip.DECODER, tmp_path) == []
+    for number in (11, 9, 100):
+        (tmp_path / f"video{number}").mkdir()
+        (tmp_path / f"video{number}" / "name").write_text(f"{chip.ENCODER}\n")
+    assert chip.find_devices(chip.ENCODER, tmp_path) == [
+        "/dev/video9",
+        "/dev/video11",
+        "/dev/video100",
+    ]
     assert not chip.present()
-    monkeypatch.setattr(chip, "find_device", lambda _name: None)
-    assert chip.main(["--fps", "30", "--kbps", "1", "--", "a", "--", "b"]) == 1
+    monkeypatch.setattr(chip, "find_devices", lambda _name: [])
+    assert chip.main(["--fps", "30", "--kbps", "1", "--", "a"]) == 1
     assert "no video chip" in capfd.readouterr().err
+
+
+# --------------------------------------------------------------- audience ---
+
+
+WRITE = """
+import sys
+with open(sys.argv[1], "wb") as out:
+    while block := sys.stdin.buffer.read1():
+        out.write(block)
+        out.flush()
+"""
+
+
+def watcher(number: int, *targets: Path) -> chip.Join:
+    """Somebody who writes down what they get."""
+    video_, *sound = [
+        [sys.executable, "-I", "-c", WRITE, str(target)] for target in targets
+    ]
+    return chip.Join(number, video_, sound[0] if sound else [])
+
+
+def coded_pictures(flv: bytes) -> list[chip.Coded]:
+    return [c._replace(data=bytes(c.data)) for c in pictures_of(flv)]
+
+
+def news(capfd: pytest.CaptureFixture[str]) -> list[Any]:
+    lines = capfd.readouterr().err.splitlines()
+    return [json.loads(line.removeprefix(chip.PACE)) for line in lines]
+
+
+def test_one_video_for_everybody(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    audience = chip.Audience()
+    names = ("first", "sound", "second", "other")
+    first, sound, second, other = (tmp_path / name for name in names)
+    audience.hear(b"nobody")
+    audience.join(watcher(1, first, sound))
+    pictures = coded_pictures(video())
+    keys = [index for index, coded in enumerate(pictures) if coded.key]
+    assert keys == [0, 12]
+    audience.show(pictures[0], live=False)
+    audience.hear(b"ab")
+    audience.show(pictures[1], live=True)
+    audience.join(watcher(2, second, other))
+    for coded in pictures[2:14]:
+        audience.show(coded, live=True)
+    audience.hear(b"cd")
+    audience.end()
+    assert sound.read_bytes() == b"abcd"
+    assert other.read_bytes() == b"cd"
+    # Who comes later starts with the next keyframe, and at 0 like everyone.
+    assert [ms for ms, _ in frames(first.read_bytes())] == [i * 40 for i in range(14)]
+    assert [ms for ms, _ in frames(second.read_bytes())] == [0, 40]
+    assert news(capfd) == [
+        {"news": "first", "to": 1},
+        {"news": "live", "to": 1},
+        {"news": "first", "to": 2},
+        {"news": "live", "to": 2},
+    ]
+
+
+def test_who_leaves_or_fails_costs_nobody_else_the_video(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    audience = chip.Audience()
+    pictures = coded_pictures(video())
+    audience.join(chip.Join(1, ["/nonexistent/ffmpeg"], []))
+    audience.join(watcher(2, tmp_path / "leaves"))
+    audience.join(watcher(3, tmp_path / "stays"))
+    # These two take nothing: the one is stuck, the other ends at once.
+    sleeps = [sys.executable, "-I", "-c", "import time; time.sleep(60)"]
+    audience.join(chip.Join(4, sleeps, []))
+    audience.join(chip.Join(5, sleeps, [sys.executable, "-I", "-c", ""]))
+    programs = [p for v in audience._viewers.values() for p in v._programs]
+    programs[-1].wait()
+    audience.hear(b"sound")
+    audience.show(pictures[0], live=True)
+    audience.leave(2)
+    audience.leave(2)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(audience._viewers[4]._pipes[0].fileno(), bytes(1 << 16))
+    for coded in pictures[1:]:
+        audience.show(coded, live=True)
+    assert list(audience._viewers) == [3]
+    audience.end()
+    for program in programs:
+        program.wait()
+    assert len(frames((tmp_path / "stays").read_bytes())) == FRAMES
+    gone = {told["gone"]: told["why"] for told in news(capfd) if "gone" in told}
+    assert gone[1].startswith("FileNotFoundError")
+    assert gone[4].startswith("BlockingIOError")
+    assert gone[5].startswith("BrokenPipeError")
+    assert 2 not in gone
+
+
+def test_watching_starts_and_ends_while_the_video_runs(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int] = []
+    monkeypatch.setattr(chip.Chip, "refresh", lambda _self: asked.append(1))
+    source, target = os.pipe()
+    audience = MagicMock()
+    early, late = chip.Join(1, ["a"], ["b"]), chip.Join(2, ["c"], [])
+    os.write(target, chip.bitrate_message(500) + chip.join_message(early))
+    with os.fdopen(source, "rb", 0) as cards:
+        messages = chip.Messages(cards)
+        messages.read()
+        # Those that are there from the start come first.
+        assert list(messages.joins()) == [early]
+        relay = chip.Relay(make_chip(), audience, cards, messages)
+        assert not asked
+        text = chip.join_message(late) + chip.leave_message(1)
+        monkeypatch.setattr(chip, "PIPE_SIZE", 7)
+        os.write(target, text)
+        os.close(target)
+        while relay._told():
+            pass
+    audience.join.assert_called_once_with(late)
+    audience.leave.assert_called_once_with(1)
+    assert asked == [1]
+
+
+def test_the_sound_takes_its_own_way(
+    run: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    heard: list[bytes] = []
+    monkeypatch.setattr(
+        chip.Audience, "hear", lambda _self, samples: heard.append(samples)
+    )
+    (tmp_path / "in.flv").write_bytes(video())
+    says = (
+        "import os, sys; os.write(int(sys.argv[1].split(':')[1]), b'samples');"
+        "sys.stdout.buffer.write(open(sys.argv[2], 'rb').read())"
+    )
+    source, target = os.pipe()
+    os.close(target)
+    with os.fdopen(source, "rb") as stdin:
+        monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": stdin}))
+        camera = [
+            sys.executable,
+            "-I",
+            "-c",
+            says,
+            chip.SOUND,
+            str(tmp_path / "in.flv"),
+        ]
+        # Without anybody who watches: that is how the chip is tried.
+        assert chip.main(["--fps", "30", "--kbps", "6000", "--", *camera]) == 0
+    assert b"".join(heard) == b"samples"
 
 
 # ------------------------------------------------- start from the buffer ---
@@ -759,8 +918,9 @@ def test_a_bitrate_may_come_in_pieces(
     os.write(target, message + chip.bitrate_message(500))
     os.close(target)
     with os.fdopen(source, "rb", 0) as cards:
-        relay = chip.Relay(make_chip(), cards, cards, cards)
-        while relay._show():
+        messages = chip.Messages(cards)
+        relay = chip.Relay(make_chip(), chip.Audience(), cards, messages)
+        while relay._told():
             pass
     assert got == [70_000, 500]
 

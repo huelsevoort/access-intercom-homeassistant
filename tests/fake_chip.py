@@ -364,6 +364,7 @@ class FakeKernel:
         real_open, real_poll, kernel = os.open, select.poll, self
         paths = {"/dev/decoder": self.decoder.fd, "/dev/encoder": self.encoder.fd}
         paths["/dev/in"], paths["/dev/out"] = self.toner_in.fd, self.toner_out.fd
+        paths["/dev/busy"] = real_open(os.devnull, os.O_RDWR)
 
         class Poll:
             def __init__(self) -> None:
@@ -393,13 +394,16 @@ class FakeKernel:
         monkeypatch.setattr(
             mmap, "mmap", lambda _fd, _length, offset: self.mapping[offset]
         )
-        monkeypatch.setattr(
-            chip,
-            "find_device",
-            {
-                chip.DECODER: "/dev/decoder",
-                chip.ENCODER: "/dev/encoder",
-                chip.TONER_IN: "/dev/in",
-                chip.TONER_OUT: "/dev/out",
-            }.get,
-        )
+        monkeypatch.setattr(fcntl, "flock", self._lock)
+        devices = {
+            chip.DECODER: ["/dev/decoder"],
+            chip.ENCODER: ["/dev/encoder"],
+            chip.TONER_IN: ["/dev/busy", "/dev/in"],
+            chip.TONER_OUT: ["/dev/nobody", "/dev/out"],
+        }
+        monkeypatch.setattr(chip, "find_devices", devices.__getitem__)
+
+    def _lock(self, fd: int, _how: int) -> None:
+        """Another live view has the first of the picture processors."""
+        if fd != self.toner_in.fd:
+            raise BlockingIOError

@@ -51,7 +51,14 @@ Small views, for example in a notification or on the Apple Watch, use the Interc
 
 Up to three devices can watch a doorbell at the same time. On a fourth one, Apple Home says that the camera is in use.
 
-Only one live view is encoded, so only the first one gets [info cards](#info-cards), the [picture settings](#picture-settings), the [night picture](#night-picture) and the [fast start](#fast-start). The others show the camera's own video. On a Raspberry Pi 4 each of those takes about 0.15 of a processor core.
+On a Raspberry Pi 4 by day, all of them show the same [info cards](#info-cards) and [picture settings](#picture-settings), in any quality:
+
+- The video chip makes the picture once for each channel, however many devices watch it. Each further device only costs the sending, about 0.05 of a processor core.
+- The chip makes up to two channels at the same time, for example High at home and Low on a watch. A device that would need a third one shows the camera's own video, without cards.
+- Devices with the same channel share the bitrate. If one of them loses packets, the bitrate goes down for all of them until its connection has recovered.
+- The first device can stop watching without interrupting the others.
+
+The [night picture](#night-picture) is still made for one live view at a time, and so are cards by day without the video chip. The other devices then show the camera's own video.
 
 > **Updating from a version with one live view?** The doorbell stays paired, and everything Apple Home knows about it stays where it was. It only gets two more services. If recording is off in the Home app after the update, turn it on again there.
 
@@ -61,7 +68,7 @@ Apple Home says how large a picture it wants, and the live view follows that. Th
 
 | Channel | Size | Video with [info cards](#info-cards) |
 | --- | --- | --- |
-| Low | 360x480 | Without cards by day |
+| Low | 360x480 | Up to about 0.5 Mbit/s |
 | Medium | 960x1280 | Up to about 4 Mbit/s |
 | High | 1200x1600 | Up to about 6 Mbit/s |
 
@@ -79,7 +86,7 @@ The Intercom sends a complete picture only about every five seconds, and in betw
 - While HomeKit recording is on, Home Assistant keeps the last seconds of the High channel in memory. The live view starts with the last complete picture from there. That picture can be a few seconds old, so the video runs in fast motion until it is live, for about two seconds at most. The sound begins about a second later, once the connection to the Intercom is up.
 - The video starts with 2 Mbit/s, or 1 Mbit/s when away, so that the first picture gets through quickly. It then doubles every second until the picture is as sharp as it gets. If the iPhone reports that more than 2 % of the packets got lost, the bitrate goes down by at least a fifth. It soon returns to just below what did not get through and is raised only slowly from there, because every lost packet stops the picture for a moment.
 
-The night picture and the copied video without cards still wait for the next complete picture. **Download diagnostics** shows under `last_live` whether a live view started this way (`from_buffer`), after how many seconds the first picture was sent and the video was live (`seconds_until`), and the bitrate it has now (`kbps`).
+A second device with the same channel gets a complete picture of its own right away, so it starts just as fast. The night picture and the copied video without cards still wait for the next complete picture. **Download diagnostics** shows under `last_live` whether a live view started this way (`from_buffer`), after how many seconds the first picture was sent and the video was live (`seconds_until`), and the bitrate it has now (`kbps`).
 
 ### Recording
 
@@ -166,7 +173,7 @@ Small cards in the picture can show the time and date, the name of the camera, h
 In previews, the cards cost next to nothing. In the live view they need encoded video:
 
 - While the night picture is active, the cards come with it. They add less than a tenth of a processor core to its cost, because only the lines of the picture that have cards are touched.
-- By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded.
+- By day, the cards appear only if you turn on **Show in live view by day too**.
   - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera's channel, at 30 pictures per second. With the Medium channel (960x1280, needs the [UniFi OS API key](#talkback)) that takes about 0.4 of a core, with the High channel (1200x1600) about two thirds, where a live view without cards takes 0.15. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there. Some devices ask for more at once, for example 1080x1440, and get the High channel. You can also [choose the channel](#live-view-quality).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
@@ -180,12 +187,12 @@ Recordings and the camera in Home Assistant never show cards.
 
 - The title is the camera's channel that is sent: Low, Medium or High.
 - The first line is the video as it is sent now. By day the bitrate rises during the first seconds, see [Fast start](#fast-start).
-- The second line is what you [chose for this connection](#live-view-quality), and the size the iPhone or Mac asked for.
+- The second line is what you [chose for this connection](#live-view-quality), and the size the iPhone or Mac asked for. If several devices show the same video, it says how many instead, because all of them see the same cards.
 
 **Smoothness** helps to find dropped pictures. It is there only for the live view. Its dial moves on with every picture of the video and goes round once a second. As long as nothing is missing it turns evenly, and where a picture is missing it jumps. The number inside counts from 1 to 30, so in a screen recording you can see picture by picture what is missing. Next to it are two counts since the live view was opened:
 
 - **Pictures missing** are those the camera did not deliver or Home Assistant had to leave out. Counting begins about five seconds after opening, because the fast start skips some on purpose. The number comes every five seconds, and only from the Raspberry Pi's video chip, so not at night with the night picture.
-- **Packets lost** are those that did not reach the iPhone, Mac or Home hub, as it reports them.
+- **Packets lost** are those that did not reach the iPhone, Mac or Home hub, as it reports them. If several devices show the same video, it is the number of the one that lost most.
 
 If the dial jumps but both counts stay at 0, the pictures got lost on the device that shows them. The dial also jumps while the video catches up right after you open it. When the camera or the night picture has 15 pictures per second, it takes two steps at a time.
 

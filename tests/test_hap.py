@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from custom_components.unifi_access_intercom.hap import chip as video_chip
 from custom_components.unifi_access_intercom.hap import (
     encoder_slot,
     ffmpeg,
@@ -1016,10 +1017,25 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
     await night.probe()
     assert not night.chip
     both = EncoderSlot(lambda: dark, always=True)
+    monkeypatch.setattr(video_chip, "toners", lambda: [("in", "out")] * 5)
     await both.probe()
     assert both.chip
     dark = False
-    assert both.claim("a") is Making.CHIP
+    # It has room for two videos.
+    assert [both.claim(name) for name in "abc"] == ["chip", "chip", "copy"]
+    # The night picture takes all there is, and nothing is started next to it.
+    dark = True
+    assert both.claim("d") is Making.COPY
+    both.release("a")
+    both.release("b")
+    assert both.claim("d") is Making.NIGHT
+    dark = False
+    assert both.claim("a") is Making.COPY
+    both.release("d")
+    # Each video needs a picture processor.
+    monkeypatch.setattr(video_chip, "toners", list)
+    await both.probe()
+    assert [both.claim(name) for name in "ab"] == ["chip", "copy"]
     both.release("a")
     # The night look is work for the processor either way.
     dark = True
