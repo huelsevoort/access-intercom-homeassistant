@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 
 from custom_components.unifi_access_intercom.hap import chip
+from custom_components.unifi_access_intercom.hap.look import Look
 
 from .fake_chip import FakeKernel
 
@@ -72,7 +73,7 @@ def run(
     """Run the program between two processes that read and write files."""
     ends: list[int] = []
 
-    def run_(flv: bytes, message: bytes = b"") -> tuple[int, bytes]:
+    def run_(flv: bytes, message: bytes = b"", *more: str) -> tuple[int, bytes]:
         (tmp_path / "in.flv").write_bytes(flv)
         copy = "import shutil, sys; shutil.copyfileobj({}, {})"
         source = copy.format(
@@ -89,7 +90,7 @@ def run(
             monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": stdin}))
             code = chip.main(
                 [
-                    *("--fps", "30", "--kbps", "6000"),
+                    *("--fps", "30", "--kbps", "6000", *more),
                     *("--", *python, source, "--", *python, target),
                 ]
             )
@@ -183,6 +184,63 @@ def test_failures_end_the_program(
     kernel.broken = broken
     assert run(flv)[0] == 1
     assert reason in capfd.readouterr().err
+
+
+def tone(**values: int) -> str:
+    text = Look(**values).tone_for_chip()
+    assert text
+    return text
+
+
+def test_the_picture_gets_its_tone_before_the_cards(run: Any) -> None:
+    look = Look(brightness=40, shadows=20, saturation=30)
+    code, out = run(
+        video(grey=80), chip.cards_message([bitmap()]), "--tone", tone(**look.as_dict())
+    )
+    assert code == 0
+    shown = frames(out)
+    assert [ms for ms, _ in shown] == [400 + index * 40 for index in range(FRAMES)]
+    last = shown[-1][1].astype(int)
+    assert abs(last[:60, :96] - (16 + 219 * look.tone(64 / 219))).max() < 4
+    # Grey stays grey, and a black card black.
+    assert abs(last[128:] - 128).max() < 3
+    assert abs(last[70:90, 20:60] - 16).max() < 4
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"broken": chip.SET_LONG_CONTROLS}, "OSError"),
+        ({"odd": 16}, "ChipError: the picture processor does not take"),
+    ],
+)
+def test_a_tone_that_cannot_be_had_is_a_failure(
+    run: Any,
+    kernel: FakeKernel,
+    capfd: pytest.CaptureFixture[str],
+    change: dict[str, int],
+    reason: str,
+) -> None:
+    for name, value in change.items():
+        setattr(kernel, name, value)
+    assert run(video(), b"", "--tone", tone(brightness=20))[0] == 1
+    assert reason in capfd.readouterr().err
+
+
+def test_without_a_picture_processor(
+    run: Any,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert chip.can_tone()
+    find = chip.find_device
+    monkeypatch.setattr(
+        chip, "find_device", lambda name: None if name == chip.TONER_IN else find(name)
+    )
+    assert chip.present()
+    assert not chip.can_tone()
+    assert run(video(), b"", "--tone", tone(brightness=20))[0] == 1
+    assert "ChipError: no picture processor" in capfd.readouterr().err
 
 
 def test_no_video_is_a_failure(run: Any, capfd: pytest.CaptureFixture[str]) -> None:

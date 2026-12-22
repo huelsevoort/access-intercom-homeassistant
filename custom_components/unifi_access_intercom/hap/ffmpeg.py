@@ -319,8 +319,9 @@ def chip_command(  # noqa: PLR0913
     gain_db: float,
     restarts: int = 0,
     ffmpeg: str = "ffmpeg",
+    look: Look = NEUTRAL,
 ) -> list[str]:
-    """Return the live view with info cards drawn on the Pi's video chip.
+    """Return the live view with cards and look made on the Pi's video chip.
 
     ``chip.py`` runs two ffmpegs: the first gets video and sound from the
     camera and sends the sound, the second sends the chip's video. The cards
@@ -337,10 +338,10 @@ def chip_command(  # noqa: PLR0913
         *("-c:v", "copy", "-bsf:v", "h264_mp4toannexb"),
         *_video_output(config, restarts),
     ]
-    return _chip(camera, sender, height)
+    return _chip(camera, sender, height, look)
 
 
-def chip_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
+def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str]:
     """Return a run of the chip on a drawn video of the Intercom's full size."""
     quiet = ("-hide_banner", "-loglevel", "error")
     camera = [
@@ -350,15 +351,17 @@ def chip_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
         *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
     ]
     sender = [ffmpeg, *quiet, *CHIP_INPUT, "-c", "copy", "-f", "null", "-"]
-    return _chip(camera, sender, HEIGHTS[-1])
+    return _chip(camera, sender, HEIGHTS[-1], look)
 
 
-def _chip(camera: list[str], sender: list[str], height: int) -> list[str]:
+def _chip(camera: list[str], sender: list[str], height: int, look: Look) -> list[str]:
+    tone = look.tone_for_chip()
     kbps = CHIP_KBPS * height**2 // HEIGHTS[-1] ** 2
     # Isolated: neither the environment nor files next to it are imported.
     return [
         *(sys.executable, "-I", str(CHIP_PROGRAM)),
         *("--fps", str(CHIP_FPS), "--kbps", str(kbps)),
+        *(("--tone", tone) if tone else ()),
         *("--", *camera, "--", *sender),
     ]
 
