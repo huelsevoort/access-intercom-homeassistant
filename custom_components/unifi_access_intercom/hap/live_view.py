@@ -18,6 +18,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from .chip import KEYFRAME_MESSAGE
 from .encoder_slot import EARLY_FAILURE_S, EncoderSlot, Making
 from .ffmpeg import (
     CHIP_FPS,
@@ -50,6 +51,8 @@ UNHEARD_S: Final = 3600.0
 CHECK_S: Final = 10.0
 # Reports of ``chip.py`` that are kept, one every 5 s.
 PACES: Final = 12
+# A keyframe is large: not more of them than this, however often one is wanted.
+REFRESH_S: Final = 0.5
 
 
 @dataclass(slots=True)
@@ -121,6 +124,9 @@ class LiveView:
         self._restarts = 0
         self._started = self._loop.time()
         self._heard_at: float | None = None
+        # When the controller last got a keyframe it asked for, and how many.
+        self._refreshed_at = -REFRESH_S
+        self._refreshed = 0
         self._rtcp: UdpListener | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -192,6 +198,7 @@ class LiveView:
             "video": str(self._making),
             "restarts": self._restarts,
             "received": self._reception.facts() if self._reception else None,
+            "keyframes_on_request": self._refreshed,
             "chip": list(self._pace),
         }
 
@@ -381,8 +388,20 @@ class LiveView:
 
     def _reported(self, data: bytes) -> None:
         self._heard()
-        if self._reception is not None:
-            self._reception.packet(data)
+        if self._reception is not None and self._reception.packet(data):
+            self._refresh()
+
+    def _refresh(self) -> None:
+        """Send a keyframe now; without one, a lost packet stops the picture."""
+        now = self._loop.time()
+        if self._making is not Making.CHIP or now - self._refreshed_at < REFRESH_S:
+            return
+        if self._process is None or (pipe := self._process.stdin) is None:
+            return
+        if not pipe.is_closing():
+            self._refreshed_at = now
+            self._refreshed += 1
+            pipe.write(KEYFRAME_MESSAGE)
 
     def _heard(self) -> None:
         self._heard_at = self._loop.time()

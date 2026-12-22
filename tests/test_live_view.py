@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pylibsrtp
 import pytest
 
-from custom_components.unifi_access_intercom.hap import ffmpeg, live_view
+from custom_components.unifi_access_intercom.hap import chip, ffmpeg, live_view
 from custom_components.unifi_access_intercom.hap import overlay as drawing
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
@@ -115,12 +115,16 @@ async def test_ends_once_the_iphone_is_gone(
 
 
 def report(*, lost: int, share: int, jitter: int) -> bytes:
-    """What a controller reports about the video, then asks for a keyframe."""
+    """What a controller reports about the video, and other things it says.
+
+    It asks for a keyframe, for 1000 kbit/s, and says something unknown.
+    """
     block = (5).to_bytes(4) + bytes([share]) + lost.to_bytes(3, signed=True)
     block += bytes(4) + jitter.to_bytes(4) + bytes(8)
-    return (
-        b"\x81\xc9\0\x07" + bytes(4) + block + b"\x81\xce\0\x02" + bytes(4) + bytes(4)
-    )
+    keyframe = b"\x81\xce\0\x02" + bytes(8)
+    bitrate = b"\x83\xcd\0\x04" + bytes(12) + (3 << 26 | 125_000 << 9).to_bytes(4)
+    unknown = b"\x8f\xce\0\x02" + bytes(8)
+    return b"\x81\xc9\0\x07" + bytes(4) + block + keyframe + bitrate + unknown
 
 
 async def test_diagnostics_say_how_the_video_arrives(
@@ -158,10 +162,13 @@ async def test_diagnostics_say_how_the_video_arrives(
             "unreadable": 1,
             "packets_lost": 9,
             "worst_loss_percent": 25,
-            "jitter_ms": 10,
-            "worst_jitter_ms": 30,
+            "jitter": 900,
+            "worst_jitter": 2700,
             "keyframe_requests": 2,
+            "wanted_kbps": 1000,
+            "other_feedback": {"picture 15": 2},
         },
+        "keyframes_on_request": 0,  # the camera's own video has its own rhythm
         "chip": [],
     }
 
@@ -458,6 +465,23 @@ if code := os.environ.get("CHIP_CODE"):
 sys.stdin.buffer.read()
 """
 
+# Says so when it is asked for a keyframe; reads what comes as chip.py does.
+ECHO = f"""
+import sys
+sys.path.insert(0, {str(Path(chip.__file__).parent)!r})
+import chip
+data, asked = bytearray(), 0
+while block := sys.stdin.buffer.read1():
+    data += block
+    while data:
+        if data.startswith(chip.KEYFRAME_MESSAGE):
+            del data[:len(chip.KEYFRAME_MESSAGE)]
+            asked += 1
+            print('pace {{"keyframe": %d}}' % asked, file=sys.stderr, flush=True)
+        elif chip.read_cards(data) is None:
+            break
+"""
+
 
 @pytest.fixture
 def chip_log(
@@ -511,6 +535,38 @@ async def test_a_larger_picture_does_not_interrupt_the_chip(
     facts = shown.facts()
     assert facts["restarts"] == 0
     assert facts["asked_for"] == "1280x720@30"
+
+
+async def test_the_chip_makes_a_keyframe_on_request(
+    view: Open, chip_log: Path, port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chip_log.with_name("chip.py").write_text(ECHO)
+    shown = view(v_srtp_key=base64.b64encode(KEY).decode())
+    assert await shown.start()
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+
+    def asks(times: int) -> None:
+        for _ in range(times):
+            data = phone.protect_rtcp(report(lost=1, share=1, jitter=0))
+            sock.sendto(data, ("127.0.0.1", port))
+
+    def facts() -> Any:
+        return shown.facts()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        # Two at once are one keyframe.
+        asks(2)
+        await until(lambda: facts()["received"]["keyframe_requests"] == 2)
+        assert facts()["keyframes_on_request"] == 1
+        monkeypatch.setattr(live_view, "REFRESH_S", 0)
+        asks(1)
+        await until(lambda: facts()["keyframes_on_request"] == 2)
+    await until(lambda: facts()["chip"] == [{"keyframe": n} for n in (1, 2)])
+    await shown.stop()
+    shown._refresh()  # one more on its way
+    assert facts()["keyframes_on_request"] == 2
 
 
 @pytest.mark.usefixtures("chip_log")

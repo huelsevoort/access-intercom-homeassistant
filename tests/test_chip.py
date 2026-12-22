@@ -131,6 +131,29 @@ def test_cards_get_into_the_video(run: Any, kernel: FakeKernel) -> None:
     }
 
 
+def test_keyframes_are_asked_for_between_cards(
+    run: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int] = []
+    monkeypatch.setattr(chip.Chip, "refresh", lambda _self: asked.append(1))
+    message = chip.KEYFRAME_MESSAGE + chip.cards_message([bitmap()])
+    code, out = run(video(), message + chip.KEYFRAME_MESSAGE)
+    assert code == 0
+    assert asked == [1, 1]
+    assert abs(int(frames(out)[-1][1][80, 40]) - 16) < 4
+
+
+def test_a_keyframe_on_request(kernel: FakeKernel) -> None:
+    encoder = make_chip()
+    encoder.refresh()  # the first picture is one anyway
+    assert kernel.encoder.controls == {}
+    encoder.made = 1
+    encoder.refresh()
+    assert kernel.encoder.controls == {chip.FORCE_KEYFRAME: 1}
+    kernel.broken = chip.SET_CONTROL  # a driver that does not know it
+    encoder.refresh()
+
+
 def test_lines_are_as_long_as_the_encoder_wants(run: Any) -> None:
     """The decoder needs steps of 32 bytes, the encoder of 64."""
     code, out = run(video((90, 128)))
