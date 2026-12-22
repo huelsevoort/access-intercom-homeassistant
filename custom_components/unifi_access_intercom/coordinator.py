@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections import Counter
 from collections.abc import Callable
@@ -46,11 +45,6 @@ from unifi_access_intercom import (
 
 from .call_targets import CallTargets
 from .const import DOMAIN
-from .firmware import (
-    UPDATES_TOPIC,
-    firmware_from_device,
-    firmware_from_upgrade_logs,
-)
 from .journal import async_get_journal
 from .rings import RingEvent, RingEventType, RingTracker
 
@@ -82,8 +76,6 @@ NAME_BACKFILL: Final = timedelta(days=30)
 # How far back the system log is read for firmware upgrades.
 FIRMWARE_BACKFILL: Final = timedelta(days=365)
 
-# The log type of Door unlocks, which missed Rings are filed under as well.
-MISSED_RING_LOG_TYPE: Final = "access.door.unlock"
 # Refusals in a row by config entry; kept while setup is tried again.
 _REJECTIONS: HassKey[dict[str, int]] = HassKey(f"{DOMAIN}_token_rejections")
 
@@ -319,13 +311,13 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         Events correct it later; a failure only leaves the version empty.
         """
         try:
-            hits = await self.client.get_system_logs(
-                topic=UPDATES_TOPIC, since=dt_util.utcnow() - FIRMWARE_BACKFILL
+            upgraded = await self.client.get_upgraded_firmware(
+                since=dt_util.utcnow() - FIRMWARE_BACKFILL
             )
         except UnifiAccessError as err:
             _LOGGER.debug("Could not read firmware upgrades from the log: %s", err)
             return
-        for device_id, firmware in firmware_from_upgrade_logs(hits).items():
+        for device_id, firmware in upgraded.items():
             self.firmware.setdefault(device_id, firmware)
         # Listeners include the device sync, which writes sw_version.
         self.async_update_listeners()
@@ -347,11 +339,10 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         await asyncio.wait(tasks, timeout=BACKFILL_LIMIT_S)
 
     @callback
-    def async_set_firmware_from(self, device: object) -> None:
-        """Take the firmware of a device object from an event or delivery."""
-        if (found := firmware_from_device(device)) is None:
+    def async_set_firmware(self, device_id: str | None, firmware: str | None) -> None:
+        """Take a device's firmware from an event or delivery that names it."""
+        if device_id is None or firmware is None:
             return
-        device_id, firmware = found
         if self.firmware.get(device_id) != firmware:
             self.firmware[device_id] = firmware
             # Listeners include the device sync, which writes sw_version.
@@ -477,8 +468,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 async_dispatcher_send(
                     self.hass, access_signal(self.config_entry), event.access
                 )
-            elif event.log_type == MISSED_RING_LOG_TYPE and self.fallback is not None:
-                # An unlock entry that is no access attempt: a missed Ring.
+            elif event.maybe_missed_ring and self.fallback is not None:
                 self.fallback.async_ring_missed()
 
     @callback
@@ -500,7 +490,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
 
     @callback
     def _handle_location_update(self, event: LocationUpdate) -> None:
-        door = next((d for d in self.data.doors if d.id == event.location_id), None)
+        door = self.data.door(event.location_id)
         if door is None:
             return
         # A rename, or a new Door thumbnail (read back with its timestamp).
@@ -520,16 +510,11 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     def _check_pushed_rule(self, door_id: str, event: LocationUpdate) -> None:
         """Read the lock rule again when the Door reports another one.
 
-        A Door's ``state`` names the rule it is held by and leaves it out
-        when there is none. The fields are undocumented, so a change in them
-        is only taken as a hint to ask the documented API.
+        What a Door reports is undocumented, so a change in it is only taken
+        as a hint to ask the documented API.
         """
-        state = event.data.get("state")
-        if not isinstance(state, dict) or "lock" not in state:
+        if (pushed := event.lock_rule_state) is None:
             return
-        pushed = json.dumps(
-            [state.get("remain_lock"), state.get("remain_unlock")], sort_keys=True
-        )
         if self._pushed_rules.get(door_id) != pushed:
             self._pushed_rules[door_id] = pushed
             self.config_entry.async_create_background_task(
@@ -542,21 +527,9 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
     def _handle_device_update(self, event: DeviceUpdate) -> None:
         if event.device_id is None:
             return
-        self.async_set_firmware_from(event.data)
+        self.async_set_firmware(event.device_id, event.firmware)
         topology = self.data
-        device = next(
-            (
-                d
-                for d in (
-                    *topology.intercoms,
-                    *topology.viewers,
-                    *topology.hubs,
-                    *topology.unknown_devices,
-                )
-                if d.id == event.device_id
-            ),
-            None,
-        )
+        device = topology.device(event.device_id)
         # A new Intercom may send its directory before the Topology has it.
         if event.call_targets is not None and (
             device is None or device.kind is DeviceKind.INTERCOM

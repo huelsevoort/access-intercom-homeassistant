@@ -14,7 +14,7 @@ import asyncio
 import logging
 from collections import Counter
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final
 
@@ -32,8 +32,8 @@ from unifi_access_intercom import (
     UnifiAccessError,
     WebhookDelivery,
     WebhookEndpoint,
-    parse_webhook,
-    verify_signature,
+    WebhookSignatureError,
+    read_delivery,
 )
 
 from .const import CONF_WEBHOOK_ID, DOMAIN
@@ -52,12 +52,6 @@ RETRY_MIN_S: Final = 30
 RETRY_MAX_S: Final = 1800
 # An endpoint is replaced (new secret) at most this often.
 RENEW_PAUSE_S: Final = 3600
-
-
-def _sent_at(header: str) -> datetime:
-    """Return the controller's time in a ``Signature`` header that was accepted."""
-    parts = dict(part.strip().partition("=")[::2] for part in header.split(","))
-    return datetime.fromtimestamp(int(parts["t"]), UTC)
 
 
 class RingWebhook:
@@ -248,17 +242,20 @@ class RingWebhook:
         endpoint = self._endpoint
         if endpoint is None or not endpoint.secret:
             return Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
-        signature = request.headers.get(SIGNATURE_HEADER)
-        if signature is None or not verify_signature(endpoint.secret, signature, body):
+        try:
+            delivery = read_delivery(
+                endpoint.secret, request.headers.get(SIGNATURE_HEADER), body
+            )
+        except WebhookSignatureError:
             self._reject()
             return Response(status=HTTPStatus.UNAUTHORIZED)
         self.deliveries += 1
         self.last_delivery = dt_util.utcnow()
         if self._coordinator.fallback is not None:
             self._coordinator.fallback.async_webhook_delivered()
-        if (delivery := parse_webhook(body)) is not None:
+        if delivery is not None:
             self.events[delivery.name] += 1
-            self._async_dispatch(delivery, _sent_at(signature))
+            self._async_dispatch(delivery)
         return Response(status=HTTPStatus.OK)
 
     @callback
@@ -279,11 +276,11 @@ class RingWebhook:
         self.async_renew()
 
     @callback
-    def _async_dispatch(self, delivery: WebhookDelivery, sent_at: datetime) -> None:
+    def _async_dispatch(self, delivery: WebhookDelivery) -> None:
         coordinator = self._coordinator
-        coordinator.async_set_firmware_from(delivery.data.get("device"))
+        coordinator.async_set_firmware(delivery.device_id, delivery.firmware)
         if isinstance(delivery, DoorbellIncoming):
-            coordinator.async_handle_ring_start(delivery, sent_at)
+            coordinator.async_handle_ring_start(delivery, delivery.sent_at)
         elif isinstance(delivery, DoorbellCompleted):
             # The code tells apart the endings no event is fired for.
             text = f"{delivery.outcome.value} (code {delivery.reason_code})"

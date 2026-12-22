@@ -53,9 +53,7 @@ class DoorLock(UnifiAccessIntercomEntity, LockEntity):
     @property
     def is_locked(self) -> bool | None:
         """Return the lock relay state from the latest Topology."""
-        door = next(
-            (d for d in self.coordinator.data.doors if d.id == self._item_id), None
-        )
+        door = self.coordinator.data.door(self._item_id)
         return door.is_locked if door else None
 
     async def async_unlock(self, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
