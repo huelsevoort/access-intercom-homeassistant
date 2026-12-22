@@ -12,9 +12,9 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
-from itertools import cycle, pairwise
+from itertools import count, cycle, pairwise
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -679,13 +679,6 @@ def test_a_size_there_is_no_room_for_costs_nobody_else_the_video(
     assert "does not take" in told["why"]
     # The picture processor goes on as well, once it is wanted again.
     kernel.odd = 0
-    kernel.free = b"reloc=5M"
-    relay._levels[64].audience._viewers[8] = MagicMock()
-    relay._arrange()
-    (told,) = news(capfd)
-    assert (told["gone"], told["room"]) == (8, False)
-    assert "has only 5 MB left" in told["why"]
-    kernel.free = b"reloc=50M"
     relay._levels[64].audience._viewers[8] = MagicMock()
     relay._arrange()
     kernel.broken = chip.SET_RATE
@@ -698,6 +691,132 @@ def test_a_size_there_is_no_room_for_costs_nobody_else_the_video(
     relay._decode(coded[1])
     came = [step(relay, kernel) for _ in range(4)]
     assert [ms for each in came for ms in each[128]] == [400, 440]
+
+
+MB = {128: 21, 64: 15, 32: 5}
+
+
+@pytest.fixture
+def tight(monkeypatch: pytest.MonkeyPatch) -> Callable[[chip.Relay], None]:
+    """Give the chip as little memory as a Pi 4 has next to the decoder."""
+
+    def on(relay: chip.Relay) -> None:
+        monkeypatch.setattr(chip, "GIVE_BACK_S", 0)
+        monkeypatch.setattr(chip, "_encoder_mb", lambda shape: MB[shape.height])
+        monkeypatch.setattr(chip, "free_mb", lambda: 35 - sum(on_chip(relay).values()))
+
+    return on
+
+
+def on_chip(relay: chip.Relay) -> dict[int, int]:
+    levels = [each for each in relay._levels.values() if each.encoder]
+    return {
+        each.height: MB[each.height]
+        for each in levels
+        if each.encoder and not each.encoder.soft
+    }
+
+
+def test_the_processor_makes_what_the_chip_has_no_room_for(
+    kernel: FakeKernel,
+    tight: Callable[[chip.Relay], None],
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    relay = making((128, 64, 32), always=False)
+    tight(relay)
+    coded = cycle(pictures_of(video()))
+    times = count(400, 40)
+    shown: list[chip.Coded] = []
+
+    def play(*heights: int, pictures: int = 3) -> None:
+        for level in relay._levels.values():
+            level.audience.always = level.height in heights
+        relay._arrange()
+        for _ in range(pictures):
+            relay._decode(next(coded)._replace(ms=next(times)))
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                ready = {fd: d.ready() for fd, d in kernel.devices.items()}
+                soft = [e for e in relay._encoders() if isinstance(e, chip.SoftEncoder)]
+                relay._work(ready | {e._bell: 1 for e in soft if e._coded})
+                shown.extend(c for *_, c in relay._levels[64].held)
+                left = [e.inside for e in relay._encoders()]
+                made = [each for each in relay._levels.values() if each.encoder]
+                if all(each.held for each in made) and not any(left):
+                    break
+            for level in relay._levels.values():
+                level.held.clear()
+
+    play(64)
+    assert on_chip(relay) == {64: 15}
+    # The full size needs its place: the processor could not make that one.
+    play(64, 128)
+    assert on_chip(relay) == {128: 21}
+    play(64, 128, 32)
+    assert on_chip(relay) == {128: 21, 32: 5}
+    relay._levels[64].told(chip.Refresh())
+    relay._levels[64].told(chip.Bitrate(700))
+    play(64, 128, 32, pictures=1)
+    # Once the memory is free again, the chip does it all.
+    play(64, 32)
+    assert on_chip(relay) == {64: 15, 32: 5}
+    relay._levels[64].stop()
+    assert not [line for line in news(capfd) if "gone" in line]
+    # One video, with a keyframe at each change and at the request.
+    assert [c.key for c in shown].count(True) >= 4
+    writer = chip.FlvWriter()
+    flv = b"".join(
+        bytes(part)
+        for ms, each in enumerate(shown)
+        for part in writer.wrap(each._replace(ms=ms * 40))
+    )
+    pictures = [picture for _, picture in frames(flv)]
+    assert len(pictures) == len(shown) >= 12
+    assert {each.shape for each in pictures} == {(96, 48)}
+    assert all(190 < each[32, 24] < 210 for each in pictures)
+
+
+def test_a_processor_that_cannot_encode_costs_only_its_size(
+    kernel: FakeKernel,
+    tight: Callable[[chip.Relay], None],
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay = making((128, 64))
+    tight(relay)
+    coded = pictures_of(video())
+    relay._decode(coded[0])
+    step(relay, kernel)
+    assert on_chip(relay) == {128: 21}
+    monkeypatch.setitem(sys.modules, "av", None)
+    relay._levels[64].audience._viewers[7] = MagicMock()
+    relay._arrange()
+    soft = relay._levels[64].encoder
+    assert isinstance(soft, chip.SoftEncoder)
+    soft._thread.join(5)
+    relay._work({soft._bell: 1})
+    (told,) = news(capfd)
+    assert (told["gone"], told["room"]) == (7, False)
+    assert "the processor does not encode" in told["why"]
+    assert relay._levels[64].encoder is None
+
+
+def test_the_processor_leaves_out_what_it_cannot_do_in_time(
+    kernel: FakeKernel,
+    tight: Callable[[chip.Relay], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chip.SoftEncoder, "_run", lambda _self: None)
+    relay = making((128, 64))
+    tight(relay)
+    relay._levels[64].audience.always = True
+    for each in pictures_of(video())[:4]:
+        relay._decode(each)
+        step(relay, kernel)
+        step(relay, kernel)
+    soft = relay._levels[64].encoder
+    assert soft is not None
+    assert (soft.taken, soft.inside, soft.left_out) == (2, 2, 2)
 
 
 def test_the_sound_takes_its_own_way(

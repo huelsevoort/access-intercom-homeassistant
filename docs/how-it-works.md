@@ -143,7 +143,16 @@ The night picture starts from a buffer of its own, with the Medium channel. FFmp
 
 If several devices watch, one program makes the video for all of them (`hap/shared_video.py`). It decodes the High channel once. The Pi 4 has two picture processors with two results each, so the same decoded picture becomes High, Medium and Low, each with its own cards, its own encoder and its own bitrate. A quality is made only while somebody watches it, and it can come and go without interrupting the others. If the chip does not keep up with one of them, only that one leaves out pictures, so the video is never late.
 
-There is never a second decoder. The chip has 76 MB of memory of its own on a Raspberry Pi 4, also with Home Assistant OS, and that is not enough for two decoders with pictures of this size: the second one never answers, and only a restart of the whole Raspberry Pi helps. So only one of these programs runs at a time, and it asks the chip's firmware how much memory is left before it starts the decoder or another encoder.
+There is never a second decoder. The chip has 76 MB of memory of its own on a Raspberry Pi 4, also with Home Assistant OS, and that is not enough for two decoders with pictures of this size: the second one never answers, and only a restart of the whole Raspberry Pi helps. So only one of these programs runs at a time, and it asks the chip's firmware how much memory is left before it starts the decoder or another encoder. We measured what each part takes, on a Raspberry Pi 4 with 55 MB free:
+
+| Part | The chip's memory |
+| --- | --- |
+| Decoder with the picture processors, High | 18 to 20 MB |
+| Encoder for High, 1200x1600 | 21 MB |
+| Encoder for Medium, 960x1280 | 15 MB |
+| Encoder for Low, 360x480 | 5 MB |
+
+So High and Low fit, but not Medium as well. The processor encodes that one instead (libx264 through PyAV, which Home Assistant has for its streams): 6 ms to read a picture out of the chip's memory and 32 ms to encode it, on a thread with a lower priority. If somebody watches Medium and High comes later, the processor takes Medium over at a keyframe, and the chip gets it back once High is gone. The processor never makes High, it would be too slow for that.
 
 The program gives the finished video to one FFmpeg for each device, which encrypts and sends it, and the camera's sound to a second one, because every device has its own key and its own sound format. A device that joins starts at a keyframe the chip makes for it. If the FFmpeg of one device gets stuck, only that one is started again, and the others notice nothing.
 

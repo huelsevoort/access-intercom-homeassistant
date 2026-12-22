@@ -28,7 +28,8 @@ live views then go on without cards.
 
 The chip has little memory of its own, and hangs when that is used up: then only
 a restart of the whole computer helps. So there is never more than one decoder,
-one of these programs at a time, and no encoder that may not fit.
+one of these programs at a time, and no encoder that may not fit. A smaller size
+that does not is encoded by the processor instead (``SoftEncoder``).
 
 The chip is driven through V4L2, see "Memory-to-Memory Stateful Video Decoder
 Interface" and its encoder counterpart in the Linux kernel documentation.
@@ -48,11 +49,14 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from fractions import Fraction
 from pathlib import Path
-from typing import IO, Final, NamedTuple
+from queue import SimpleQueue
+from typing import IO, Any, Final, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -95,6 +99,8 @@ DECODER_MB: Final = 20
 ENCODER_MB: Final = 3.5
 ENCODER_PIXELS_MB: Final = 9.2
 SPARE_MB: Final = 6
+# So long the chip may take to give back the memory of what was closed.
+GIVE_BACK_S: Final = 0.5
 # After the last picture of a video that ends (a test), wait this long for more.
 DRAIN_S: Final = 0.5
 # What shines through a card is taken from every n-th picture. It is hardly
@@ -109,6 +115,11 @@ TONED_BUFFERS: Final = 6
 # up, so its next picture is left out: it would hold up the other sizes as well,
 # and come late.
 MOST_INSIDE: Final = 4
+# The processor gets fewer, or it would be late all the time once it was slow.
+MOST_WAITING: Final = 2
+# It works for the smaller sizes with two threads, after everything else.
+SOFT_THREADS: Final = 2
+SOFT_NICE: Final = 5
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
@@ -664,12 +675,12 @@ class FlvWriter:
 
     def __init__(self) -> None:
         """Start with the file header."""
-        self._started = False
+        self._config = b""
 
     def wrap(self, coded: Coded) -> list[bytes | memoryview]:
         """Return a picture as FLV, in parts; nothing before the first keyframe."""
         if not coded.key and coded.data[:4] == START_CODE:
-            if not self._started:
+            if not self._config:
                 return []
             # The rest is one piece: ffmpeg finds further start codes itself.
             size = len(coded.data) - 4
@@ -678,17 +689,17 @@ class FlvWriter:
         nals = [nal for nal in _split(bytes(coded.data)) if nal]
         headers = {nal[0] & 0x1F: nal for nal in nals if nal[0] & 0x1F in (_SPS, _PPS)}
         out: list[bytes | memoryview] = []
-        if not self._started:
-            if len(headers) < 2:  # noqa: PLR2004 - an SPS and a PPS
-                return []
+        if len(headers) == 2:  # noqa: PLR2004 - an SPS and a PPS
             sps, pps = headers[_SPS], headers[_PPS]
             config = b"\1" + sps[1:4] + b"\xff\xe1" + len(sps).to_bytes(2) + sps
             config += b"\1" + len(pps).to_bytes(2) + pps
-            out = [
-                _FLV_HEADER,
-                *_tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config),
-            ]
-            self._started = True
+            if config != self._config:
+                # Another encoder may take over in the middle of the video.
+                out = [] if self._config else [_FLV_HEADER]
+                out += _tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config)
+                self._config = config
+        if not self._config:
+            return []
         body = b"".join(
             len(nal).to_bytes(4) + nal
             for nal in nals
@@ -1239,9 +1250,17 @@ def free_mb() -> int | None:
 def _need(megabytes: float) -> None:
     """Raise if the chip has not so much memory left for another part."""
     needed = megabytes + SPARE_MB
-    if (free := free_mb()) is not None and free < needed:
-        msg = f"the video chip has only {free} MB left, of {needed:.0f} needed"
-        raise ChipError(msg)
+    end = time.monotonic() + GIVE_BACK_S
+    while (free := free_mb()) is not None and free < needed:
+        if time.monotonic() > end:
+            msg = f"the video chip has only {free} MB left, of {needed:.0f} needed"
+            raise ChipError(msg)
+        time.sleep(0.02)
+
+
+def _encoder_mb(shape: Shape) -> float:
+    """Return how much of the chip's memory an encoder for this size takes."""
+    return ENCODER_MB + ENCODER_PIXELS_MB * shape.width * shape.height / 1e6
 
 
 def present() -> bool:
@@ -1448,28 +1467,71 @@ class ChipError(Exception):
     """The chip does not do what it should."""
 
 
-class Encoder:
-    """The encoder for one size, with the painter before it."""
+class Encoding:
+    """What encodes one size, with the painter before it."""
+
+    # Whether that is the processor, not the chip.
+    soft = False
+
+    def __init__(self, toned: Toned) -> None:
+        """Get ready for the pictures of a picture processor."""
+        self._toned = toned
+        self._planes = [_planes(m, *toned.shape[1:]) for m in toned.maps]
+        self._painter = Painter()
+        # Pictures that went in, that came out again, and that were left out.
+        self.taken = self._made = self.left_out = 0
+
+    def show(self, cards: list[Bitmap]) -> None:
+        """Show these cards from the next picture on."""
+        self._painter.load(cards, *self._toned.shape[:2])
+
+    def turn(self, dial: Dial) -> None:
+        """Show a dial from the next picture on."""
+        self._painter.turn(dial)
+
+    @property
+    def inside(self) -> int:
+        """How many pictures went in and have not come out yet."""
+        return self.taken - self._made
+
+    def refresh(self) -> None:
+        """Make the next picture a keyframe; the first one is always one."""
+        raise NotImplementedError
+
+    def set_bitrate(self, kbps: int) -> None:
+        """Change the bitrate."""
+        raise NotImplementedError
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what there may be news about."""
+        raise NotImplementedError
+
+    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
+        """Move on what is finished; yield what is encoded."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        """Give all memory back."""
+        raise NotImplementedError
+
+
+class Encoder(Encoding):
+    """The chip's encoder."""
 
     def __init__(self, path: str, toned: Toned, *, fps: int, kbps: int) -> None:
         """Get ready for the pictures of a picture processor."""
-        width, height, _ = toned.shape
-        _need(ENCODER_MB + ENCODER_PIXELS_MB * width * height / 1e6)
-        self._toned = toned
+        _need(_encoder_mb(toned.shape))
+        super().__init__(toned)
         self._fd = os.open(path, _OPEN)
         self._result = Queue(self._fd, CAPTURE)
         self._painted = Queue(self._fd, OUTPUT, DMABUF)
         self._size = self._set_up(toned.shape, fps, kbps)
         self._result.allocate(CODED_BUFFERS)
         self._painted.allocate(len(toned.maps))
-        self._planes = [_planes(m, *toned.shape[1:]) for m in toned.maps]
         for index in range(self._result.count):
             self._result.put(index)
         self._painted.start()
         self._result.start()
-        self._painter = Painter()
-        # Pictures that went in, that came out again, and that were left out.
-        self.taken = self._made = self.left_out = 0
 
     def _set_up(self, shape: Shape, fps: int, kbps: int) -> int:
         """Ask for this video; return how many bytes a picture has."""
@@ -1490,14 +1552,6 @@ class Encoder:
         ):
             fcntl.ioctl(self._fd, SET_CONTROL, Control(id=control, value=value))
         return int(fmt.planes[0].size)
-
-    def show(self, cards: list[Bitmap]) -> None:
-        """Show these cards from the next picture on."""
-        self._painter.load(cards, *self._toned.shape[:2])
-
-    def turn(self, dial: Dial) -> None:
-        """Show a dial from the next picture on."""
-        self._painter.turn(dial)
 
     def refresh(self) -> None:
         """Make the next picture a keyframe; the first one is always one."""
@@ -1520,11 +1574,6 @@ class Encoder:
         size, dmabuf = self._size, self._toned.dmabufs[index]
         self._painted.put(index, size, ms, dmabuf=dmabuf, size=size)
         self.taken += 1
-
-    @property
-    def inside(self) -> int:
-        """How many pictures went in and have not come out yet."""
-        return self.taken - self._made
 
     def watch(self, poll: select.poll) -> None:
         """Say what the chip may have news about.
@@ -1564,6 +1613,127 @@ class Encoder:
         self._planes.clear()
         self._result.maps.clear()
         os.close(self._fd)
+
+
+class SoftEncoder(Encoding):
+    """The processor as an encoder, for a size the chip has no memory for.
+
+    Next to the full size, the chip has room for the smallest one only. For
+    960x1280 with 30 pictures per second this takes about 30 % of a Pi 4: 6 ms
+    to read a picture out of the chip's memory and 32 to encode it. A thread does
+    both, so the other sizes do not wait for it.
+    """
+
+    soft = True
+
+    def __init__(self, toned: Toned, *, fps: int, kbps: int) -> None:
+        """Start the thread."""
+        super().__init__(toned)
+        self._fps, self._kbps = fps, kbps
+        self._fresh = False
+        self._jobs: SimpleQueue[tuple[int, int] | None] = SimpleQueue()
+        # Pictures that are read, videos that are ready, and what went wrong.
+        self._read: deque[int] = deque()
+        self._coded: deque[Coded] = deque()
+        self._failed: Exception | None = None
+        self._bell = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def refresh(self) -> None:
+        """Make the next picture a keyframe; the first one is always one."""
+        self._fresh = True
+
+    def set_bitrate(self, kbps: int) -> None:
+        """Change the bitrate from the next picture on."""
+        self._kbps = kbps
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what there may be news about."""
+        if self._toned.busy:
+            poll.register(self._toned.fd, select.POLLIN)
+        poll.register(self._bell, select.POLLIN)
+
+    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
+        """Move on what is finished; yield what is encoded."""
+        if _news(ready, self._toned.fd) and (toned := self._toned.take()):
+            index, ms = toned
+            if self.inside < MOST_WAITING:
+                self._painter.paint(self._planes[index], ms)
+                self.taken += 1
+                self._jobs.put(toned)
+            else:
+                self._toned.free(index)
+                self.left_out += 1
+        if ready.get(self._bell):
+            os.eventfd_read(self._bell)
+        while self._read:
+            self._toned.free(self._read.popleft())
+        while self._coded:
+            self._made += 1
+            yield self._coded.popleft()
+        if self._failed:
+            msg = f"the processor does not encode: {self._failed}"
+            raise ChipError(msg)
+
+    def close(self) -> None:
+        """End the thread, which may be in the middle of a picture."""
+        self._jobs.put(None)
+        self._thread.join(STALL_S)
+        self._planes.clear()
+        # A thread that still runs must not write to whatever gets this number.
+        bell, self._bell = self._bell, -1
+        os.close(bell)
+
+    # ------------------------------------------------------------- thread ---
+
+    def _run(self) -> None:
+        with contextlib.suppress(OSError):
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), SOFT_NICE)
+        try:
+            self._encode()
+        except Exception as err:  # noqa: BLE001 - whatever PyAV says
+            self._failed = err
+            os.eventfd_write(self._bell, 1)
+
+    def _encode(self) -> None:
+        # Home Assistant has it for its own streams. It takes a while to load.
+        import av  # noqa: PLC0415
+
+        width, height, _ = self._toned.shape
+        codec: Any = av.CodecContext.create("libx264", "w")
+        codec.width, codec.height, codec.pix_fmt = width, height, "yuv420p"
+        codec.time_base = Fraction(1, self._fps)
+        codec.framerate = Fraction(self._fps)
+        codec.thread_count = SOFT_THREADS
+        codec.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "forced-idr": "1",
+            "g": str(2 * self._fps),
+        }
+        kbps = number = 0
+        while job := self._jobs.get():
+            index, ms = job
+            frame = av.VideoFrame(width, height, "yuv420p")
+            frame.pts = number
+            number += 1
+            for plane, new in zip(frame.planes, self._planes[index], strict=True):
+                lines = np.frombuffer(plane, np.uint8).reshape(-1, plane.line_size)
+                shown = min(plane.width, new.shape[1])
+                lines[: len(new), :shown] = new[:, :shown]
+            self._read.append(index)
+            if self._fresh:
+                self._fresh = False
+                frame.pict_type = av.video.frame.PictureType.I
+            if self._kbps != kbps:
+                kbps = self._kbps
+                # It follows only together with the upper limit.
+                codec.bit_rate = codec.max_bit_rate = kbps * 1000
+                codec.rc_buffer_size = kbps * 1000 // 2
+            for packet in codec.encode(frame):
+                self._coded.append(Coded(ms, packet.is_keyframe, bytes(packet)))
+            os.eventfd_write(self._bell, 1)
 
 
 def _news(ready: dict[int, int], part: int) -> int:
@@ -2085,7 +2255,7 @@ class Level:
         self.height = height
         self.place = place
         self.audience = Audience()
-        self.encoder: Encoder | None = None
+        self.encoder: Encoding | None = None
         self.kbps = 0
         self._cards: list[Bitmap] = []
         self._dial: Dial | None = None
@@ -2112,7 +2282,7 @@ class Level:
         # It starts with a keyframe: now, not in two seconds.
         self.told(Refresh())
 
-    def start(self, encoder: Encoder) -> None:
+    def start(self, encoder: Encoding) -> None:
         """Make this size from now on."""
         self.encoder = encoder
         encoder.show(self._cards)
@@ -2125,6 +2295,7 @@ class Level:
             self.encoder.close()
             self.encoder = None
         self.held.clear()
+        self._asked = None
 
     def told(self, message: Message) -> None:
         """Do what a message says, now or once it is made."""
@@ -2183,7 +2354,8 @@ class Level:
         if self.encoder is None:
             return
         if report := self.pace.report(left_out + self.encoder.left_out):
-            _tell({"height": self.height, **report})
+            soft = self.encoder.soft
+            _tell({"height": self.height, **report, "by_processor": soft})
 
 
 class Relay:
@@ -2234,7 +2406,7 @@ class Relay:
         """Return how many pictures the slowest of the encoders has."""
         return max((e.inside for e in self._encoders()), default=0)
 
-    def _encoders(self) -> list[Encoder]:
+    def _encoders(self) -> list[Encoding]:
         return [each.encoder for each in self._levels.values() if each.encoder]
 
     def run(self) -> None:
@@ -2293,20 +2465,62 @@ class Relay:
             return
         for level in self._levels.values():
             if level.encoder and not level.audience.wanted:
-                processor, out = level.place
-                level.stop()
-                self._toners[processor].close(out)
+                self._stop(level)
         for level in self._levels.values():
-            if level.audience.wanted and not level.encoder:
-                try:
+            if not level.audience.wanted:
+                continue
+            try:
+                if level.encoder is None:
+                    self._make(level, raw, soft=not self._on_chip(level, raw))
+                elif level.encoder.soft and self._free_for(level, raw) >= 0:
+                    # Whoever needed the chip's memory is gone.
+                    self._stop(level)
                     self._make(level, raw)
-                except (ChipError, OSError) as err:
-                    if not self._encoders():
-                        raise
-                    # The others go on.
-                    level.audience.disappoint(err)
+            except (ChipError, OSError) as err:
+                if not self._encoders():
+                    raise
+                # The others go on.
+                level.audience.disappoint(err)
 
-    def _make(self, level: Level, raw: Shape) -> None:
+    @staticmethod
+    def _free_for(level: Level, raw: Shape) -> float:
+        """Return what is left of the chip's memory if it makes this size too."""
+        free = free_mb()
+        needed = _encoder_mb(_smaller(raw, level.height)) + SPARE_MB
+        return 0 if free is None else free - needed
+
+    def _on_chip(self, level: Level, raw: Shape) -> bool:
+        """Whether the chip encodes this size as well; make room if that helps.
+
+        The processor could not keep up with the largest one, but it can take
+        over a smaller one from the chip.
+        """
+        if (left := self._free_for(level, raw)) >= 0:
+            return True
+        on_chip = [
+            each
+            for each in self._levels.values()
+            if each.encoder and not each.encoder.soft
+        ]
+        smaller = []
+        for each in on_chip:
+            if left < 0 and each.height < level.height:
+                smaller.append(each)
+                left += _encoder_mb(_smaller(raw, each.height))
+        if left < 0:
+            # Without a larger one there the chip says why it cannot be made.
+            return not any(each.height > level.height for each in on_chip)
+        for each in smaller:
+            self._stop(each)
+            self._make(each, raw, soft=True)
+        return True
+
+    def _stop(self, level: Level) -> None:
+        processor, out = level.place
+        level.stop()
+        self._toners[processor].close(out)
+
+    def _make(self, level: Level, raw: Shape, *, soft: bool = False) -> None:
         processor, out = level.place
         if (toner := self._toners.get(processor)) is None:
             source = self._source
@@ -2318,8 +2532,12 @@ class Relay:
                 source.maps = toner.maps
         toned = toner.open(out, _smaller(raw, level.height))
         try:
-            path = find_devices(ENCODER)[0]
-            encoder = Encoder(path, toned, fps=self._fps, kbps=level.kbps)
+            encoder: Encoding
+            if soft:
+                encoder = SoftEncoder(toned, fps=self._fps, kbps=level.kbps)
+            else:
+                path = find_devices(ENCODER)[0]
+                encoder = Encoder(path, toned, fps=self._fps, kbps=level.kbps)
         except BaseException:
             toner.close(out)
             raise
@@ -2528,6 +2746,8 @@ def main(argv: Sequence[str]) -> int:
         relay.run()
         for level in levels:
             level.audience.end()
+            if level.encoder and level.encoder.soft:
+                level.stop()  # Python must not end in the middle of its work
     except (ChipError, OSError, ValueError) as err:
         print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
         return 1
