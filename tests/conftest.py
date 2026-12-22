@@ -238,6 +238,7 @@ def mock_client(mock_stream: StreamList) -> Generator[MagicMock]:
     client.update_webhook = AsyncMock(side_effect=_updated_endpoint)
     client.delete_webhook = AsyncMock()
     client.get_system_logs = AsyncMock(return_value=[])
+    client.get_upgraded_firmware = AsyncMock(return_value={})
     client.get_lock_rule = AsyncMock(return_value=LockRule(None, None, None))
     client.set_lock_rule = AsyncMock()
     client.get_emergency = AsyncMock(

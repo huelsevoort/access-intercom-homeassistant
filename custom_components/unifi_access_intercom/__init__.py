@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 
@@ -36,11 +35,9 @@ from .entity import (
     async_register_devices,
     topology_item_ids,
 )
-from .fallback import RingFallback
 from .homekit import HomeKitDoorbells, async_register_qr_view
 from .overlay import async_register_overlay_views
 from .services import async_setup_services
-from .webhook import RingWebhook
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -100,15 +97,10 @@ async def async_setup_entry(
     # Added before the platforms' listeners, so devices exist first.
     entry.async_on_unload(coordinator.async_add_listener(sync_devices))
     await coordinator.call_targets.async_load(coordinator.data)
-    ring_webhook = RingWebhook(hass, entry, coordinator)
-    fallback = RingFallback(hass, entry, coordinator)
-    coordinator.webhook = ring_webhook
-    coordinator.fallback = fallback
-    entry.async_on_unload(ring_webhook.async_stop)
-    entry.async_on_unload(fallback.async_stop)
-    await asyncio.gather(coordinator.async_backfill(), ring_webhook.async_start())
-    # Until a delivery proves the webhook works, the log covers Rings.
-    fallback.async_start()
+    await coordinator.async_backfill()
+    # As late as possible: before the entities exist nobody hears a Ring.
+    entry.async_on_unload(coordinator.rings.async_stop)
+    await coordinator.rings.async_start()
     entry.async_create_background_task(
         hass, coordinator.async_run_event_stream(), "unifi_access_intercom events"
     )

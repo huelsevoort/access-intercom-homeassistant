@@ -17,7 +17,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
-from unifi_access_intercom import UnifiAccessConnectionError, parse_ring_log
+from unifi_access_intercom import UnifiAccessConnectionError
 
 from custom_components.unifi_access_intercom.const import DOMAIN
 
@@ -137,9 +137,8 @@ async def test_unconfirmed_webhook_then_log_ring_raises_issue_delivery_clears(
     hass_client_no_auth: ClientSessionGenerator,
 ) -> None:
     await _setup(hass, config_entry, mock_stream)
-    fallback = config_entry.runtime_data.fallback
-    assert fallback is not None
-    assert fallback.active
+    rings = config_entry.runtime_data.rings
+    assert rings.as_diagnostics()["log_fallback_polling"]
     assert _issue(hass, config_entry) is None
     await _tick(hass)
     mock_client.get_system_logs.return_value = [log_ring("r1")]
@@ -151,8 +150,8 @@ async def test_unconfirmed_webhook_then_log_ring_raises_issue_delivery_clears(
     assert await _post(hass_client_no_auth, config_entry, completed(400, "x")) == 200
     await hass.async_block_till_done()
     assert _issue(hass, config_entry) is None
-    assert not fallback.active
-    assert fallback.confirmed
+    assert not rings.as_diagnostics()["log_fallback_polling"]
+    assert rings.as_diagnostics()["webhook_confirmed"]
     calls = mock_client.get_system_logs.await_count
     await _tick(hass)
     assert mock_client.get_system_logs.await_count == calls
@@ -209,24 +208,23 @@ async def test_log_ring_after_webhook_ring_fires_once(
             fired.append(new.attributes["request_id"])
 
     hass.bus.async_listen(EVENT_STATE_CHANGED, record)
-    # The webhook Ring confirms the webhook; polling stops. Simulate a log
-    # Ring arriving anyway (a poll in flight) through the coordinator.
-    await _post(hass_client_no_auth, config_entry, incoming())
-    await hass.async_block_till_done()
+    # The delivery comes while the log is being read, so both tell of the Ring.
+    answer = asyncio.Event()
 
-    ring = parse_ring_log(log_ring("late"))
-    assert ring is not None
-    assert not config_entry.runtime_data.async_handle_log_ring(ring)
-    fallback = config_entry.runtime_data.fallback
-    assert fallback is not None
-    fallback._handle_ring(ring, recent=True)
-    other = parse_ring_log(log_ring("other", B, "2 Entry B"))
-    assert config_entry.runtime_data.async_handle_log_ring(other)
+    async def slow(**_: Any) -> list[Any]:
+        await answer.wait()
+        return [log_ring("other", B, "2 Entry B"), log_ring("late")]
+
+    mock_client.get_system_logs.side_effect = slow
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+    await asyncio.sleep(0)
+    await _post(hass_client_no_auth, config_entry, incoming())
+    answer.set()
     await hass.async_block_till_done()
     assert fired == ["request000000000000000001"]
-    # A missed call with nothing open, or for another Intercom, pairs nothing.
-    tracker = config_entry.runtime_data.rings
-    assert tracker.last_open_ring("another-intercom") is None
+    # A Ring of another Call target at that time is a Ring of its own.
+    state = _event_state(hass, entity_registry, B)
+    assert state.attributes["request_id"] == "other"
 
 
 async def test_poll_errors_and_unmatched_missed_are_tolerated(
@@ -255,8 +253,6 @@ async def test_overlapping_polls_are_skipped(
     config_entry: MockConfigEntry,
 ) -> None:
     await _setup(hass, config_entry, mock_stream)
-    fallback = config_entry.runtime_data.fallback
-    assert fallback is not None
     release = asyncio.Event()
 
     async def slow(**_: Any) -> list[Any]:
@@ -265,12 +261,18 @@ async def test_overlapping_polls_are_skipped(
 
     mock_client.get_system_logs.side_effect = slow
     calls = mock_client.get_system_logs.await_count
-    first = hass.async_create_task(fallback._async_poll())
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
     await asyncio.sleep(0)
-    await fallback._async_poll()
-    release.set()
-    await first
+    # A registration that fails now has the log read again, while it is read.
+    mock_client.list_webhooks.side_effect = UnifiAccessConnectionError("down")
+    await config_entry.runtime_data.rings.async_check()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=12))
+    await asyncio.sleep(0)
     assert mock_client.get_system_logs.await_count == calls + 1
+    release.set()
+    await hass.async_block_till_done()
+    await _tick(hass)
+    assert mock_client.get_system_logs.await_count == calls + 2
 
 
 async def test_unload_stops_polling_and_drops_issue(

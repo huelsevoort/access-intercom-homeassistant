@@ -210,7 +210,7 @@ async def test_outcomes(
     # The diagnostics tell how it ended, also when no event says so.
     coordinator = config_entry.runtime_data
     assert coordinator.journal.as_diagnostics()[-1].endswith(f"[ring] {noted}")
-    assert coordinator.webhook.events == {
+    assert coordinator.rings.as_diagnostics()["webhook_events"] == {
         "access.doorbell.incoming": 1,
         "access.doorbell.completed": 1,
     }
