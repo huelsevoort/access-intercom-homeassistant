@@ -16,14 +16,17 @@ import io
 import itertools
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import Final, Self
+from typing import ClassVar, Final, Self
 
 from PIL import Image, ImageDraw, ImageFont
+
+from .chip import Bitmap, cards_message
+from .ffmpeg import Band
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +124,8 @@ class Card:
 
 
 type Placed = tuple[Place, Card]
+# A drawn card and its upper left corner.
+type Spot = tuple[Image.Image, tuple[int, int]]
 
 
 class View(StrEnum):
@@ -150,6 +155,11 @@ def _icon(name: str, size: int) -> Image.Image:
         return image.convert("L").resize((size, size), Image.Resampling.LANCZOS)
 
 
+def _card_height(unit: float) -> int:
+    """Return the height of a card; one that is too wide gets smaller."""
+    return max(1, round((2 * PADDING + TILE) * unit))
+
+
 @lru_cache(maxsize=16)
 def draw_card(card: Card, unit: float, max_width: int) -> Image.Image:
     """Draw a card; ``unit`` is the pixels per length unit. Do not change it."""
@@ -166,7 +176,7 @@ def draw_card(card: Card, unit: float, max_width: int) -> Image.Image:
         text_w = title_font.getlength(card.title)
     left = (PADDING + TILE + GAP) * s
     width = round(left + text_w + (PADDING + 2) * s)
-    height = round((2 * PADDING + TILE) * s)
+    height = _card_height(unit) * OVERSAMPLE
 
     image = Image.new("RGBA", (width, height))
     draw = ImageDraw.Draw(image)
@@ -202,16 +212,14 @@ def draw_card(card: Card, unit: float, max_width: int) -> Image.Image:
                 (left, top, done, top + BAR * s), shape, TILES[card.tone]
             )
 
-    size = (max(1, round(width / OVERSAMPLE)), max(1, round(height / OVERSAMPLE)))
+    size = (max(1, round(width / OVERSAMPLE)), _card_height(unit))
     if size[0] > max_width:
         size = (max_width, max(1, round(size[1] * max_width / size[0])))
     # Pillow blends transparent edges correctly when it scales RGBA.
     return image.resize(size, Image.Resampling.LANCZOS)
 
 
-def place_cards(
-    cards: Sequence[Placed], size: tuple[int, int]
-) -> list[tuple[Image.Image, tuple[int, int]]]:
+def place_cards(cards: Sequence[Placed], size: tuple[int, int]) -> list[Spot]:
     """Draw cards for a picture of ``size`` and say where each goes."""
     unit = min(size) / UNIT
     margin = round(MARGIN * unit)
@@ -244,6 +252,31 @@ def card_png(card: Card, unit: float) -> bytes:
     return out.getvalue()
 
 
+def card_bands(places: Iterable[Place], size: tuple[int, int]) -> list[Band]:
+    """Return the lines of a picture that cards can cover, from top to bottom.
+
+    They hold whatever the cards say: a card with a long text can only get
+    smaller, and stays within the lines of the full one.
+    """
+    unit = min(size) / UNIT
+    margin = round(MARGIN * unit)
+    lines = []
+    for place in places:
+        height = _card_height(round(unit * place.scale, 3))
+        top = margin + round(place.y * max(0, size[1] - 2 * margin - height))
+        # A line more on both sides for rounding, then even: colours have half
+        # the resolution.
+        lines.append((max(0, top - 1) // 2 * 2, (top + height + 2) // 2 * 2))
+    bands: list[Band] = []
+    for top, bottom in sorted(lines):
+        if bands and top <= (end := bands[-1].top + bands[-1].height):
+            start = bands.pop().top
+            bands.append(Band(start, max(bottom, end) - start))
+        else:
+            bands.append(Band(top, bottom - top))
+    return bands
+
+
 class LiveLayer:
     """The cards of a live view as a stream of pictures for ffmpeg.
 
@@ -251,6 +284,10 @@ class LiveLayer:
     holds the video until it has the next one. So they are sent ahead, each
     drawn for the time at which it will be seen.
     """
+
+    lead_s: ClassVar[int] = LEAD_S
+    # Whether every second needs a picture, or only a change does.
+    every_second: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -264,44 +301,44 @@ class LiveLayer:
         self._size = size
         self._clock = clock
         self._drawn: list[Placed] = []
-        self._png = b""
-        # Only the strip with cards is laid over the video: less to blend.
-        self._top = 0
-        self._bottom = size[1]
-
-    @property
-    def top(self) -> int:
-        """The line of the video where the pictures start."""
-        return self._top
+        self._data = b""
+        # Only these lines are laid over the video: the less, the cheaper.
+        self.bands: list[Band] = []
 
     async def async_prepare(self) -> bool:
         """Draw the first picture; False if there is nothing to show."""
         cards = list(self._cards(self._clock()))
         if not cards:
             return False
-        await asyncio.get_running_loop().run_in_executor(None, self._first, cards)
+        self.bands = card_bands((place for place, _ in cards), self._size)
+        await asyncio.get_running_loop().run_in_executor(None, self._draw, cards)
         return True
 
-    def _first(self, cards: list[Placed]) -> None:
-        spots = place_cards(cards, self._size)
-        self._top = min(at[1] for _, at in spots) // 2 * 2
-        self._bottom = max(at[1] + image.height for image, at in spots)
-        self._draw(cards)
-
     def _draw(self, cards: list[Placed]) -> None:
-        layer = Image.new("RGBA", (self._size[0], self._bottom - self._top))
-        for image, (x, y) in place_cards(cards, self._size):
-            layer.alpha_composite(image, (x, y - self._top))
+        self._data = self._pack(place_cards(cards, self._size))
+        self._drawn = cards
+
+    def _pack(self, spots: list[Spot]) -> bytes:
+        """Return a PNG of the bands, one below the other."""
+        layer = Image.new("RGBA", (self._size[0], sum(b.height for b in self.bands)))
+        start = 0
+        for band in self.bands:
+            for image, (x, y) in spots:
+                if band.top <= y <= band.top + band.height - image.height:
+                    layer.alpha_composite(image, (x, start + y - band.top))
+            start += band.height
         out = io.BytesIO()
         layer.save(out, "PNG", compress_level=1)
-        self._png, self._drawn = out.getvalue(), cards
+        return out.getvalue()
 
     async def async_feed(self, pipe: asyncio.StreamWriter) -> None:
-        """Send pictures until ffmpeg ends."""
+        """Send pictures until the program that takes them ends."""
         loop = asyncio.get_running_loop()
         started, wall = loop.time(), self._clock()
+        sent = b""
         for second in itertools.count():
-            await asyncio.sleep(max(0.0, started + second - LEAD_S - loop.time()))
+            due = started + second - self.lead_s
+            await asyncio.sleep(max(0.0, due - loop.time()))
             try:
                 cards = list(self._cards(wall + second))
                 if cards != self._drawn:
@@ -311,8 +348,30 @@ class LiveLayer:
                 _LOGGER.exception("The info cards of a live view stay as they are")
             if pipe.is_closing():
                 return
+            if self._data is sent and not self.every_second:
+                continue
+            sent = self._data
             try:
-                pipe.write(self._png)
+                pipe.write(sent)
                 await pipe.drain()
-            except OSError:  # ffmpeg is gone
+            except OSError:  # the program is gone
                 return
+
+
+class ChipLayer(LiveLayer):
+    """The cards of a live view for ``chip.py``, which shows them at once."""
+
+    lead_s = 0
+    every_second = False
+
+    def _pack(self, spots: list[Spot]) -> bytes:
+        bitmaps = []
+        for image, (x, y) in spots:
+            # Colours have half the resolution: start and end on even pixels.
+            left, top = x % 2, y % 2
+            width = (left + image.width + 1) // 2 * 2
+            height = (top + image.height + 1) // 2 * 2
+            canvas = Image.new("RGBA", (width, height))
+            canvas.paste(image, (left, top))
+            bitmaps.append(Bitmap(x - left, y - top, width, height, canvas.tobytes()))
+        return cards_message(bitmaps)
