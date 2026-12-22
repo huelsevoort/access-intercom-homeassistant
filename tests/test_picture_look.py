@@ -31,7 +31,13 @@ from custom_components.unifi_access_intercom.hap.camera_picture import (
     CameraPicture,
     PictureError,
 )
-from custom_components.unifi_access_intercom.hap.look import NEUTRAL, Look, best
+from custom_components.unifi_access_intercom.hap.crop import Crop
+from custom_components.unifi_access_intercom.hap.look import (
+    DOOR,
+    NEUTRAL,
+    Look,
+    best,
+)
 from custom_components.unifi_access_intercom.picture_look import (
     Mode,
     Period,
@@ -227,6 +233,42 @@ def test_best_is_careful_with_an_ordinary_day() -> None:
     # A real door by day has its middle at about 60 of 255.
     look = best(jpeg(0, 120, colour=12), night=False)
     assert 15 < look.brightness < 25
+
+
+def yard(sky: int) -> bytes:
+    """Return a dark yard under that many of 320 lines of white sky."""
+    ramp = np.linspace(20, 110, 240).astype(np.uint8)
+    planes = np.full((320, 240, 3), 128, np.uint8)
+    planes[..., 0] = ramp
+    planes[:sky, :, 0] = 245
+    out = io.BytesIO()
+    Image.fromarray(planes, "YCbCr").save(out, "JPEG", quality=95)
+    return out.getvalue()
+
+
+def test_the_sky_does_not_decide_how_bright_it_gets() -> None:
+    little, much = (best(yard(sky), night=False) for sky in (20, 120))
+    assert little.brightness > 10
+    assert abs(little.brightness - much.brightness) < 10
+    # The owner's own choice of what matters: only sky.
+    sky = Crop(0, 0, 1, 0.3)
+    assert best(yard(150), night=False, door=sky).brightness < 0
+    assert best(yard(120), night=False, door=DOOR) == much
+
+
+async def test_auto_ignores_small_changes(hass: HomeAssistant) -> None:
+    take = AsyncMock(return_value=(yard(20), False))
+    door = Crop(0, 0.5, 1, 0.5)
+    look = PictureLook(
+        hass, Settings(AUTO, AUTO), lambda: False, take, night_filter=False, door=door
+    )
+    await look.async_look()
+    first = look.now()
+    assert first == best(yard(20), night=False, door=door)
+    take.return_value = (yard(24), False)
+    assert first != best(yard(24), night=False, door=door)
+    await look.async_look()
+    assert look.now() == first
 
 
 async def test_auto_follows_day_and_night(hass: HomeAssistant) -> None:

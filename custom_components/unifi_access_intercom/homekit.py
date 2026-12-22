@@ -298,6 +298,7 @@ class HomeKitDoorbells:
             self.pictures.to_learn_from,
             night_filter=bool(subentries)
             and bool(self.entry.options.get(CONF_NIGHT_PICTURE, False)),
+            door=entry_crop(self.entry),
         )
         self._unsubs.append(
             async_dispatcher_connect(

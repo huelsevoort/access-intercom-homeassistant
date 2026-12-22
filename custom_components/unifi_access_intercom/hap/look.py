@@ -17,6 +17,8 @@ from typing import Final, Self
 import numpy as np
 from PIL import Image
 
+from .crop import Crop
+
 LIMIT: Final = 100
 # Black of a video with limited range, and how many steps up to white.
 BLACK: Final = 16
@@ -60,6 +62,11 @@ class Look:
         """Return a look on the way to another one."""
         mine, theirs = self.as_dict(), other.as_dict()
         return Look(**{k: round(v + (theirs[k] - v) * share) for k, v in mine.items()})
+
+    def is_close(self, other: Look, most: int) -> bool:
+        """Whether no slider differs by more than ``most``."""
+        theirs = other.as_dict()
+        return all(abs(v - theirs[k]) <= most for k, v in self.as_dict().items())
 
     # ------------------------------------------------------------ brightness ---
 
@@ -171,19 +178,34 @@ CLEAR_SPAN: Final = 0.85
 # Mean distance from grey of a picture with healthy colours (0 to 1).
 COLOURFUL: Final = 0.07
 THUMBNAIL: Final = (180, 240)
+# Where a visitor stands, if the owner did not say what matters.
+DOOR: Final = Crop(0.1, 0.3, 0.8, 0.6)
+# What the rest of the picture counts: much sky must not decide how bright the
+# yard gets.
+ELSEWHERE: Final = 0.2
 
 
-def best(jpeg: bytes, *, night: bool) -> Look:
-    """Find the values that suit a picture (``night``: with the night look)."""
+def best(jpeg: bytes, *, night: bool, door: Crop = DOOR) -> Look:
+    """Find the values that suit a picture (``night``: with the night look).
+
+    How bright it should be depends mostly on the ``door`` part of it.
+    """
     with Image.open(io.BytesIO(jpeg)) as image:
         image.draft("YCbCr", THUMBNAIL)
         small = image.convert("YCbCr").resize(THUMBNAIL, Image.Resampling.BOX)
     planes = np.asarray(small, np.float32)
-    dark, quarter, middle, bright = (
-        float(v) for v in np.percentile(planes[..., 0], (2, 25, 50, 98)) / 255
-    )
+    dark, bright = (float(v) for v in np.percentile(planes[..., 0], (2, 98)) / 255)
     if bright - dark < 0.02:  # noqa: PLR2004 - all one colour: nothing to see
         return Look()
+    weights = np.full(planes.shape[:2], ELSEWHERE)
+    left, top, right, bottom = door.box(*THUMBNAIL)
+    weights[top:bottom, left:right] = 1
+    quarter, middle = (
+        float(v) / 255
+        for v in np.percentile(
+            planes[..., 0], (25, 50), weights=weights, method="inverted_cdf"
+        )
+    )
 
     least, most = NIGHT_MIDDLE if night else DAY_MIDDLE
     middle = min(max(middle, 0.01), 0.95)

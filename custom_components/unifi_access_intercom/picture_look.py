@@ -26,7 +26,8 @@ from homeassistant.util import dt as dt_util
 from .const import CONF_NIGHT_PICTURE, CONF_PICTURE_LOOK
 from .hap import chip
 from .hap.camera_picture import PictureError
-from .hap.look import NEUTRAL, Look, best
+from .hap.crop import Crop
+from .hap.look import DOOR, NEUTRAL, Look, best
 from .pages import HEADERS, PageView, async_page, async_save
 
 if TYPE_CHECKING:
@@ -46,6 +47,8 @@ FIRST_S: Final = 30.0
 HEIGHT: Final = 800
 # How far a new picture moves the values: a car's headlights are gone next time.
 STEP: Final = 0.5
+# Differences up to this are not worth a picture that keeps changing.
+CALM: Final = 3
 
 
 class Period(StrEnum):
@@ -136,7 +139,7 @@ def entry_settings(entry: UnifiAccessIntercomConfigEntry) -> Settings:
 class PictureLook:
     """Says how the picture should look now."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - it is handed everything it needs
         self,
         hass: HomeAssistant,
         settings: Settings,
@@ -144,16 +147,19 @@ class PictureLook:
         take: Callable[[int], Awaitable[tuple[bytes, bool]]],
         *,
         night_filter: bool,
+        door: Crop | None = None,
     ) -> None:
         """``take`` returns a picture without a look, and if it is a night one.
 
-        ``night_filter`` says whether pictures get the night look in the dark.
+        ``night_filter`` says whether pictures get the night look in the dark,
+        ``door`` which part of the picture matters most.
         """
         self._hass = hass
         self.settings = settings
         self._is_dark = is_dark
         self._take = take
         self._night_filter = night_filter
+        self._door = door or DOOR
         self._found: dict[Period, Look] = {}
         self._samples: dict[Period, tuple[float, bytes]] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -206,7 +212,10 @@ class PictureLook:
                 return
             found = await self.async_best(image, period)
             before = self._found.get(period)
-            self._found[period] = before.towards(found, STEP) if before else found
+            if before is None:
+                self._found[period] = found
+            elif not before.is_close(found, CALM):
+                self._found[period] = before.towards(found, STEP)
         except (PictureError, OSError, ValueError) as err:
             _LOGGER.debug("The picture settings stay as they are: %s", err)
         finally:
@@ -224,7 +233,7 @@ class PictureLook:
 
     async def async_best(self, image: bytes, period: Period) -> Look:
         """Find the values that suit a picture."""
-        find = partial(best, image, night=period is Period.NIGHT)
+        find = partial(best, image, night=period is Period.NIGHT, door=self._door)
         return await self._hass.async_add_executor_job(find)
 
     def as_diagnostics(self) -> dict[str, object]:
