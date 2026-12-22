@@ -128,10 +128,10 @@ By day, the video chip of the Raspberry Pi takes over: it decodes and encodes th
 | Live view by day | Processor |
 | --- | --- |
 | Copied, no cards, 1200x1600 at 30 pictures per second | 15 % |
-| One card, video chip, 1200x1600 at 30 pictures per second | 64 % |
-| One card, video chip, 960x1280 at 30 pictures per second | 36 % |
+| One card, video chip, 1200x1600 at 30 pictures per second | 59 to 64 % |
+| One card, video chip, 960x1280 at 30 pictures per second | 34 to 36 % |
 
-Of the 64 %, 26 % is FFmpeg reading the video and converting the sound, 25 % is the small program and 12 % is FFmpeg sending the video. The chip delays the picture by about 50 ms, and by up to half a second in the first two seconds.
+We measured each of them twice. In the run with 59 %, FFmpeg took 25 % to read the video and convert the sound, the small program 22 %, and FFmpeg 12 % to send the video. The chip delays the picture by about 50 ms, and by up to half a second in the first two seconds.
 
 ## Device page
 
