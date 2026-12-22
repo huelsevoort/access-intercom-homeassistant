@@ -67,6 +67,10 @@ The Intercom turns its microphone off while it plays your voice, so you and the 
 
 The lock of the Door appears next to the doorbell and in its notification. It unlocks the Door once, and the console locks it again. The system log of UniFi Access names "HomeKit" as who unlocked it.
 
+### Preview sharpness
+
+Apple Home asks for previews of 640x360 pixels, even for tiles that are larger on the screen. By day the integration sends up to twice that width and height, as far as the camera has the pixels: a 16:9 part of the full width has 1200x675. Night pictures keep the size Apple Home asks for, because the filter would otherwise take longer than Apple Home waits.
+
 ### Preview crop
 
 The Intercom's picture is portrait, while most previews are landscape. You can choose which part the previews show:
