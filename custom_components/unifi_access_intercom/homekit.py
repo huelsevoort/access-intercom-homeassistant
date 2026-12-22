@@ -65,6 +65,7 @@ from .entity import access_chain_doors, serial_number, site_intercom
 from .hap.accessory import AccessoryInfo, DoorbellHooks
 from .hap.camera_picture import CameraPicture
 from .hap.encoder_slot import EncoderSlot
+from .hap.look import NEUTRAL, Look
 from .hap.motion import MotionDetector
 from .hap.prebuffer import TsPrebuffer
 from .hap.pull import Pull
@@ -73,6 +74,7 @@ from .hap.server import DoorbellServer
 from .hap.zones import Alert
 from .motion_zones import entry_motion_setup
 from .overlay import InfoCards
+from .picture_look import PictureLook, entry_settings
 from .protect_camera import ProtectCamera
 from .rings import RingEvent, RingEventType, ring_signal
 
@@ -220,6 +222,7 @@ class HomeKitDoorbells:
         self._motion_rang: float | None = None
         self.encoder: EncoderSlot | None = None
         self.day_detail: DayDetail | None = None
+        self.look: PictureLook | None = None
         self.info_cards = InfoCards(hass, entry)
         self._unsubs: list[Callable[[], None]] = []
         self._door_open: bool | None = None
@@ -283,6 +286,14 @@ class HomeKitDoorbells:
                 on_outage=partial(self._handle_outage, "buffer"),
             )
         self.pictures = self._camera_picture()
+        self.look = PictureLook(
+            self.hass,
+            entry_settings(self.entry),
+            self._is_dark,
+            self.pictures.to_learn_from,
+            night_filter=bool(subentries)
+            and bool(self.entry.options.get(CONF_NIGHT_PICTURE, False)),
+        )
         self._unsubs.append(
             async_dispatcher_connect(
                 self.hass, ring_signal(self.entry), self._handle_ring
@@ -292,6 +303,7 @@ class HomeKitDoorbells:
         if not subentries and not self._motion_wanted():
             return
         if subentries:
+            self.look.async_start()
             await self._async_start_encoding(self.pictures)
             for subentry in subentries:
                 await self._async_start_doorbell(subentry)
@@ -331,7 +343,11 @@ class HomeKitDoorbells:
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,
+            look=self._look_now,
         )
+
+    def _look_now(self) -> Look:
+        return self.look.now() if self.look else NEUTRAL
 
     async def _async_start_encoding(self, pictures: CameraPicture) -> None:
         """Get ready for the night picture and for info cards by day."""
@@ -438,6 +454,7 @@ class HomeKitDoorbells:
             gain_db=self._gain,
             cards=self.info_cards.cards,
             encoder=self.encoder,
+            look=self._look_now,
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -525,6 +542,8 @@ class HomeKitDoorbells:
         self._clear_target_issues(*list(self._target_issues))
         if self.day_detail is not None:
             self.day_detail.async_stop()
+        if self.look is not None:
+            self.look.async_stop()
         if self.pictures is not None:
             await self.pictures.stop()
         if self.motion is not None:
@@ -771,6 +790,7 @@ class HomeKitDoorbells:
                 else None
             ),
             "info_cards": self.info_cards.layout.as_dict(),
+            "picture_look": self.look.as_diagnostics() if self.look else None,
             "camera_pictures": self.pictures.status.as_dict()
             if self.pictures
             else None,

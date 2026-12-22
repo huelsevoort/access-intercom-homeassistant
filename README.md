@@ -315,7 +315,7 @@ The console pushes changes over an open connection. Once an hour the integration
 | [Setup](docs/setup.md) | Token, installation, camera, options, later changes |
 | [Doorbell](docs/doorbell.md) | Call targets, Rings and their events |
 | [Door](docs/door.md) | Lock, access events, lock rules, evacuation and lockdown |
-| [HomeKit doorbell](docs/homekit.md) | Pairing, live video, recording, Talkback, previews, night picture, info cards |
+| [HomeKit doorbell](docs/homekit.md) | Pairing, live video, recording, Talkback, previews, night picture, picture settings, info cards |
 | [Visitors](docs/visitors.md) | PINs and QR codes for guests |
 | [Automations](docs/automations.md) | Examples to copy |
 | [How it works](docs/how-it-works.md) | Data updates, webhook, recovery, measurements, firmware |

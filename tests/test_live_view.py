@@ -21,6 +21,7 @@ from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
 from custom_components.unifi_access_intercom.hap.live import TalkbackReceiver
 from custom_components.unifi_access_intercom.hap.live_view import LiveShared, LiveView
+from custom_components.unifi_access_intercom.hap.look import Look
 from custom_components.unifi_access_intercom.hap.overlay import (
     Card,
     Place,
@@ -418,6 +419,9 @@ async def test_with_cards(
     assert "(info cards) (night picture)" in notes[-1]
     shared.sources = lambda: Sources(HIGH, None, LOW)
     assert "scale=-2:1024" in await filters()
+
+    shared.look = lambda: Look(denoise=50)
+    assert "hqdn3d=12:0:12:0" in await filters()
 
     # Cards that cannot be drawn never cost the picture.
     monkeypatch.setattr(drawing, "place_cards", MagicMock(side_effect=OSError))

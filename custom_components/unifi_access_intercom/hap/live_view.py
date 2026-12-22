@@ -36,6 +36,7 @@ from .ffmpeg import (
     tlv_int,
 )
 from .live import Reception, TalkbackReceiver, UdpListener
+from .look import NEUTRAL, Look
 from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
 from .talkback import SessionOpener, TalkbackForwarder
 
@@ -85,6 +86,8 @@ class LiveShared:
     cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
         lambda _view, _time, _facts: ()
     )
+    # How the owner wants an encoded video to look; asked when one starts.
+    look: Callable[[], Look] = lambda: NEUTRAL
     open_talkback: SessionOpener = _no_talkback
     note: Callable[[str], None] = lambda _text: None
     ffmpeg: str = "ffmpeg"
@@ -256,6 +259,7 @@ class LiveView:
                 and self._source != shared.sources().low,
                 night=self._making is Making.NIGHT,
                 bands=layer.bands if layer else (),
+                look=shared.look(),
             )
         args = live_args(
             self._source,
