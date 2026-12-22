@@ -300,6 +300,12 @@
     }
   },
   "selector": {
+    "live_quality": {
+      "options": {
+        "auto": "Automatisch",
+        "high": "Immer High"
+      }
+    },
     "lock_rule_type": {
       "options": {
         "keep_unlock": "Entriegelt halten",
@@ -394,7 +400,7 @@
       "init": {
         "title": "Was möchtest du ändern?",
         "menu_options": {
-          "settings": "Mikrofon, Bewegung und Nachtbild",
+          "settings": "Mikrofon, Bewegung, Live-Ansicht und Nachtbild",
           "look": "Bildeinstellungen",
           "zones": "Bewegungszonen und Ereignisse",
           "crop": "Bildausschnitt der Vorschau",
@@ -402,17 +408,19 @@
         }
       },
       "settings": {
-        "title": "Mikrofon, Bewegung und Nachtbild",
+        "title": "Mikrofon, Bewegung, Live-Ansicht und Nachtbild",
         "data": {
           "audio_gain_db": "Mikrofon-Verstärkung",
           "motion_detection": "Bewegungserkennung",
           "motion_sensitivity": "Empfindlichkeit der Bewegungserkennung",
+          "live_quality": "Qualität der Live-Ansicht",
           "night_picture": "Nachtbild"
         },
         "data_description": {
           "audio_gain_db": "Das Mikrofon der Intercom ist leise. Die Verstärkung gilt für die HomeKit-Live-Ansicht und HKSV-Aufnahmen.",
           "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
           "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
+          "live_quality": "„Automatisch“ sendet das Bild so groß, wie Apple Home es anfragt, meist den Kanal Medium (960x1280). „Immer High“ sendet 1200x1600. Das ist in einem großen Fenster schärfer, braucht aber mehr Bandbreite: mit Infokarten etwa 6 statt 4 Mbit/s. Das Nachtbild bleibt bei 960x1280.",
           "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Die Live-Ansicht kostet auf einem Raspberry Pi 4 etwa zwei CPU-Kerne, solange sie offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert. Nach ein bis zwei Tagen zeigen Vorschaubilder nachts auch feine Kanten von Dächern, Zäunen und Pflaster, die tagsüber gelernt wurden, außer dort, wo etwas davor ist. Diese Kanten sind kein Beweis dafür, was nachts dort war."
         }
       },
