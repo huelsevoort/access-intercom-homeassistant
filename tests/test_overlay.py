@@ -13,6 +13,7 @@ from itertools import pairwise
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -30,7 +31,7 @@ from custom_components.unifi_access_intercom.const import (
 from custom_components.unifi_access_intercom.day_detail import Stage
 from custom_components.unifi_access_intercom.hap import ffmpeg
 from custom_components.unifi_access_intercom.hap import overlay as drawing
-from custom_components.unifi_access_intercom.hap.chip import read_cards
+from custom_components.unifi_access_intercom.hap.chip import read_cards, read_dial
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.overlay import (
     Card,
@@ -61,6 +62,8 @@ from .test_hap import (  # noqa: F401 - fixture
 )
 
 CARD = Card("night", "Title", "Some text", Tone.ACTIVE, 0.5)
+DIAL = Card("dial", "Title", "30 fps", Tone.ACTIVE, dial=True, room="99 fps, 9999")
+BLUE = drawing.TILES[Tone.ACTIVE]
 LAYOUT = {
     "preview": {"learning": {"x": 0.0, "y": 1.0, "scale": 1.0}},
     "live": {"clock": {"x": 1.0, "y": 0.0, "scale": 0.8}},
@@ -131,7 +134,14 @@ def test_only_places_in_the_picture(bad: dict[str, object]) -> None:
 
 @pytest.mark.parametrize(
     "bad",
-    [{"live": []}, {"live": {"clock": 1}}, {"live": {"no": {}}}, {"live_by_day": 1}],
+    [
+        {"live": []},
+        {"live": {"clock": 1}},
+        {"live": {"no": {}}},
+        {"live_by_day": 1},
+        # A preview does not move.
+        {"preview": {"flow": {"x": 0, "y": 0, "scale": 1}}},
+    ],
 )
 def test_only_known_cards(bad: dict[str, object]) -> None:
     with pytest.raises(ValueError, match=r"."):
@@ -238,6 +248,93 @@ async def test_chip_gets_the_cards_only_when_they_change(
     assert image.getpixel((40, 41)) == drawn.getpixel((40 - at[0] % 2, 40))
 
 
+@pytest.mark.parametrize("place", [Place(1, 0.5, 0.8), Place(0.3, 0.2), Place(0, 1, 3)])
+async def test_the_dial_is_where_the_card_has_it(
+    monkeypatch: pytest.MonkeyPatch, place: Place
+) -> None:
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    size = (960, 1280)
+    texts = iter(["30 fps", "30 fps", "30 fps, 12"])
+
+    def cards(_at: float) -> list[Placed]:
+        clock = (Place(0, 0), Card("clock", "1"))
+        return [clock, (place, replace(DIAL, text=next(texts)))]
+
+    layer = ChipLayer(cards, size)
+    assert await layer.async_prepare()
+    pipe = Pipe(3)
+    async with asyncio.timeout(5):
+        await layer.async_feed(pipe)  # type: ignore[arg-type]
+    # The first picture of the video waits for the cards, but not for the dial.
+    first, turning, second = pipe.sent
+    dial = read_dial(bytearray(turning))
+    assert dial is not None
+    assert len(dial.turns) == drawing.TURNS
+    assert not any(value % 2 for value in dial[:3])
+    for data in (first, second):
+        shown = (read_cards(bytearray(data)) or [])[1]
+        image = Image.frombytes("RGBA", (shown.width, shown.height), shown.rgba)
+        # The corners of the dial are tile, on the card as well.
+        for x in (0, dial.size - 1):
+            for y in (0, dial.size - 1):
+                at = dial.x + x - shown.x, dial.y + y - shown.y
+                assert image.getpixel(at) == BLUE
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+async def test_real_ffmpeg_turns_the_dial() -> None:
+    layer = LiveLayer(lambda _at: [(Place(1, 0.5), DIAL)], (960, 1280))
+    assert await layer.async_prepare()
+    assert layer.dial
+    assert layer.sheet
+    x, y, size = layer.dial[:3]
+    config = {**LIVE_CONFIG, "v_srtp_key": "k", "a_srtp_key": "k"}
+    video = ffmpeg.encoded_video_args(
+        *(config,),
+        height=1280,
+        hardware=False,
+        night=True,
+        bands=layer.bands,
+        sheet=layer.sheet,
+    )
+    fps = ffmpeg.NIGHT_FPS
+    out = ["-frames:v", str(fps + 1), "-f", "rawvideo", "-pix_fmt", "gray", "-c:v"]
+    raw = await _run_ffmpeg(layer, config, video, [*out, "rawvideo", "-"])
+    pictures = np.frombuffer(raw, np.uint8).reshape(-1, 1280, 960)
+    dials = pictures[:, y : y + size, x : x + size].astype(int)
+    assert len(dials) == fps + 1
+    # Each picture has a turn of its own, and after a second it starts again.
+    turns = drawing.dial_turns(size, BLUE)
+    grey = [np.asarray(Image.fromarray(turn).convert("L"), int) for turn in turns]
+    away = [[np.abs(dial - turn).mean() for turn in grey] for dial in dials]
+    assert [int(np.argmin(row)) for row in away] == [
+        *(i * drawing.TURNS // fps for i in range(fps)),
+        0,
+    ]
+
+
+async def _run_ffmpeg(
+    layer: LiveLayer, config: dict[str, Any], video: list[str], out: list[str]
+) -> bytes:
+    """Put a drawn source in for RTSP, and ``out`` for the RTP output."""
+    args = ffmpeg.live_args("src", config, gain_db=0, video=video)
+    start, end = args.index("src") + 1, args.index("-filter_complex")
+    source = ["-f", "lavfi", "-i", "color=c=lime:size=960x1280:rate=30"]
+    proc = await asyncio.create_subprocess_exec(
+        *("ffmpeg", "-loglevel", "error", *source, *args[start : end + 2], *out),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    feed = asyncio.create_task(layer.async_feed(proc.stdin))
+    async with asyncio.timeout(20):
+        data = await proc.stdout.read()
+        await proc.wait()
+        await feed
+    return data
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
 async def test_real_ffmpeg_lays_the_cards_over_the_video() -> None:
     # One above and one below; between them the video stays as it is.
@@ -250,23 +347,8 @@ async def test_real_ffmpeg_lays_the_cards_over_the_video() -> None:
     video = ffmpeg.encoded_video_args(
         config, height=1280, hardware=False, night=False, bands=layer.bands
     )
-    args = ffmpeg.live_args("src", config, gain_db=0, video=video)
-    # A drawn source instead of RTSP and a picture instead of the RTP output.
-    start, end = args.index("src") + 1, args.index("-filter_complex")
-    source = ["-f", "lavfi", "-i", "color=c=lime:size=960x1280:rate=30"]
     out = ["-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-"]
-    proc = await asyncio.create_subprocess_exec(
-        *("ffmpeg", "-loglevel", "error", *source, *args[start : end + 2], *out),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-    )
-    assert proc.stdin is not None
-    assert proc.stdout is not None
-    feed = asyncio.create_task(layer.async_feed(proc.stdin))
-    async with asyncio.timeout(20):
-        jpeg = await proc.stdout.read()
-        await proc.wait()
-        await feed
+    jpeg = await _run_ffmpeg(layer, config, video, out)
     with Image.open(io.BytesIO(jpeg)) as image:
         assert image.size == (960, 1280)
         pixels: list[Any] = [
@@ -335,12 +417,31 @@ async def test_what_the_cards_say(hass: HomeAssistant, mock_client: MagicMock) -
     assert video == Card("video", "Video", "960 × 1280, 15 fps, 6.1 Mbit/s")  # noqa: RUF001
     video = cards.card(Kind.VIDEO, at, replace(facts, channel="medium", kbps=None))
     assert video == Card("video", "Video: Medium", "960 × 1280, 15 fps")  # noqa: RUF001
+    asked = replace(facts, asked=(1280, 720), connection="home", quality="auto")
+    video = cards.card(Kind.VIDEO, at, asked)
+    assert video is not None
+    assert video.more == "At home: Automatic, asked for 1280 × 720"  # noqa: RUF001
+    assert cards.card(Kind.FLOW, at, None) is None
+    flow = cards.card(Kind.FLOW, at, facts)
+    assert flow is not None
+    assert (flow.text, flow.more, flow.dial) == ("15 fps", "", True)
 
     hass.config.language = "de"
     german = InfoCards(hass, entry)
     homekit.encoder.paused = False
     homekit.day_detail.stage = Stage.IMPROVING
     assert learning(german).text == "Aktiv, wird noch besser"
+    video = german.card(
+        Kind.VIDEO, at, replace(asked, connection="away", quality="high")
+    )
+    assert video is not None
+    assert video.more == "Unterwegs: High, angefragt 1280 × 720"  # noqa: RUF001
+    for missing in (0, 412):
+        flow = german.card(Kind.FLOW, at, replace(facts, missing=missing, lost=3))
+        assert flow is not None
+        assert flow.text == f"15 fps, {missing} Bilder fehlen"
+        assert flow.more == "3 Pakete verloren"
+        assert flow.room == "99 fps, 9999 Bilder fehlen"
     assert german.card(Kind.CLOCK, at, None) == Card("clock", "23:16", "Mo. 21. Dez.")
     assert [c.icon for _, c in german.cards(View.LIVE, at, None)] == ["clock"]
     assert [c.icon for _, c in german.cards(View.PREVIEW, at, None)] == ["night"]
@@ -394,6 +495,8 @@ async def test_place_on_the_page(
         assert await (await web.get(f"{url}/image")).read() == picture()
     for view in View:
         for kind in Kind:
+            if (view, kind) == (View.PREVIEW, Kind.FLOW):
+                continue
             card = await web.get(f"{url}/card/{view}/{kind}")
             assert card.headers["Content-Type"] == "image/png"
     assert (await web.get(f"{url}/card/live/nonsense")).status == 404

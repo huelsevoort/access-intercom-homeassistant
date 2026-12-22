@@ -15,6 +15,7 @@ import asyncio
 import io
 import itertools
 import logging
+import math
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,10 +24,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import ClassVar, Final, Self
 
+import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFont
 
-from .chip import Bitmap, cards_message
-from .ffmpeg import Band
+from .chip import Bitmap, cards_message, dial_message
+from .ffmpeg import Band, Dial, DialSheet
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +55,14 @@ BAR: Final = 3
 # Drawn this much bigger and scaled down, for smooth edges.
 OVERSAMPLE: Final = 3
 MIN_WIDTH: Final = 60
+# A dial sits in the tile. Its point goes round once a second.
+DIAL: Final = 28
+DIAL_RING: Final = 11
+DIAL_LINE: Final = 1.4
+DIAL_POINT: Final = 2.6
+DIAL_TAIL: Final = 75
+DIAL_NUMBER: Final = 11
+TURNS: Final = 30
 # Seconds of video for which a live view has its cards in advance. A busy
 # Home Assistant may pause this long before the video does.
 LEAD_S: Final = 4
@@ -121,6 +132,12 @@ class Card:
     tone: Tone = Tone.PLAIN
     # Share of a bar under the text; None for no bar.
     progress: float | None = None
+    # A second line of text.
+    more: str = ""
+    # Whether a dial turns in the place of the icon, with every picture of a
+    # live view. Then the card must not move: ``room`` is its longest text.
+    dial: bool = False
+    room: str = ""
 
 
 type Placed = tuple[Place, Card]
@@ -144,6 +161,14 @@ class VideoFacts:
     kbps: float | None = None
     # Which of the camera's three videos it is: high, medium or low.
     channel: str | None = None
+    # The size a live view was asked for, where from (``Connection``), and what
+    # the owner chose for there (``Quality``).
+    asked: tuple[int, int] | None = None
+    connection: str | None = None
+    quality: str | None = None
+    # Pictures missing before the video was sent, and packets lost on the way.
+    missing: int | None = None
+    lost: int | None = None
 
 
 @lru_cache(maxsize=16)
@@ -155,6 +180,42 @@ def _font(name: str, size: float) -> ImageFont.FreeTypeFont:
 def _icon(name: str, size: int) -> Image.Image:
     with Image.open(ART / f"{name}.png") as image:
         return image.convert("L").resize((size, size), Image.Resampling.LANCZOS)
+
+
+def draw_dial(
+    turn: int, size: int, colour: tuple[int, ...], over: int = OVERSAMPLE
+) -> Image.Image:
+    """Draw a dial on a tile of a colour: which of the ``TURNS`` it is at."""
+    s = size * over / DIAL
+    image = Image.new("RGB", (size * over,) * 2, colour[:3])
+    draw = ImageDraw.Draw(image)
+
+    def light(share: float) -> tuple[int, ...]:
+        return tuple(round(c + (255 - c) * share) for c in colour[:3])
+
+    middle = DIAL * s / 2
+    ring, line = (DIAL_RING + DIAL_LINE / 2) * s, max(1, round(DIAL_LINE * s))
+    box = (middle - ring, middle - ring, middle + ring, middle + ring)
+    draw.ellipse(box, outline=light(0.3), width=line)
+    angle = 360 * turn / TURNS - 90
+    steps = 15
+    for step in range(steps):
+        start = angle - DIAL_TAIL * (1 - step / steps)
+        end = start + DIAL_TAIL / steps + 1
+        draw.arc(box, start, end, light(0.3 + 0.7 * step / steps), line)
+    x = middle + DIAL_RING * s * math.cos(math.radians(angle))
+    y = middle + DIAL_RING * s * math.sin(math.radians(angle))
+    point = DIAL_POINT * s
+    draw.ellipse((x - point, y - point, x + point, y + point), TITLE[:3])
+    font = _font("SemiBold", round(DIAL_NUMBER * s))
+    draw.text((middle, middle), str(turn + 1), TITLE[:3], font, anchor="mm")
+    return image.resize((size, size), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=2)
+def dial_turns(size: int, colour: tuple[int, ...]) -> list[NDArray[np.uint8]]:
+    """Draw a whole round of a dial."""
+    return [np.asarray(draw_dial(turn, size, colour)) for turn in range(TURNS)]
 
 
 def _card_height(unit: float) -> int:
@@ -171,8 +232,11 @@ def draw_card(card: Card, unit: float, max_width: int) -> Image.Image:
     # Heights of capitals: the look does not depend on which letters there are.
     title_h = -title_font.getbbox("H", anchor="ls")[1]
     text_h = -text_font.getbbox("H", anchor="ls")[1]
+    texts = (card.text, card.more, card.room)
     text_w = max(
-        title_font.getlength(card.title), text_font.getlength(card.text), MIN_WIDTH * s
+        title_font.getlength(card.title),
+        *(text_font.getlength(text) for text in texts),
+        MIN_WIDTH * s,
     )
     if not card.text:
         text_w = title_font.getlength(card.title)
@@ -189,20 +253,24 @@ def draw_card(card: Card, unit: float, max_width: int) -> Image.Image:
     draw.rounded_rectangle(
         (tile[0], tile[0], tile[1], tile[1]), TILE_RADIUS * s, TILES[card.tone]
     )
-    icon = _icon(card.icon, round(ICON * s))
-    at = round((PADDING + (TILE - ICON) / 2) * s)
-    image.paste(TITLE, (at, at), icon)
+    if card.dial:
+        dial = draw_dial(0, round(DIAL * s), TILES[card.tone], 1)
+        at = round((PADDING + (TILE - DIAL) / 2) * s)
+        image.paste(dial, (at, at))
+    else:
+        icon = _icon(card.icon, round(ICON * s))
+        at = round((PADDING + (TILE - ICON) / 2) * s)
+        image.paste(TITLE, (at, at), icon)
 
-    lines = title_h
-    if card.text:
-        lines += (LINE_GAP + 2) * s + text_h
+    under = [text for text in (card.text, card.more) if text]
+    lines = title_h + len(under) * ((LINE_GAP + 2) * s + text_h)
     if card.progress is not None:
         lines += (LINE_GAP + 3 + BAR) * s
     y = (height - lines) / 2 + title_h
     draw.text((left, y), card.title, TITLE, title_font, anchor="ls")
-    if card.text:
+    for text in under:
         y += (LINE_GAP + 2) * s + text_h
-        draw.text((left, y), card.text, TEXT, text_font, anchor="ls")
+        draw.text((left, y), text, TEXT, text_font, anchor="ls")
     if card.progress is not None:
         top = y + (LINE_GAP + 3) * s
         right = left + text_w
@@ -232,6 +300,20 @@ def place_cards(cards: Sequence[Placed], size: tuple[int, int]) -> list[Spot]:
         at = (margin + round(place.x * room[0]), margin + round(place.y * room[1]))
         placed.append((image, at))
     return placed
+
+
+def place_dial(cards: Sequence[Placed], spots: Sequence[Spot]) -> Dial | None:
+    """Say where the dial of the drawn cards is, if one has any."""
+    for (_, card), (image, (left, top)) in zip(cards, spots, strict=True):
+        if card.dial:
+            # What the card was drawn with, also if it was too wide.
+            unit = image.height / (2 * PADDING + TILE)
+            inset = (PADDING + (TILE - DIAL) / 2) * unit
+            # Colours have half the resolution: even numbers.
+            size = round(DIAL * unit / 2) * 2
+            x, y = (round((at + inset) / 2) * 2 for at in (left, top))
+            return Dial(x, y, size, TILES[card.tone])
+    return None
 
 
 def draw_on_jpeg(jpeg: bytes, cards: Sequence[Placed]) -> bytes:
@@ -306,6 +388,16 @@ class LiveLayer:
         self._data = b""
         # Only these lines are laid over the video: the less, the cheaper.
         self.bands: list[Band] = []
+        # The dial of a card: it stays where it is for the whole live view.
+        self.dial: Dial | None = None
+
+    @property
+    def sheet(self) -> DialSheet | None:
+        """Where the pictures have all the turns of the dial: under the bands."""
+        if self.dial is None:
+            return None
+        columns = self._size[0] // self.dial.size
+        return DialSheet(self.dial, sum(b.height for b in self.bands), columns, TURNS)
 
     async def async_prepare(self) -> bool:
         """Draw the first picture; False if there is nothing to show."""
@@ -317,21 +409,35 @@ class LiveLayer:
         return True
 
     def _draw(self, cards: list[Placed]) -> None:
-        self._data = self._pack(place_cards(cards, self._size))
+        spots = place_cards(cards, self._size)
+        if not self._drawn:
+            self.dial = place_dial(cards, spots)
+        self._data = self._pack(spots)
         self._drawn = cards
 
     def _pack(self, spots: list[Spot]) -> bytes:
-        """Return a PNG of the bands, one below the other."""
-        layer = Image.new("RGBA", (self._size[0], sum(b.height for b in self.bands)))
+        """Return a PNG of the bands, one below the other, and the dial's turns."""
+        height = sum(b.height for b in self.bands)
+        sheet = self.sheet
+        size = (self._size[0], height + (sheet.height if sheet else 0))
+        layer = Image.new("RGBA", size)
         start = 0
         for band in self.bands:
             for image, (x, y) in spots:
                 if band.top <= y <= band.top + band.height - image.height:
                     layer.alpha_composite(image, (x, start + y - band.top))
             start += band.height
+        if sheet:
+            turns = dial_turns(sheet.dial.size, sheet.dial.colour)
+            for turn, shown in enumerate(turns):
+                layer.paste(Image.fromarray(shown), sheet.place(turn))
         out = io.BytesIO()
         layer.save(out, "PNG", compress_level=1)
         return out.getvalue()
+
+    def _once(self) -> bytes:
+        """Return what follows the first picture."""
+        return b""
 
     async def async_feed(self, pipe: asyncio.StreamWriter) -> None:
         """Send pictures until the program that takes them ends."""
@@ -352,9 +458,11 @@ class LiveLayer:
                 return
             if self._data is sent and not self.every_second:
                 continue
-            sent = self._data
+            first, sent = not sent, self._data
             try:
                 pipe.write(sent)
+                if first and (once := await loop.run_in_executor(None, self._once)):
+                    pipe.write(once)
                 await pipe.drain()
             except OSError:  # the program is gone
                 return
@@ -377,3 +485,9 @@ class ChipLayer(LiveLayer):
             canvas.paste(image, (left, top))
             bitmaps.append(Bitmap(x - left, y - top, width, height, canvas.tobytes()))
         return cards_message(bitmaps)
+
+    def _once(self) -> bytes:
+        """Return the dial. Drawing it takes a while, so the video starts first."""
+        if (dial := self.dial) is None:
+            return b""
+        return dial_message(dial.x, dial.y, dial_turns(dial.size, dial.colour))

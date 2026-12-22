@@ -157,7 +157,7 @@ Night begins when the sun is more than 6 degrees below the horizon, as for the n
 
 ### Info cards
 
-Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. In the live view, the video card also says which of the camera's channels is sent: Low, Medium or High. The cards are off until you choose them:
+Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. The live view has two more things to say, see [what the cards tell about the live view](#what-the-cards-tell-about-the-live-view). The cards are off until you choose them:
 
 1. On the page of the integration, select the gear (**Configure**), then **Info cards in the picture**.
 2. Follow the link. On the current camera picture, choose the cards, drag them to their place and pull the dot to change their size. Previews and the live view each have their own arrangement.
@@ -173,6 +173,21 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
 If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`) and whether it can apply the [picture settings](#picture-settings) (`video_chip_look`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost. After a lost packet the picture stops until the next keyframe. The chip sends one every two seconds, and at once when the iPhone asks for it. The camera's own video, without cards, cannot do that.
 
 Recordings and the camera in Home Assistant never show cards.
+
+#### What the cards tell about the live view
+
+**Video data** shows what you get and what it was made from, for example "Video: High", "1200 × 1600, 30 fps, 6.0 Mbit/s" and "At home: High, asked for 1280 × 720":
+
+- The title is the camera's channel that is sent: Low, Medium or High.
+- The first line is the video as it is sent now. By day the bitrate rises during the first seconds, see [Fast start](#fast-start).
+- The second line is what you [chose for this connection](#live-view-quality), and the size the iPhone or Mac asked for.
+
+**Smoothness** helps to find dropped pictures. It is there only for the live view. Its dial moves on with every picture of the video and goes round once a second. As long as nothing is missing it turns evenly, and where a picture is missing it jumps. The number inside counts from 1 to 30, so in a screen recording you can see picture by picture what is missing. Next to it are two counts since the live view was opened:
+
+- **Pictures missing** are those the camera did not deliver or Home Assistant had to leave out. Those that the fast start skips on purpose do not count. The number comes every five seconds, and only from the Raspberry Pi's video chip, so not at night with the night picture.
+- **Packets lost** are those that did not reach the iPhone, Mac or Home hub, as it reports them.
+
+If the dial jumps but both counts stay at 0, the pictures got lost on the device that shows them. The dial also jumps while the video catches up right after you open it. When the camera or the night picture has 15 pictures per second, it takes two steps at a time.
 
 ## Ports
 
