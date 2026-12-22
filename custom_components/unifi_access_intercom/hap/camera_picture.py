@@ -97,8 +97,14 @@ class PictureStatus:
     failed: int = 0
     # Quick ones after a Ring, because the good one took too long.
     quick: int = 0
-    # Where they came from: buffer, protect or stream.
+    # Where they came from: buffer (its last keyframe, or seconds of it at
+    # night), buffer_now (decoded up to now), protect or stream.
     sources: Counter[str] = field(default_factory=Counter)
+    # Rings that made older pictures useless.
+    rings: int = 0
+    # How long Protect took the last time, and why it had no picture then.
+    protect_s: float | None = None
+    protect_error: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         """Return them for diagnostics."""
@@ -107,6 +113,9 @@ class PictureStatus:
             "failed": self.failed,
             "quick": self.quick,
             "sources": dict(self.sources),
+            "rings": self.rings,
+            "protect_s": self.protect_s,
+            "protect_error": self.protect_error,
         }
 
 
@@ -254,6 +263,7 @@ class CameraPicture:
     def ring(self) -> None:
         """Somebody rang at the Intercom: older pictures miss the visitor."""
         self._rang_at = self._clock()
+        self.status.rings += 1
         if self._last_preview is not None and not self._stopped:
             # The notification asks for a picture right away.
             self._start(self._last_preview._replace(tile=False))
@@ -536,16 +546,30 @@ class CameraPicture:
         buffer = self._prebuffer
         if buffer and (data := buffer.last_keyframe(since=self._rang_at)):
             return _Raw("buffer", list(TS_INPUT), data)
-        if self._fetch is not None:
-            try:
-                async with asyncio.timeout(FETCH_TIMEOUT):
-                    return _Raw("protect", list(JPEG_INPUT), await self._fetch())
-            except Exception as err:  # noqa: BLE001 - there are other sources
-                _LOGGER.debug("No picture from Protect: %r", err)
+        if data := await self._from_protect():
+            return _Raw("protect", list(JPEG_INPUT), data)
         if data := self._recent(NEWEST_S):
             # The one before the last: ffmpeg may not give out the very last.
-            return _Raw("buffer", list(TS_INPUT), data, max(0, pictures_in(data) - 2))
+            skip = max(0, pictures_in(data) - 2)
+            return _Raw("buffer_now", list(TS_INPUT), data, skip)
         return None
+
+    async def _from_protect(self) -> bytes | None:
+        if self._fetch is None:
+            return None
+        asked = self._clock()
+        error: str | None = None
+        try:
+            async with asyncio.timeout(FETCH_TIMEOUT):
+                return await self._fetch()
+        except Exception as err:  # noqa: BLE001 - there are other sources
+            _LOGGER.debug("No picture from Protect: %r", err)
+            # The message can quote the console's address, ``kind`` never does.
+            error = str(getattr(err, "kind", type(err).__name__))
+            return None
+        finally:
+            self.status.protect_s = round(self._clock() - asked, 2)
+            self.status.protect_error = error
 
     def _recent(self, back_s: float) -> bytes | None:
         """Return the last seconds of video; right after a Ring up to now."""

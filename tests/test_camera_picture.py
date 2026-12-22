@@ -34,6 +34,7 @@ from custom_components.unifi_access_intercom.hap.prebuffer import (
     TsPrebuffer,
     pictures_in,
 )
+from custom_components.unifi_access_intercom.protect import ProtectError
 
 from .test_crop import CROP, is_green, picture
 from .test_hap import (
@@ -117,6 +118,9 @@ async def test_equal_wishes_share_one_picture(
         "failed": 0,
         "quick": 0,
         "sources": {"stream": 3},
+        "rings": 0,
+        "protect_s": None,
+        "protect_error": None,
     }
     for height in range(200, 210):
         await pictures.preview(640, height)
@@ -250,6 +254,7 @@ async def test_buffer_then_protect_then_stream(
     await pictures.preview(480, 480)
     # The medium channel has the 1280 lines that a sharp preview gets.
     assert MEDIUM in calls(fake_ffmpeg)[-1]
+    assert pictures.status.protect_error == "RuntimeError"
     fetch.reset_mock()
     buffer.feed(KEY + NEXT)
     clock.now += 5
@@ -284,8 +289,10 @@ async def test_protect_that_hangs_is_not_waited_for(
         await asyncio.sleep(60)
         return PROTECT
 
+    pictures = make(fetch=hang)
     with pytest.raises(NothingAtHandError):
-        await make(fetch=hang).plain()
+        await pictures.plain()
+    assert pictures.status.protect_error == "TimeoutError"
 
 
 # ------------------------------------------------------------ after a Ring ---
@@ -304,12 +311,16 @@ async def test_after_a_ring_the_visitor_is_in_the_picture(
     pictures.ring()
     await until(lambda: pictures.status.sources["protect"] == 1)
     assert await pictures.plain() == PROTECT
+    assert (pictures.status.rings, pictures.status.protect_s) == (1, 0)
+    assert pictures.status.protect_error is None
     # Without Protect the video is decoded up to now.
-    fetch.side_effect = RuntimeError("offline")
+    fetch.side_effect = ProtectError("192.0.2.1 is gone", kind="ClientError")
     clock.now += 3
     buffer.feed(NEXT * 6)
     await pictures.preview(640, 360)
     assert look(calls(fake_ffmpeg)[-1]).startswith("select='gte(n,5)',")
+    assert pictures.status.sources["buffer_now"] == 1
+    assert pictures.status.protect_error == "ClientError"
     # Unless it ended before the Ring: then only the stream itself is left.
     clock.now += module.NOW_S + 1
     await pictures.preview(640, 360)
