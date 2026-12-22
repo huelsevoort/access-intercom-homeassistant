@@ -271,13 +271,21 @@ class LiveView:
             if self._source == sources.high:
                 height = NIGHT_HIGH_HEIGHT
         size = (height * 3 // 4, height)  # all channels are portrait 3:4
-        facts = VideoFacts(fps, size)
+        facts = VideoFacts(fps, size, channel=self._channel_name())
         layer = kind(lambda at: self._shared.cards(View.LIVE, at, facts), size)
         try:
             return height, layer if await layer.async_prepare() else None
         except Exception:
             _LOGGER.exception("The live view goes without info cards")
             return height, None
+
+    def _channel_name(self) -> str:
+        sources = self._shared.sources()
+        if self._source == sources.low:
+            return "low"
+        if self._source == sources.medium:
+            return "medium"
+        return "high"
 
     async def _start_ffmpeg(self) -> bool:
         try:
@@ -306,13 +314,8 @@ class LiveView:
 
     def _tell(self, *, cards: bool) -> None:
         """Note what is sent from which channel."""
-        sources = self._shared.sources()
-        size, channel = self._asked_for(), "high"
-        if self._source == sources.low:
-            channel = "low"
-        elif self._source == sources.medium:
-            channel = "medium"
-        self._channel = channel
+        size = self._asked_for()
+        channel = self._channel = self._channel_name()
         how = " (info cards)" if cards else ""
         if self._making is Making.NIGHT:
             how += " (night picture)"

@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import replace
 from itertools import pairwise
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -332,6 +333,8 @@ async def test_what_the_cards_say(hass: HomeAssistant, mock_client: MagicMock) -
     facts = VideoFacts(15, (960, 1280), 6120)
     video = cards.card(Kind.VIDEO, at, facts)
     assert video == Card("video", "Video", "960 × 1280, 15 fps, 6.1 Mbit/s")  # noqa: RUF001
+    video = cards.card(Kind.VIDEO, at, replace(facts, channel="medium", kbps=None))
+    assert video == Card("video", "Video: Medium", "960 × 1280, 15 fps")  # noqa: RUF001
 
     hass.config.language = "de"
     german = InfoCards(hass, entry)

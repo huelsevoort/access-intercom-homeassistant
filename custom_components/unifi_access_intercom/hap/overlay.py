@@ -142,6 +142,8 @@ class VideoFacts:
     fps: int
     size: tuple[int, int] | None = None
     kbps: float | None = None
+    # Which of the camera's three videos it is: high, medium or low.
+    channel: str | None = None
 
 
 @lru_cache(maxsize=16)
