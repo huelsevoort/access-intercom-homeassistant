@@ -393,8 +393,12 @@ def test_a_camera_that_shows_something_else_takes_over_at_a_keyframe(
 
 @pytest.mark.parametrize("height", [0, 64])
 def test_a_view_starts_with_the_buffer(
-    run: Any, capfd: pytest.CaptureFixture[str], height: int
+    run: Any,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    height: int,
 ) -> None:
+    monkeypatch.setattr(chip, "BEHIND", 2 * FRAMES)  # show them all
     source, target = os.pipe()
     data = stored(video())
     # Ten pictures, then the camera has to be there.
@@ -429,6 +433,7 @@ def test_a_buffer_that_ends_leaves_the_rest_to_the_camera(
     run: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(chip, "UNMATCHED", FRAMES)
+    monkeypatch.setattr(chip, "BEHIND", 3 * FRAMES)  # show them all
     source, target = os.pipe()
     os.write(target, stored(video(grey=80)))
     os.close(target)
@@ -544,6 +549,7 @@ def test_a_video_that_is_behind_catches_up(
     coded = pictures_of(video())
     unit = chip.Chip("/dev/decoder", "/dev/encoder", fps=30, kbps=1, catch_up=True)
     now = [0.0]
+    monkeypatch.setattr(chip, "BEHIND", 8)
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     # The chip is busy, so they pile up.
     monkeypatch.setattr(unit, "_put", lambda _coded: False)
@@ -571,6 +577,26 @@ def test_a_video_that_is_behind_catches_up(
     assert came[-2:] == [coded[i].ms for i in (22, 23)]
     assert not unit.behind
     assert not unit.busy
+
+
+@pytest.mark.parametrize("catch_up", [True, False])
+def test_pictures_the_chip_took_in_at_once_count_as_well(
+    kernel: FakeKernel, *, catch_up: bool
+) -> None:
+    unit = chip.Chip("/dev/decoder", "/dev/encoder", fps=30, kbps=1, catch_up=catch_up)
+    coded = pictures_of(video())
+    for picture in coded[: chip.BEHIND - 1]:
+        unit.decode(picture)
+    assert not unit._waiting
+    assert not unit.behind
+    unit.decode(coded[chip.BEHIND - 1])
+    assert not unit._waiting
+    assert unit.behind is catch_up
+    came = []
+    for _ in range(60):
+        came += _work(unit, kernel)
+    assert (len(came) < chip.BEHIND) is catch_up
+    assert not unit.behind
 
 
 def test_the_bitrate_changes_while_it_runs(kernel: FakeKernel) -> None:

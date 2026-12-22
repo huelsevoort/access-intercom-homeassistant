@@ -59,11 +59,13 @@ TONER_OUT: Final = "bcm2835-isp-capture0"
 # From the buffer come all since the last keyframe at once.
 MAX_WAITING: Final = 60
 MAX_STORED: Final = 900
-# With this many waiting, the video is behind. Then it is shown in fast motion:
-# all are decoded, but for the time of a picture shown others are left out. On a
-# Pi 4 that makes 74 pictures a second, where showing all makes 40.
-BEHIND: Final = 8
-CAUGHT_UP: Final = 3  # and none waiting: what the chip works on anyway
+# With this many that came but have not left, the video is behind. Then it is
+# shown in fast motion: all are decoded, but for the time of a picture shown
+# others are left out. On a Pi 4 that makes 74 pictures a second, where showing
+# all makes 40. The chip itself takes in many pictures before it works on them,
+# so those count as well. Otherwise it works on three or four.
+BEHIND: Final = 15
+CAUGHT_UP: Final = 3
 FAST_GAP_S: Final = 0.06
 # The buffer's video and the camera's are the same pictures. Should this many
 # of the camera's match none, the next keyframe will do.
@@ -1110,6 +1112,11 @@ class Chip:
         """Whether pictures went in that have not come out yet."""
         return self._taken > self.made
 
+    @property
+    def _inside(self) -> int:
+        """How many pictures came and have not left yet."""
+        return len(self._waiting) + self._taken - self.made
+
     def show(self, cards: list[Bitmap]) -> None:
         """Show these cards from the next picture on."""
         self._cards = cards
@@ -1143,16 +1150,15 @@ class Chip:
         self._feed()
         if self._waiting or not self._put(coded):
             self._waiting.append(coded._replace(data=bytes(coded.data)))
-            waiting = len(self._waiting)
-            self.behind |= self._catch_up and waiting >= BEHIND
-            if waiting > self._most:
+            if len(self._waiting) > self._most:
                 msg = "the video chip does not keep up"
                 raise ChipError(msg)
+        self.behind |= self._catch_up and self._inside >= BEHIND
 
     def _feed(self) -> None:
         while self._waiting and self._put(self._waiting[0]):
             self._waiting.popleft()
-        self.behind &= bool(self._waiting) or self._taken - self.made > CAUGHT_UP
+        self.behind &= self._inside > CAUGHT_UP
 
     def _put(self, coded: Coded) -> bool:
         """Give a picture to the decoder, unless all buffers are in use."""

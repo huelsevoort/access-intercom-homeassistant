@@ -47,6 +47,14 @@ You see the Intercom's own video, in up to full size (1200x1600). Home Assistant
 
 Small views, for example in a notification or on the Apple Watch, use the Intercom's smaller Medium or Low channel. This needs the [UniFi OS API key](#talkback), and RTSPS turned on for these channels in UniFi Protect. Otherwise every view uses the High channel.
 
+### Several viewers
+
+Up to three devices can watch a doorbell at the same time. On a fourth one, Apple Home says that the camera is in use.
+
+Only one live view is encoded, so only the first one gets [info cards](#info-cards), the [picture settings](#picture-settings), the [night picture](#night-picture) and the [fast start](#fast-start). The others show the camera's own video. On a Raspberry Pi 4 each of those takes about 0.15 of a processor core.
+
+> **Updating from a version with one live view?** The doorbell stays paired, and everything Apple Home knows about it stays where it was. It only gets two more services. If recording is off in the Home app after the update, turn it on again there.
+
 ### Live view quality
 
 Apple Home says how large a picture it wants, and the live view follows that. The Home app on a Mac asks for 1280x720 even in a large window, so it gets Medium. Under **Live view quality** in the [options](setup.md#options) you can choose the channel yourself:
