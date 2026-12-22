@@ -1,6 +1,6 @@
 """A live view of a HomeKit doorbell, from its first packet to its end.
 
-It runs itself: it picks the channel, watches what the video chip makes of it
+It runs itself: it picks the size, watches what the video chip makes in it
 (``SharedVideo``) or sends the camera's own video, which ffmpeg encodes where
 an option needs that and there is no chip (``EncoderSlot``), carries the
 controller's voice to the Intercom, goes on after a failure of the encoder,
@@ -35,7 +35,7 @@ from .ffmpeg import (
 from .live import Reception, TalkbackReceiver, UdpListener
 from .overlay import LiveLayer, VideoFacts
 from .quality import Connection, packet_ms
-from .shared_video import LiveShared, SharedVideo, Watching
+from .shared_video import CHANNELS, Level, LiveShared, SharedVideo, Watching
 from .talkback import TalkbackForwarder
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,9 +79,10 @@ class LiveView:
         self._connection = shared.quality.connection(self._config)
         self._making = Making.COPY
         self._source = ""
-        self._channel = ""
+        # Which of the channels is shown.
+        self._rank = 0
         # What the chip makes, and by which number this view is known there.
-        self._video: SharedVideo | None = None
+        self._level: Level | None = None
         self._number: int | None = None
         # Or the ffmpeg of this view alone, and its claim to encode.
         self._process: asyncio.subprocess.Process | None = None
@@ -123,22 +124,21 @@ class LiveView:
         return True
 
     async def resize(self, config: dict[str, Any]) -> bool:
-        """Keep the running stream unless a bigger channel is now needed.
+        """Keep the running stream unless a bigger picture is now needed.
 
         iOS upgrades the size ~10 s into a session. A new stream is only started
-        when the channel grows, and the old one stops first: both use the same
+        when the picture grows, and the old one stops first: both use the same
         ports. ``config`` holds only what changes, so it goes on top of the
         first. False if there is no live view any more.
         """
         if self._stopped:  # it is just ending itself
             return False
         self._config.update(config)
-        source = self._source_for(self._making)
-        sources = self._shared.sources()
-        if (
-            sources.rank(source) <= sources.rank(self._source)
-            or self._restarts >= MAX_RESTARTS
-        ):
+        if self._level and self._making.on_chip:
+            wanted = self._level.video.level_for(self._height()).rank
+        else:
+            wanted = self._shared.sources().rank(self._source_for())
+        if wanted <= self._rank or self._restarts >= MAX_RESTARTS:
             return True
         self._restarts += 1
         await self._stop_sending()
@@ -163,27 +163,27 @@ class LiveView:
     def facts(self) -> dict[str, object]:
         """For the diagnostics: no address and no key."""
         # Of the camera's own video nobody knows how it flows.
-        video = self._video if self._making.on_chip else None
+        level = self._level if self._making.on_chip else None
         return {
             "asked_for": self._asked_for(),
             "asked_for_kbps": tlv_int(self._config.get("v_max_bitrate"), 0),
-            "channel": self._channel,
+            "channel": CHANNELS[self._rank],
             "connection": str(self._connection),
             "other_network": self._shared.quality.is_other(
                 str(self._config.get("address", ""))
             ),
             "audio_packet_ms": packet_ms(self._config),
             "video": str(self._making),
-            "viewers": video.most if video else 1,
+            "viewers": level.most if level else 1,
             "restarts": self._restarts,
             "received": self._reception.facts() if self._reception else None,
             "keyframes_on_request": self._refreshed,
-            "from_buffer": video is not None and video.from_buffer,
+            "from_buffer": level is not None and level.video.from_buffer,
             "seconds_until": self._moments,
-            "kbps": video.kbps if video else None,
-            "fps": video.fps if video else None,
-            "pictures_missed": video.facts().missing if video else None,
-            "chip": list(video.pace) if video else [],
+            "kbps": level.kbps if level else None,
+            "fps": level.fps if level else None,
+            "pictures_missed": level.facts().missing if level else None,
+            "chip": list(level.pace) if level else [],
         }
 
     def _asked_for(self) -> str:
@@ -192,8 +192,9 @@ class LiveView:
 
     # -------------------------------------------------------------- channel ---
 
-    def _source_for(self, making: Making) -> str:
-        quality = self._shared.quality
+    def _height(self) -> int:
+        """Return how high the picture should be."""
+        quality, making = self._shared.quality, self._making
         asked = int(self._config.get("height") or HEIGHTS[-1])
         height = quality.height(self._connection, asked)
         if making.on_chip and not quality.low(self._connection):
@@ -202,10 +203,13 @@ class LiveView:
             height = max(height, HEIGHTS[1])
         if making not in (Making.COPY, Making.CHIP):
             height = min(height, NIGHT_HEIGHT)
-        return self._shared.sources().for_height(height)
+        return height
+
+    def _source_for(self) -> str:
+        return self._shared.sources().for_height(self._height())
 
     async def _begin(self) -> bool:
-        """Start sending the right channel, made by whoever can."""
+        """Start sending the right size, made by whoever can."""
         try:
             if not await self._join():
                 await self._start_ffmpeg()
@@ -222,45 +226,44 @@ class LiveView:
     # ----------------------------------------------------- the chip's video ---
 
     async def _join(self) -> bool:
-        """Watch what the chip makes of the channel; False if it makes nothing."""
+        """Watch what the chip makes; False if it makes nothing."""
         shared = self._shared
-        night = shared.encoder.dark
-        making = Making.CHIP_NIGHT if night else Making.CHIP
-        source = self._source_for(making)
-        while (video := shared.videos.get((source, night))) and video.closing:
+        while (video := shared.video) and video.closing:
             # The chip is not free before that.
             await video.closed.wait()
         if video is None:
-            video = SharedVideo(shared, source, night=night)
+            video = SharedVideo(shared, night=shared.encoder.dark)
             self._making = shared.encoder.claim(video)
-            if self._making is not making:
+            if not self._making.on_chip:
                 self._place = video
                 return False
-            shared.videos[source, night] = video
-        self._making = making
-        self._source, self._video = source, video
-        self._limit_bitrate(video)
+            shared.video = video
+        # Who comes after dusk sees what the others see.
+        self._making = Making.CHIP_NIGHT if video.night else Making.CHIP
+        self._level = level = video.level_for(self._height())
+        self._rank = level.rank
+        self._limit_bitrate(level)
         senders = chip_viewer(
             self._config, restarts=self._restarts, ffmpeg=shared.ffmpeg
         )
-        self._number = video.join(self, senders)
-        if await video.opened():
-            self._cards = video.cards
+        self._number = level.join(self, senders)
+        if await level.opened():
+            self._cards = level.cards
             return True
         # Without cards there is no reason to encode by day.
-        self._number = None
+        await self._stop_sending()
         self._making = Making.COPY
         return False
 
-    def _limit_bitrate(self, video: SharedVideo) -> None:
+    def _limit_bitrate(self, level: Level) -> None:
         """Send no more than the video is worth, and little at first."""
         if self._bandwidth is None:
             first = CHIP_FIRST_KBPS_AWAY
             if self._connection is not Connection.AWAY:
                 # At home there is no need to make it worse for the others.
-                first = max(CHIP_FIRST_KBPS, video.kbps)
-            self._bandwidth = Bandwidth(first, video.full_kbps)
-        self._bandwidth.most = video.full_kbps
+                first = max(CHIP_FIRST_KBPS, level.kbps)
+            self._bandwidth = Bandwidth(first, level.full_kbps)
+        self._bandwidth.most = level.full_kbps
 
     def watching(self) -> Watching:
         """Say what is known about the controller."""
@@ -296,7 +299,7 @@ class LiveView:
     async def _start_ffmpeg(self) -> None:
         """Send the camera's video from here, encoded or as it is."""
         shared = self._shared
-        self._source = self._source_for(self._making)
+        self._pick()
         layer, video = None, None
         if self._making is not Making.COPY:
             layer, video = await self._encoded()
@@ -320,12 +323,17 @@ class LiveView:
             self._spawn(layer.async_feed(process.stdin))
         self._spawn(self._watch(process))
 
+    def _pick(self) -> None:
+        """Pick the channel to send."""
+        self._source = self._source_for()
+        self._rank = self._shared.sources().rank(self._source)
+
     async def _encoded(self) -> tuple[LiveLayer | None, list[str] | None]:
         """Return the cards and how ffmpeg encodes the video, if it is to."""
         shared = self._shared
         night = self._making is Making.NIGHT
         sources = shared.sources()
-        height = HEIGHTS[sources.rank(self._source)]
+        height = HEIGHTS[self._rank]
         if self._source == sources.high:
             height = NIGHT_HIGH_HEIGHT
         fps = NIGHT_FPS if night else DAY_FPS
@@ -335,7 +343,7 @@ class LiveView:
             # Without cards there is no reason to encode by day.
             shared.encoder.release(self._place)
             self._making = Making.COPY
-            self._source = self._source_for(self._making)
+            self._pick()
             return None, None
         return layer, encoded_video_args(
             self._config,
@@ -355,7 +363,7 @@ class LiveView:
         reception = self._reception
         return VideoFacts(
             *(fps, size),
-            channel=self._shared.channel(self._source),
+            channel=CHANNELS[self._rank],
             asked=asked if all(asked) else None,
             connection=str(self._connection),
             quality=str(self._shared.quality.chosen(self._connection)),
@@ -367,21 +375,21 @@ class LiveView:
         size = self._asked_for()
         if self._connection is not Connection.HOME:
             size += f" ({self._connection})"
-        self._channel = channel = self._shared.channel(self._source)
+        channel = CHANNELS[self._rank]
         how = " (info cards)" if self._cards else ""
         if self._making in (Making.NIGHT, Making.CHIP_NIGHT):
             how += " (night picture)"
-        if self._making.on_chip and self._video:
+        if self._making.on_chip and self._level:
             how += " (video chip)"
-            if (viewers := self._video.viewers) > 1:
+            if (viewers := self._level.viewers) > 1:
                 how += f" ({viewers} viewers)"
         _LOGGER.debug("Live view %s from the %s channel", size, channel + how)
         self._shared.note(f"Live view {size} from the {channel}{how} channel")
 
     async def _stop_sending(self) -> None:
         number, self._number = self._number, None
-        if self._video is not None and number is not None:
-            await self._video.leave(number)
+        if self._level is not None and number is not None:
+            await self._level.leave(number)
         process, self._process = self._process, None
         if process is not None:
             await stop_process(process, grace=2)
@@ -434,16 +442,16 @@ class LiveView:
         """Have a keyframe sent now, unless one is on its way."""
         round_trip = self._reception.round_trip_ms if self._reception else None
         wait = round_trip[0] / 1000 if round_trip else 0
-        if self._number is not None and self._video and self._video.refresh(wait):
+        if self._number is not None and self._level and self._level.refresh(wait):
             self._refreshed += 1
 
     def _adapt(self) -> None:
         """Send as much as arrives."""
         self._adapting = self._loop.call_later(ADAPT_S, self._adapt)
         lost = self._reception.take_loss() if self._reception else None
-        if self._number is not None and self._bandwidth and self._video:
+        if self._number is not None and self._bandwidth and self._level:
             self._bandwidth.adapt(lost)
-            self._video.adapt()
+            self._level.adapt()
 
     def _heard(self) -> None:
         self._heard_at = self._loop.time()

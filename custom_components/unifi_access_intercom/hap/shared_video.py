@@ -1,13 +1,13 @@
 """A video made on the Pi's chip, for every live view that shows it.
 
 Drawing cards into a video and giving it a look means to decode and encode it,
-and the night picture has to be filtered as well. That is done once for each of
-the camera's channels, however many devices watch it: the program that does it
-(``chip.py``) sends the finished video to each. The first live view starts it,
-the last one ends it.
+and the night picture has to be filtered as well. That is done once for each
+doorbell, however many devices watch: one program (``chip.py``) decodes the
+video, makes each size of it that is wanted (``Level``) and sends that to each
+device. The first live view starts it, the last one ends it.
 
-What all of them see is the same, so the bitrate is what the weakest connection
-carries, and the cards speak of everyone.
+Who shows the same size sees the same pictures, so the bitrate is what the
+weakest of their connections carries, and the cards speak of all of them.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from .chip import (
     NO_CAMERA,
     Join,
     bitrate_message,
+    for_level,
     join_message,
     leave_message,
 )
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+# The camera's channels, the smallest first: their heights are ``HEIGHTS``.
+CHANNELS: Final = ("low", "medium", "high")
 # Reports of ``chip.py`` that are kept, one every 5 s.
 PACES: Final = 12
 # A keyframe is large: not more of them than this, however often one is wanted.
@@ -104,16 +107,8 @@ class LiveShared:
     note: Callable[[str], None] = lambda _text: None
     ffmpeg: str = "ffmpeg"
     counters: LiveCounters = field(default_factory=LiveCounters)
-    # What the chip makes now, by the channel it is made of and whether it is
-    # the night picture.
-    videos: dict[tuple[str, bool], SharedVideo] = field(default_factory=dict)
-
-    def channel(self, source: str) -> str:
-        """Return the name of a channel."""
-        sources = self.sources()
-        if source == sources.low:
-            return "low"
-        return "medium" if source == sources.medium else "high"
+    # What the chip makes now.
+    video: SharedVideo | None = None
 
     async def draw(
         self,
@@ -155,21 +150,21 @@ class Watcher(Protocol):
         """Hear that no more video comes; ``again``: another try may help."""
 
 
-class SharedVideo:
-    """One of the camera's channels with cards and look."""
+class Level:
+    """The video in one size, from the first live view that shows it to the last."""
 
-    def __init__(self, shared: LiveShared, source: str, *, night: bool = False) -> None:
-        """Do nothing until somebody joins. ``night`` is the night picture."""
-        self._shared = shared
-        self.source = source
-        self._night = night
+    def __init__(self, video: SharedVideo, channel: str, height: int) -> None:
+        """Do nothing until somebody joins. ``channel`` is what it is called."""
+        self._video = video
+        self.channel = channel
+        self.height = height
         self._loop = asyncio.get_running_loop()
-        self._watchers: dict[int, tuple[Watcher, bytes]] = {}
-        self._numbers = itertools.count(1)
+        self._watchers: dict[int, tuple[Watcher, tuple[list[str], list[str]]]] = {}
         # The most that watched at the same time.
         self.most = 0
+        # Whether the chip has no room for it next to the others.
+        self.full = False
         self.kbps = CHIP_FIRST_KBPS
-        self.from_buffer = False
         self.cards = False
         self.pace: deque[object] = deque(maxlen=PACES)
         # Pictures per second, and how many did not get to the senders. The start
@@ -179,31 +174,34 @@ class SharedVideo:
         self._live = False
         # When a keyframe was last asked for.
         self._refreshed_at = -REFRESH_S
-        self._process: asyncio.subprocess.Process | None = None
         self._opening: asyncio.Task[bool] | None = None
-        self._closer: asyncio.Task[None] | None = None
-        self._tasks: set[asyncio.Task[None]] = set()
-        # Set once the chip is free again.
-        self.closed = asyncio.Event()
-        self.closing = False
+        self._feeding: asyncio.Task[None] | None = None
 
     @property
-    def height(self) -> int:
-        """How high the pictures are."""
-        sources = self._shared.sources()
-        if self._night and self.source == sources.high:
-            return NIGHT_HIGH_HEIGHT
-        return HEIGHTS[sources.rank(self.source)]
+    def rank(self) -> int:
+        """Its place in the order of the channels."""
+        return CHANNELS.index(self.channel)
+
+    @property
+    def size(self) -> tuple[int, int]:
+        """How large the pictures are; all are portrait 3:4."""
+        return self.height * 3 // 4, self.height
 
     @property
     def full_kbps(self) -> int:
         """What such pictures are worth. In the dark there is always grain."""
-        return max(chip_kbps(self.height), NIGHT_MIN_KBPS if self._night else 0)
+        night = NIGHT_MIN_KBPS if self._video.night else 0
+        return max(chip_kbps(self.height), night)
 
     @property
     def viewers(self) -> int:
         """How many watch."""
         return len(self._watchers)
+
+    @property
+    def video(self) -> SharedVideo:
+        """What it is made of."""
+        return self._video
 
     # --------------------------------------------------------- who watches ---
 
@@ -212,16 +210,14 @@ class SharedVideo:
 
         Then ``opened`` says whether there is a video.
         """
-        number = next(self._numbers)
-        message = join_message(Join(number, *senders))
-        self._watchers[number] = watcher, message
+        number = self._video.next_number()
+        self._watchers[number] = watcher, senders
         self.most = max(self.most, len(self._watchers))
         if self._opening is None:
             self._opening = self._loop.create_task(self._open())
-        elif self._write(message):
+        elif self._opening.done() and self._welcome(number):
             # It starts with a keyframe, which is one for all.
             self._refreshed_at = self._loop.time()
-            self.adapt()
         return number
 
     async def opened(self) -> bool:
@@ -232,81 +228,221 @@ class SharedVideo:
         assert self._opening is not None  # noqa: S101 - somebody joined
         return await asyncio.shield(self._opening)
 
+    async def _open(self) -> bool:
+        """Have it made, with its cards from the first picture on."""
+        shared = self._video.shared
+        layer = await shared.draw(self.facts, self.size, ChipLayer)
+        self.cards = layer is not None
+        if not await self._video.run(cards=self.cards):
+            return False
+        for number in list(self._watchers):
+            self._welcome(number)
+        if layer is not None and self._watchers and (pipe := self._video.pipe):
+            self._feeding = self._video.spawn(layer.async_feed(pipe))
+        return True
+
+    def _welcome(self, number: int) -> bool:
+        """Have it sent to one more; False if the program does not run."""
+        self.kbps = self._carried()
+        _, senders = self._watchers[number]
+        join = Join(number, self.height, self.kbps, *senders)
+        return self._video.write(join_message(join))
+
     async def leave(self, number: int) -> None:
-        """Send it to one less, and end it after the last one."""
+        """Send it to one less; after the last one it is not made any more."""
         if self._watchers.pop(number, None) is None:
             return
-        if not self._watchers:
-            await self.close()
+        self._video.write(leave_message(number))
+        if self._watchers:
+            self.adapt()
             return
-        self._write(leave_message(number))
-        self.adapt()
+        if self._feeding is not None:
+            self._feeding.cancel()
+        await self._video.left(self)
+
+    def disband(self) -> list[Watcher]:
+        """Return who watched: nobody does any more."""
+        watchers = [watcher for watcher, _ in self._watchers.values()]
+        self._watchers.clear()
+        return watchers
+
+    def find(self, number: int) -> Watcher | None:
+        """Return who has this number."""
+        joined = self._watchers.get(number)
+        return joined[0] if joined else None
+
+    # -------------------------------------------------------- what it says ---
+
+    def sent(self, number: int, news: str) -> None:
+        """Hear that somebody got the first picture, or one that is live."""
+        self._live |= news == "live"
+        if watcher := self.find(number):
+            watcher.told(news)
+
+    def flows(self, report: dict[str, Any]) -> None:
+        """Take a report on how the video flows."""
+        self.pace.append(report)
+        self.fps = round(report["out"][0] / report["seconds"], 1)
+        if self.missed is not None:
+            self.missed += report["missing"] + report["left_out"]
+        elif self._live:
+            self.missed = 0
+
+    def facts(self) -> VideoFacts:
+        """Return what the cards can say about the video now."""
+        watching = [watcher.watching() for watcher, _ in self._watchers.values()]
+        lost = [each.lost for each in watching if each.lost is not None]
+        one = watching[0] if len(watching) == 1 else None
+        night = self._video.night
+        fps = NIGHT_FPS if night else CHIP_FPS
+        return VideoFacts(
+            fps if self.fps is None else round(self.fps),
+            self.size,
+            kbps=self.kbps,
+            channel=self.channel,
+            asked=one.asked if one else None,
+            connection=one.connection if one else None,
+            quality=one.quality if one else None,
+            # The night's filters fill gaps, so nobody knows of any.
+            missing=None if night else self.missed,
+            # They all see the same pictures, but each loses its own packets.
+            lost=max(lost) if lost else None,
+            viewers=max(1, len(watching)),
+        )
+
+    # ------------------------------------------------- what it is asked for ---
+
+    def _carried(self) -> int:
+        """Return the bitrate that arrives everywhere."""
+        carried = [watcher.watching().kbps for watcher, _ in self._watchers.values()]
+        return min((self.full_kbps, *carried))
+
+    def adapt(self) -> None:
+        """Send as much as arrives everywhere."""
+        if (kbps := self._carried()) != self.kbps:
+            self.kbps = kbps
+            self._tell(bitrate_message(kbps))
+
+    def refresh(self, round_trip_s: float) -> bool:
+        """Send a keyframe now; without one, a lost packet stops the picture.
+
+        Controllers ask until they have one. Those that asked before the last one
+        can have arrived need no other: that would only fill the connection.
+        """
+        now = self._loop.time()
+        if now - self._refreshed_at < REFRESH_S + round_trip_s:
+            return False
+        if not self._tell(KEYFRAME_MESSAGE):
+            return False
+        self._refreshed_at = now
+        return True
+
+    def _tell(self, message: bytes) -> bool:
+        return self._video.write(for_level(self.height, message))
+
+
+class SharedVideo:
+    """The camera's video with cards and look, in every size.
+
+    The program decodes the high channel once, from the video buffer on if that
+    runs, and makes each ``Level`` of it that somebody watches. The night picture
+    comes filtered from ffmpeg, which the full size would be too much for.
+    """
+
+    def __init__(self, shared: LiveShared, *, night: bool = False) -> None:
+        """Do nothing until somebody joins a level."""
+        self.shared = shared
+        self.night = night
+        self._loop = asyncio.get_running_loop()
+        sources = shared.sources()
+        self.source = sources.high
+        sizes = list(zip(CHANNELS, HEIGHTS, strict=True))
+        if night and sources.medium:
+            self.source, sizes = sources.medium, sizes[:2]
+        elif night:
+            # From High the processor can only make a smaller one.
+            sizes = [sizes[0], (CHANNELS[2], NIGHT_HIGH_HEIGHT)]
+        # The largest first.
+        self.levels = [Level(self, *size) for size in reversed(sizes)]
+        self._numbers = itertools.count(1)
+        self.from_buffer = False
+        self._process: asyncio.subprocess.Process | None = None
+        self._starting: asyncio.Task[None] | None = None
+        self._closer: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        # Set once the chip is free again.
+        self.closed = asyncio.Event()
+        self.closing = False
+
+    def level_for(self, height: int) -> Level:
+        """Return the smallest that is high enough, if the chip has room for it."""
+        levels = [each for each in self.levels if not each.full] or self.levels
+        return next(
+            (each for each in reversed(levels) if each.height >= height), levels[0]
+        )
+
+    def next_number(self) -> int:
+        """Return a number for somebody who joins."""
+        return next(self._numbers)
+
+    async def left(self, level: Level) -> None:
+        """Hear that nobody watches a level any more; end after the last one."""
+        # Who comes next starts anew, and this one keeps what it knows.
+        new = Level(self, level.channel, level.height)
+        new.full = level.full
+        self.levels[self.levels.index(level)] = new
+        if not level.full:
+            for each in self.levels:  # now there may be room
+                each.full = False
+        if not any(each.viewers for each in self.levels):
+            await self.close()
 
     # ------------------------------------------------------------- program ---
 
-    async def _open(self) -> bool:
-        """Start the program; False if there is nothing for it to do."""
-        try:
-            shared = self._shared
-            tones = shared.encoder.tones or self._night
-            look = shared.look() if tones else NEUTRAL
-            size = self.height * 3 // 4, self.height  # all are portrait 3:4
-            layer = await shared.draw(lambda: self.facts(size), size, ChipLayer)
-            if not (self._night or layer or look.tone_for_chip()):
-                self._discard()
+    async def run(self, *, cards: bool) -> bool:
+        """Start the program, unless it runs; False if it has nothing to do."""
+        if self._starting is None:
+            shared = self.shared
+            look = shared.look() if shared.encoder.tones or self.night else NEUTRAL
+            wanted = self.night or cards or look.tone_for_chip()
+            if self.closing or not wanted:
                 return False
-            self.cards = layer is not None
-            self.kbps = self._carried()
-            if self._night:
-                await self._run(self._night_command(look), layer)
-            else:
-                await self._run_from_buffer(look, layer)
-        except BaseException:
-            self._discard()
-            raise
+            start = self._run_night(look) if self.night else self._run_day(look)
+            self._starting = self._loop.create_task(start)
+        await asyncio.shield(self._starting)
         return True
 
-    def _night_command(self, look: Look) -> list[str]:
-        shared = self._shared
-        return night_command(
+    async def _run_night(self, look: Look) -> None:
+        shared = self.shared
+        command = night_command(
             self.source,
-            height=self.height,
-            kbps=self.kbps,
+            heights=[each.height for each in self.levels],
             gain_db=shared.gain_db(),
             ffmpeg=shared.ffmpeg,
             look=look,
             hasty=shared.hasty,
         )
+        await self._run(command)
 
-    async def _run_from_buffer(self, look: Look, layer: LiveLayer | None) -> None:
-        """Start with what the video buffer has, if it runs.
-
-        It has the high channel. For a smaller one the chip makes that smaller.
-        """
-        shared = self._shared
-        source, smaller = self.source, 0
-        high = shared.sources().high
-        if shared.buffer is not None and (source == high or shared.encoder.scales):
-            self.from_buffer = shared.buffer.flowing
+    async def _run_day(self, look: Look) -> None:
+        """Start with what the video buffer has, if it runs."""
+        shared = self.shared
+        self.from_buffer = shared.buffer is not None and shared.buffer.flowing
         reader: int | None = None
         writer: IO[bytes] | None = None
         if self.from_buffer:
-            if source != high:
-                source, smaller = high, self.height
             reader, end = os.pipe()
             writer = os.fdopen(end, "wb", 0)
         command = chip_command(
-            source,
-            kbps=self.kbps,
+            self.source,
             gain_db=shared.gain_db(),
             ffmpeg=shared.ffmpeg,
             look=look,
-            height=smaller,
             start=reader,
             hasty=shared.hasty,
         )
         try:
-            await self._run(command, layer, () if reader is None else (reader,))
+            await self._run(command, () if reader is None else (reader,))
         except BaseException:
             if writer is not None:
                 writer.close()
@@ -315,23 +451,17 @@ class SharedVideo:
             if reader is not None:
                 os.close(reader)
         if writer is not None and shared.buffer is not None:
-            self._spawn(shared.buffer.pour(writer))
+            self.spawn(shared.buffer.pour(writer))
 
-    async def _run(
-        self, command: list[str], layer: LiveLayer | None, files: tuple[int, ...] = ()
-    ) -> None:
-        self._process = process = await asyncio.create_subprocess_exec(
+    async def _run(self, command: list[str], files: tuple[int, ...] = ()) -> None:
+        self._process = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             pass_fds=files,
         )
-        for _, message in self._watchers.values():
-            self._write(message)
-        if layer is not None and process.stdin is not None:
-            self._spawn(layer.async_feed(process.stdin))
-        self._spawn(self._watch(process))
+        self.spawn(self._watch(self._process))
 
     async def _watch(self, process: asyncio.subprocess.Process) -> None:
         """Tell the live views when the program ends by itself, and why it did."""
@@ -340,7 +470,7 @@ class SharedVideo:
         code = await process.wait()
         if self.closing:
             return
-        shared = self._shared
+        shared = self.shared
         shared.counters.failed += 1
         _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
         shared.note(f"Live view ffmpeg ended ({code}): {reason}")
@@ -354,8 +484,7 @@ class SharedVideo:
             shared.encoder.failed(self)
             shared.note("Encoding failed, going on with the normal picture")
             again = True
-        watchers = [watcher for watcher, _ in self._watchers.values()]
-        self._watchers.clear()
+        watchers = [each for level in self.levels for each in level.disband()]
         await self.close()
         for watcher in watchers:
             watcher.video_ended(again=again)
@@ -371,9 +500,9 @@ class SharedVideo:
 
     async def _close(self, caller: asyncio.Task[Any] | None) -> None:
         try:
-            if self._opening is not None:
+            if self._starting is not None:
                 with contextlib.suppress(OSError, ValueError):
-                    await asyncio.shield(self._opening)
+                    await asyncio.shield(self._starting)
             if self._process is not None:
                 await stop_process(self._process, grace=2)
             tasks = self._tasks - {caller}
@@ -381,106 +510,61 @@ class SharedVideo:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            self._discard()
+            # The next live view starts a new one.
+            if self.shared.video is self:
+                self.shared.video = None
+            self.shared.encoder.release(self)
+            self.closed.set()
 
-    def _discard(self) -> None:
-        """Let the next live view start a new one."""
-        self.closing = True
-        key = self.source, self._night
-        if self._shared.videos.get(key) is self:
-            del self._shared.videos[key]
-        self._shared.encoder.release(self)
-        self.closed.set()
-
-    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         """Run a task of this video; it is cancelled when that ends."""
         task = self._loop.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
-    # -------------------------------------------------------- what it says ---
-
-    def _report(self, report: str) -> None:
-        """Take a report of ``chip.py``."""
-        with contextlib.suppress(ValueError, KeyError, TypeError):
-            told = json.loads(report)
-            if news := told.get("news"):
-                self._live |= news == "live"
-                if joined := self._watchers.get(told["to"]):
-                    joined[0].told(str(news))
-                return
-            if gone := told.get("gone"):
-                self._gone(gone, str(told["why"]))
-                return
-            self.pace.append(told)
-            self.fps = round(told["out"][0] / told["seconds"], 1)
-            if self.missed is not None:
-                self.missed += told["missing"] + told["left_out"]
-            elif self._live:
-                self.missed = 0
-
-    def _gone(self, number: int, why: str) -> None:
-        """Go on without a live view whose ffmpeg ended."""
-        if (joined := self._watchers.get(number)) is None:
-            return
-        self._shared.counters.failed += 1
-        _LOGGER.warning("Live view ffmpeg ended: %s", why)
-        self._shared.note(f"Live view ffmpeg ended: {why}")
-        # It leaves by itself.
-        joined[0].video_ended(again=True)
-
-    # ------------------------------------------------- what it is asked for ---
-
-    def facts(self, size: tuple[int, int] | None = None) -> VideoFacts:
-        """Return what the cards can say about the video now."""
-        watching = [watcher.watching() for watcher, _ in self._watchers.values()]
-        lost = [each.lost for each in watching if each.lost is not None]
-        one = watching[0] if len(watching) == 1 else None
-        fps = NIGHT_FPS if self._night else CHIP_FPS
-        return VideoFacts(
-            fps if self.fps is None else round(self.fps),
-            size,
-            kbps=self.kbps,
-            channel=self._shared.channel(self.source),
-            asked=one.asked if one else None,
-            connection=one.connection if one else None,
-            quality=one.quality if one else None,
-            # The night's filters fill gaps, so nobody knows of any.
-            missing=None if self._night else self.missed,
-            # They all see the same pictures, but each loses its own packets.
-            lost=max(lost) if lost else None,
-            viewers=max(1, len(watching)),
-        )
-
-    def _carried(self) -> int:
-        """Return the bitrate that arrives everywhere."""
-        carried = [watcher.watching().kbps for watcher, _ in self._watchers.values()]
-        return min((self.full_kbps, *carried))
-
-    def adapt(self) -> None:
-        """Send as much as arrives everywhere."""
-        if (kbps := self._carried()) != self.kbps:
-            self.kbps = kbps
-            self._write(bitrate_message(kbps))
-
-    def refresh(self, round_trip_s: float) -> bool:
-        """Send a keyframe now; without one, a lost packet stops the picture.
-
-        Controllers ask until they have one. Those that asked before the last one
-        can have arrived need no other: that would only fill the connection.
-        """
-        now = self._loop.time()
-        if now - self._refreshed_at < REFRESH_S + round_trip_s:
-            return False
-        if not self._write(KEYFRAME_MESSAGE):
-            return False
-        self._refreshed_at = now
-        return True
-
-    def _write(self, message: bytes) -> bool:
-        """Send the program a message; False if it does not run."""
+    @property
+    def pipe(self) -> asyncio.StreamWriter | None:
+        """Where the program takes messages; None if it does not run."""
         pipe = self._process.stdin if self._process else None
-        if pipe is None or pipe.is_closing():
+        return None if pipe is None or pipe.is_closing() else pipe
+
+    def write(self, message: bytes) -> bool:
+        """Send the program a message; False if it does not run."""
+        if (pipe := self.pipe) is None:
             return False
         pipe.write(message)
         return True
+
+    def _report(self, report: str) -> None:
+        """Take a report of ``chip.py``."""
+        with contextlib.suppress(ValueError, KeyError, TypeError, StopIteration):
+            told = json.loads(report)
+            if news := told.get("news"):
+                self._level_of(told["to"]).sent(told["to"], str(news))
+            elif gone := told.get("gone"):
+                self._gone(gone, str(told["why"]), room=told.get("room", True))
+            else:
+                height = told["height"]
+                next(e for e in self.levels if e.height == height).flows(told)
+
+    def _level_of(self, number: int) -> Level:
+        return next(each for each in self.levels if each.find(number))
+
+    def _gone(self, number: int, why: str, *, room: bool) -> None:
+        """Go on without a live view that gets nothing any more."""
+        level = self._level_of(number)
+        watcher = level.find(number)
+        assert watcher is not None  # noqa: S101 - it has that number
+        if room:
+            self.shared.counters.failed += 1
+            _LOGGER.warning("Live view ffmpeg ended: %s", why)
+            self.shared.note(f"Live view ffmpeg ended: {why}")
+        else:
+            # It gets one of those that are made already.
+            for each in self.levels:
+                each.full |= each is level or not each.viewers
+            _LOGGER.info("No room for the %s channel as well: %s", level.channel, why)
+            self.shared.note(f"No room for the {level.channel} channel as well: {why}")
+        # It leaves by itself.
+        watcher.video_ended(again=True)

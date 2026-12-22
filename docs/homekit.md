@@ -53,12 +53,13 @@ Up to three devices can watch a doorbell at the same time. On a fourth one, Appl
 
 On a Raspberry Pi 4, all of them show the same [info cards](#info-cards), [picture settings](#picture-settings) and [night picture](#night-picture), in any quality:
 
-- The video chip makes the picture once for each channel, however many devices watch it. Each further device only costs the sending, about 0.05 of a processor core.
-- The chip makes up to two channels at the same time, for example High at home and Low on a watch. A device that would need a third one shows the camera's own video, without cards.
-- Devices with the same channel share the bitrate. If one of them loses packets, the bitrate goes down for all of them until its connection has recovered.
+- The video chip can make High, Medium and Low at the same time, for example High at home, Medium on the way and Low on a watch. It decodes the Intercom's High channel once and makes every quality of it that somebody is watching.
+- It makes each quality once, however many devices watch it. Each further device only costs the sending, about 0.05 of a processor core.
+- The chip has little memory of its own. If another quality does not fit into it, the device gets one that is already there.
+- Devices with the same quality share the bitrate. If one of them loses packets, the bitrate goes down for all of them until its connection has recovered.
 - The first device can stop watching without interrupting the others.
 
-Without the video chip, on other machines, only one live view at a time gets cards or the night picture. The other devices then show the camera's own video.
+Without the video chip, on other machines, only one live view at a time gets cards or the night picture. The other devices then show the camera's own video. The same goes for a second doorbell while the chip works for the first one.
 
 > **Updating from a version with one live view?** The doorbell stays paired, and everything Apple Home knows about it stays where it was. It only gets two more services. If recording is off in the Home app after the update, turn it on again there.
 
@@ -86,7 +87,7 @@ The Intercom sends a complete picture only about every five seconds, and in betw
 - While HomeKit recording is on, Home Assistant keeps the last seconds of the High channel in memory. The live view starts with the last complete picture from there. That picture can be a few seconds old, so the video runs in fast motion until it is live, for about two seconds at most. The sound begins about a second later, once the connection to the Intercom is up.
 - The video starts with 2 Mbit/s, or 1 Mbit/s when away, so that the first picture gets through quickly. It then doubles every second until the picture is as sharp as it gets. If the iPhone reports that more than 2 % of the packets got lost, the bitrate goes down by at least a fifth. It soon returns to just below what did not get through and is raised only slowly from there, because every lost packet stops the picture for a moment.
 
-A second device with the same channel gets a complete picture of its own right away, so it starts even faster, also at night. For the first device, the night picture and the copied video without cards still wait for the next complete picture. **Download diagnostics** shows under `last_live` whether a live view started this way (`from_buffer`), after how many seconds the first picture was sent and the video was live (`seconds_until`), and the bitrate it has now (`kbps`).
+This goes for every quality, because each of them is made of the High channel. A second device gets a complete picture of its own right away, so it starts even faster, also at night. For the first device, the night picture and the copied video without cards still wait for the next complete picture. **Download diagnostics** shows under `last_live` whether a live view started this way (`from_buffer`), after how many seconds the first picture was sent and the video was live (`seconds_until`), and the bitrate it has now (`kbps`).
 
 ### Recording
 

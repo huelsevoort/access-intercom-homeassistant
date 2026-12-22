@@ -387,20 +387,18 @@ def live_args(
 def chip_command(  # noqa: PLR0913
     source: str,
     *,
-    kbps: int,
     gain_db: float,
     ffmpeg: str = "ffmpeg",
     look: Look = NEUTRAL,
-    height: int = 0,
     start: int | None = None,
     hasty: bool = True,
 ) -> list[str]:
     """Return a video with cards and look made on the Pi's video chip.
 
     ``chip.py`` runs an ffmpeg that gets video and sound from the camera. The
-    cards come on stdin, and so does who watches (``chip_viewer``). It makes
-    larger pictures ``height`` lines high. ``start`` is a pipe with what the
-    video buffer has of ``source``. If it is ``hasty``, ffmpeg does not look at
+    cards come on stdin, and so does who watches (``chip_viewer``), and in which
+    of the ``HEIGHTS``. ``start`` is a pipe with what the video buffer has of
+    ``source``. If it is ``hasty``, ffmpeg does not look at
     the stream until a keyframe comes.
     """
     camera = [
@@ -413,17 +411,14 @@ def chip_command(  # noqa: PLR0913
         *CHIP_OUTPUT,
         *_chip_sound(gain_db),
     ]
-    more = ["--height", str(height)] if height else []
-    if start is not None:
-        more += ["--start", str(start)]
-    return _chip(camera, kbps, look, more)
+    more = ["--start", str(start)] if start is not None else []
+    return _chip(camera, HEIGHTS[::-1], look, more)
 
 
 def night_command(  # noqa: PLR0913
     source: str,
     *,
-    height: int,
-    kbps: int,
+    heights: Sequence[int],
     gain_db: float,
     ffmpeg: str = "ffmpeg",
     look: Look = NEUTRAL,
@@ -432,9 +427,10 @@ def night_command(  # noqa: PLR0913
     """Return a night picture that ``chip.py`` encodes, with cards on it.
 
     The rest is as in ``chip_command``, but ffmpeg makes the picture, with the
-    owner's look, and hands it over finished.
+    owner's look, and hands it over finished: as large as the first of the
+    ``heights``, of which the chip can make the others.
     """
-    size = height * 3 // 4, height  # all channels are portrait 3:4
+    size = heights[0] * 3 // 4, heights[0]  # all channels are portrait 3:4
     filters = f"fps={NIGHT_FPS},scale={size[0]}:{size[1]},{night_look(look, live=True)}"
     camera = [
         *(ffmpeg, *QUIET, *(HASTY_INPUT if hasty else ()), *ONE_BY_ONE),
@@ -442,7 +438,7 @@ def night_command(  # noqa: PLR0913
         *("-map", "0:v:0", "-vf", filters),
         *(*NIGHT_OUTPUT, *_chip_sound(gain_db)),
     ]
-    return _night(camera, size, kbps)
+    return _night(camera, size, heights)
 
 
 def _chip_sound(gain_db: float) -> list[str]:
@@ -487,7 +483,7 @@ def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str
         *("-frames:v", "15", "-pix_fmt", "yuv420p", "-c:v", "libx264"),
         *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
     ]
-    return _chip(camera, CHIP_KBPS, look)
+    return _chip(camera, HEIGHTS[-1:], look, ["--always", str(CHIP_KBPS)])
 
 
 def night_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
@@ -498,25 +494,36 @@ def night_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
         f"testsrc2=size={size[0]}x{size[1]}:rate={NIGHT_FPS}",
         *("-frames:v", "10", *NIGHT_OUTPUT),
     ]
-    return _night(camera, size, NIGHT_MAX_KBPS)
+    return _night(camera, size, size[1:], ["--always", str(NIGHT_MAX_KBPS)])
 
 
 def _chip(
     camera: list[str],
-    kbps: int,
+    heights: Sequence[int],
     look: Look,
     more: Sequence[str] = (),
 ) -> list[str]:
     if tone := look.tone_for_chip():
         more = [*more, "--tone", tone]
-    return _launched("--fps", str(CHIP_FPS), "--kbps", str(kbps), *more, "--", *camera)
-
-
-def _night(camera: list[str], size: tuple[int, int], kbps: int) -> list[str]:
-    raw = "x".join(map(str, size))
     return _launched(
-        *("--fps", str(NIGHT_FPS), "--kbps", str(kbps), "--raw", raw, "--", *camera)
+        *("--fps", str(CHIP_FPS), "--heights", _numbers(heights), *more, "--", *camera)
     )
+
+
+def _night(
+    camera: list[str],
+    size: tuple[int, int],
+    heights: Sequence[int],
+    more: Sequence[str] = (),
+) -> list[str]:
+    return _launched(
+        *("--fps", str(NIGHT_FPS), "--heights", _numbers(heights)),
+        *("--raw", _numbers(size), *more, "--", *camera),
+    )
+
+
+def _numbers(numbers: Sequence[int]) -> str:
+    return "x".join(map(str, numbers))
 
 
 def _launched(*args: str) -> list[str]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -31,7 +32,7 @@ from custom_components.unifi_access_intercom.const import (
 from custom_components.unifi_access_intercom.day_detail import Stage
 from custom_components.unifi_access_intercom.hap import ffmpeg
 from custom_components.unifi_access_intercom.hap import overlay as drawing
-from custom_components.unifi_access_intercom.hap.chip import read_cards, read_dial
+from custom_components.unifi_access_intercom.hap.chip import Messages
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.overlay import (
     Card,
@@ -218,6 +219,23 @@ def test_every_card_is_in_a_band(
             )
 
 
+def _read(data: bytes, height: int) -> Any:
+    """Return what ``chip.py`` is told for a size."""
+    source, target = os.pipe()
+    os.set_blocking(target, False)
+    messages = []
+    with os.fdopen(source, "rb", 0) as pipe:
+        reader = Messages(pipe)
+        for start in range(0, len(data), 1 << 16):
+            os.write(target, data[start : start + (1 << 16)])
+            reader.read()
+        messages += list(reader)
+    os.close(target)
+    ((told, message),) = messages
+    assert told == height
+    return message
+
+
 async def test_chip_gets_the_cards_only_when_they_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -235,7 +253,7 @@ async def test_chip_gets_the_cards_only_when_they_change(
     pipe = Pipe(3)
     async with asyncio.timeout(5):
         await layer.async_feed(pipe)  # type: ignore[arg-type]
-    shown = [read_cards(bytearray(data)) for data in pipe.sent]
+    shown = [_read(data, 1600) for data in pipe.sent]
     assert [len(cards or ()) for cards in shown] == [1, 1, 0]
     assert shown[0]
     [first] = shown[0]
@@ -267,12 +285,11 @@ async def test_the_dial_is_where_the_card_has_it(
         await layer.async_feed(pipe)  # type: ignore[arg-type]
     # The first picture of the video waits for the cards, but not for the dial.
     first, turning, second = pipe.sent
-    dial = read_dial(bytearray(turning))
-    assert dial is not None
+    dial = _read(turning, size[1])
     assert len(dial.turns) == drawing.TURNS
     assert not any(value % 2 for value in dial[:3])
     for data in (first, second):
-        shown = (read_cards(bytearray(data)) or [])[1]
+        shown = _read(data, size[1])[1]
         image = Image.frombytes("RGBA", (shown.width, shown.height), shown.rgba)
         # The corners of the dial are tile, on the card as well.
         for x in (0, dial.size - 1):

@@ -7,11 +7,11 @@ copied. Snapshots are filtered too: they are small and rare.
 Info cards by day (option) need new video as well. The video chip of a
 Raspberry Pi makes it (``chip.py``), where there is one. It also gives the video
 the owner's look (``look.py``), which alone is reason enough to use it, and it
-encodes the night picture. It has room for ``CHIP_VIDEOS``, each for any number
-of live views (``SharedVideo``).
+encodes the night picture, for any number of live views (``SharedVideo``).
 
-Without the chip, only one live view at a time is encoded, and any others are
-copied.
+There is one place, for one doorbell: a second decoder would hang the chip (see
+``chip.Decoder``), and the processor has no time for a second video either.
+Without the chip it is for one live view. All others are copied.
 """
 
 from __future__ import annotations
@@ -24,14 +24,13 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import Final
 
-from . import chip
 from .ffmpeg import (
     chip_probe_command,
     encoder_probe_args,
     night_probe_command,
     stop_process,
 )
-from .look import NEUTRAL, Look
+from .look import Look
 from .redact import redact
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,9 +42,6 @@ READY_S: Final = 5.0
 EARLY_FAILURE_S: Final = 10.0
 # After a failure live views are copied for this long, then tried again.
 PAUSE_S: Final = 600.0
-# So many videos the chip makes at the same time: one of the full size and a
-# smaller one.
-CHIP_VIDEOS: Final = 2
 # Something for the chip to do when it is tried.
 PROBE_LOOK: Final = Look(brightness=10)
 
@@ -89,7 +85,7 @@ class EncoderSlot:
         self._is_dark = is_dark
         self._ffmpeg = ffmpeg
         self._clock = clock
-        self._owners: dict[object, Making] = {}
+        self._owner: object = None
         self._paused_until: float | None = None
         # Whether the Pi's video chip encodes for ffmpeg, and whether it does
         # all the work for info cards; False until the probes say so.
@@ -97,12 +93,8 @@ class EncoderSlot:
         self.chip = False
         # Whether it does so for the night picture, except for the filters.
         self.chip_night = False
-        # Whether its picture processor works, which makes pictures smaller. And
-        # whether that also gives the video a look, as the owner wants it.
-        self.scales = False
+        # And whether it also gives the video a look, as the owner wants it.
         self.tones = False
-        # How many videos it makes at once: one for each picture processor.
-        self._room = CHIP_VIDEOS
         self._probed = asyncio.Event()
         self._probed.set()  # unless a probe runs
         self.views = 0
@@ -111,7 +103,7 @@ class EncoderSlot:
     @property
     def active(self) -> bool:
         """Whether a live view is being filtered."""
-        return bool(self._owners)
+        return self._owner is not None
 
     @property
     def dark(self) -> bool:
@@ -135,21 +127,15 @@ class EncoderSlot:
                 probe = night_probe_command(self._ffmpeg)
                 self.chip_night = await self._succeeds(probe)
             if self._look or self._always:
-                self.scales = await self._chip_does(PROBE_LOOK)
-            self.tones = self._look and self.scales
-            self.chip = self.scales or (self._always and await self._chip_does(NEUTRAL))
-            if self.chip:
-                toners = await asyncio.to_thread(chip.toners)
-                self._room = max(1, min(CHIP_VIDEOS, len(toners)))
+                probe = chip_probe_command(self._ffmpeg, PROBE_LOOK)
+                self.chip = await self._succeeds(probe)
+            self.tones = self._look and self.chip
         finally:
             self._probed.set()
         _LOGGER.debug(
             "Video chip: encodes %s, night picture %s, cards %s, look %s",
             *(self.hardware, self.chip_night, self.chip, self.tones),
         )
-
-    async def _chip_does(self, look: Look) -> bool:
-        return await self._succeeds(chip_probe_command(self._ffmpeg, look))
 
     async def _succeeds(self, command: list[str]) -> bool:
         return await self._run(*command) is not None
@@ -192,28 +178,25 @@ class EncoderSlot:
 
     def claim(self, owner: object) -> Making:
         """Say how a new video is made: by the camera if there is no room."""
-        if self.paused:
+        # While the chip is tried, nothing else may use it.
+        if self.active or self.paused or not self._probed.is_set():
             return Making.COPY
         if self.dark:
             making = Making.CHIP_NIGHT if self.chip_night else Making.NIGHT
-        elif self._always and self._probed.is_set():
+        elif self._always:
             making = Making.CHIP if self.chip else Making.CARDS
-        elif self.tones and self._probed.is_set():
+        elif self.tones:
             making = Making.CHIP
         else:
             return Making.COPY
-        # The processor has room for one, and for nothing next to it.
-        room = self._room if making.on_chip else 1
-        full = len(self._owners) >= room
-        if full or not all(other.on_chip for other in self._owners.values()):
-            return Making.COPY
-        self._owners[owner] = making
+        self._owner = owner
         self.views += 1
         return making
 
     def release(self, owner: object) -> None:
         """Free it again; ignored for a video that does not have it."""
-        self._owners.pop(owner, None)
+        if self._owner is owner:
+            self._owner = None
 
     def failed(self, owner: object) -> None:
         """Copy live views for a while after the filter failed."""

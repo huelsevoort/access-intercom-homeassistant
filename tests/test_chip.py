@@ -28,6 +28,7 @@ from custom_components.unifi_access_intercom.hap.look import Look
 
 from .fake_chip import FakeKernel
 
+NOTHING = Path(os.devnull).open("rb")  # noqa: SIM115
 SIZE = (96, 128)
 FRAMES = 24
 
@@ -88,15 +89,19 @@ def run(
             "sys.stdin.buffer", f"open({str(tmp_path / 'out')!r}, 'wb')"
         )
         python = (sys.executable, "-I", "-c")
-        watches = chip.join_message(chip.Join(1, [*python, target], []))
+        height = int(more[more.index("--heights") + 1]) if "--heights" in more else 128
+        join = chip.Join(1, height, 6000, [*python, target], [])
+        watches = chip.join_message(join)
         cards, feed = os.pipe()
         ends.append(feed)
-        threading.Thread(target=os.write, args=(feed, watches + message)).start()
+        if message:
+            watches += chip.for_level(height, message)
+        threading.Thread(target=os.write, args=(feed, watches)).start()
         with os.fdopen(cards, "rb") as stdin:
             monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": stdin}))
             code = chip.main(
                 [
-                    *("--fps", "30", "--kbps", "6000", *more),
+                    *("--fps", "30", "--heights", str(height), *more),
                     *("--", *python, source),
                 ]
             )
@@ -138,27 +143,20 @@ def test_cards_get_into_the_video(run: Any, kernel: FakeKernel) -> None:
     }
 
 
-def test_keyframes_are_asked_for_between_cards(
-    run: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    asked: list[int] = []
-    monkeypatch.setattr(chip.Chip, "refresh", lambda _self: asked.append(1))
-    message = chip.KEYFRAME_MESSAGE + chip.cards_message([bitmap()])
-    code, out = run(video(), message + chip.KEYFRAME_MESSAGE)
-    assert code == 0
-    assert asked == [1, 1]
-    assert abs(int(frames(out)[-1][1][80, 40]) - 16) < 4
-
-
 def test_a_keyframe_on_request(kernel: FakeKernel) -> None:
-    encoder = make_chip()
-    encoder.refresh()  # the first picture is one anyway
-    assert kernel.encoder.controls == {}
-    encoder.made = 1
-    encoder.refresh()
-    assert kernel.encoder.controls == {chip.FORCE_KEYFRAME: 1}
+    relay = making()
+    level = relay._levels[128]
+    level.told(chip.Refresh())  # nothing is made yet
+    relay._decode(pictures_of(video())[0])
+    step(relay, kernel)
+    level.told(chip.Refresh())  # the first picture is one anyway
+    assert chip.FORCE_KEYFRAME not in kernel.encoder.controls
+    while not step(relay, kernel)[128]:
+        pass
+    level.told(chip.Refresh())
+    assert kernel.encoder.controls[chip.FORCE_KEYFRAME] == 1
     kernel.broken = chip.SET_CONTROL  # a driver that does not know it
-    encoder.refresh()
+    level.told(chip.Refresh())
 
 
 def test_lines_are_as_long_as_the_encoder_wants(run: Any) -> None:
@@ -200,7 +198,8 @@ def test_finished_pictures_only_get_cards(
     height = 128
     grey = bytes([90]) * (width * height) + bytes([128]) * (width * height // 2)
     message = chip.cards_message([bitmap(at=(0, 64))])
-    code, out = run(grey * FRAMES, message, "--raw", f"{width}x{height}")
+    size = f"{width}x{height}"
+    code, out = run(grey * FRAMES, message, "--raw", size, "--heights", "128")
     assert code == 0
     pictures = frames(out)
     # Nobody says when they were taken, only that they are 30 a second.
@@ -209,21 +208,23 @@ def test_finished_pictures_only_get_cards(
     assert last.shape == (height * 3 // 2, width)
     assert abs(int(last[20, width - 1]) - 90) < 4
     assert abs(int(last[80, 20]) - 16) < 4
-    assert not kernel.decoder.controls
+    assert "decoder" not in kernel.opened
 
 
-def test_a_finished_picture_is_left_out_if_the_encoder_does_not_keep_up(
-    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+def test_a_finished_picture_is_left_out_if_the_chip_does_not_keep_up(
+    kernel: FakeKernel,
 ) -> None:
-    monkeypatch.setattr(kernel.encoder, "work", lambda: None)
-    size = chip.Shape(96, 128, 128)
-    unit = chip.Finished("/dev/encoder", fps=15, kbps=1000, size=size)
+    kernel.silent = True
+    source = chip.Filtered(chip.Shape(96, 128, 128))
+    relay = making(source=source)
     reader = chip.RawReader(96, 128, 15)
-    for _ in range(chip.TONED_BUFFERS + 2):
+    for _ in range(4 * chip.TONED_BUFFERS):
         for coded in reader.feed(len(reader.room)):
-            unit.decode(coded)
-    assert unit.busy
-    assert unit.left_out == 2
+            relay._decode(coded)
+            step(relay, kernel)
+    assert relay._waiting() == chip.TONED_BUFFERS
+    # As many wait before the picture processor.
+    assert source.left_out == 2 * chip.TONED_BUFFERS
 
 
 def tone(**values: int) -> str:
@@ -280,22 +281,6 @@ def test_a_tone_that_cannot_be_had_is_a_failure(
     assert reason in capfd.readouterr().err
 
 
-def test_without_a_picture_processor(
-    run: Any,
-    capfd: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert chip.can_tone()
-    find = chip.find_devices
-    monkeypatch.setattr(
-        chip, "find_devices", lambda name: find(name)[: name != chip.TONER_IN]
-    )
-    assert chip.present()
-    assert not chip.can_tone()
-    assert run(video(), b"", "--tone", tone(brightness=20))[0] == 1
-    assert "ChipError: no picture processor" in capfd.readouterr().err
-
-
 def test_no_video_is_a_failure(run: Any, capfd: pytest.CaptureFixture[str]) -> None:
     assert run(b"")[0] == chip.NO_CAMERA
     assert "no video came" in capfd.readouterr().err
@@ -308,9 +293,72 @@ def test_a_silent_chip_ends_the_program(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     kernel.silent = True
+    assert run(video())[0] == 1
+    assert "no video came out" in capfd.readouterr().err
+    kernel.opened.clear()
     monkeypatch.setattr(chip, "STALL_S", 0.1)
     assert run(video())[0] == 1
     assert "does not answer" in capfd.readouterr().err
+
+
+def test_an_encoder_or_a_picture_processor_that_is_silent(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel.silent = True
+    monkeypatch.setattr(chip, "STALL_S", 0)
+    relay = making(source=chip.Filtered(chip.Shape(96, 128, 128)))
+    for coded in chip.RawReader(96, 128, 15).feed(96 * 128 * 3 // 2):
+        relay._decode(coded)
+    work(relay, kernel)
+    with pytest.raises(chip.ChipError, match="does not answer"):
+        work(relay, kernel)
+    monkeypatch.setattr(kernel, "tone", lambda _processor: None)
+    (toner,) = relay._toners.values()
+    toner.put(chip.Picture(0, 40))
+    with pytest.raises(chip.ChipError, match="picture processor does not answer"):
+        toner.close(0)
+
+
+def test_a_size_ends_only_after_what_is_inside(kernel: FakeKernel) -> None:
+    relay = making((128, 64), source=chip.Filtered(chip.Shape(96, 128, 128)))
+    (toner,) = relay._toners.values()
+    toner.put(chip.Picture(3, 40))
+    relay._levels[128].stop()
+    toner.close(0)
+    # Nobody needs a picture now, so it comes back at once.
+    toner.put(chip.Picture(4, 80))
+    assert toner.used() == [3, 4]
+
+
+def test_only_one_of_these_programs_runs(
+    run: Any,
+    kernel: FakeKernel,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel.locked = True
+    monkeypatch.setattr(chip, "LOCK_S", 0.1)
+    assert run(video())[0] == 1
+    assert "already makes another video" in capfd.readouterr().err
+    assert not kernel.opened
+    # The one before it is just ending.
+    monkeypatch.setattr(chip, "LOCK_S", 10)
+    threading.Timer(0.2, lambda: setattr(kernel, "locked", False)).start()
+    assert run(video())[0] == 0
+
+
+def test_the_chip_is_left_alone_if_it_has_no_memory_left(
+    run: Any, kernel: FakeKernel, capfd: pytest.CaptureFixture[str]
+) -> None:
+    kernel.free = b"reloc=9M\n"
+    assert run(video())[0] == 1
+    assert "has only 9 MB left, of 26 needed" in capfd.readouterr().err
+    assert not kernel.opened
+    # An answer that says nothing is no reason to show nothing.
+    kernel.free = b"error=1"
+    assert chip.free_mb() is None
+    kernel.free = b""
+    assert chip.free_mb() is None
 
 
 def test_a_pause_of_the_camera_is_no_failure(
@@ -319,11 +367,6 @@ def test_a_pause_of_the_camera_is_no_failure(
     monkeypatch.setattr(chip, "STALL_S", 0.1)
     flv = video()
     camera_out, camera_in = os.pipe()
-    cards_out, cards_in = os.pipe()
-    unit = make_chip()
-    audience = MagicMock()
-    # The chip keeps one picture until it gets the next.
-    monkeypatch.setattr(chip.Chip, "busy", True)
 
     def camera() -> None:
         os.write(camera_in, flv[: len(flv) // 2])
@@ -333,11 +376,17 @@ def test_a_pause_of_the_camera_is_no_failure(
 
     feeder = threading.Thread(target=camera)
     feeder.start()
-    with os.fdopen(camera_out, "rb") as source, os.fdopen(cards_out, "rb") as cards:
-        chip.Relay(unit, audience, source, chip.Messages(cards)).run()
+    with os.fdopen(camera_out, "rb") as source:
+        relay = making(camera=source)
+        # The chip keeps one picture until it gets the next.
+        monkeypatch.setattr(
+            chip.Encoder, "inside", property(lambda self: self.taken - self._made + 1)
+        )
+        shown = MagicMock()
+        monkeypatch.setattr(relay._levels[128].audience, "show", shown)
+        relay.run()
     feeder.join()
-    assert audience.show.call_count == FRAMES
-    os.close(cards_in)
+    assert shown.call_count == FRAMES
 
 
 def test_without_a_chip(
@@ -356,7 +405,7 @@ def test_without_a_chip(
     ]
     assert not chip.present()
     monkeypatch.setattr(chip, "find_devices", lambda _name: [])
-    assert chip.main(["--fps", "30", "--kbps", "1", "--", "a"]) == 1
+    assert chip.main(["--fps", "30", "--heights", "128", "--", "a"]) == 1
     assert "no video chip" in capfd.readouterr().err
 
 
@@ -377,7 +426,7 @@ def watcher(number: int, *targets: Path) -> chip.Join:
     video_, *sound = [
         [sys.executable, "-I", "-c", WRITE, str(target)] for target in targets
     ]
-    return chip.Join(number, video_, sound[0] if sound else [])
+    return chip.Join(number, 128, 6000, video_, sound[0] if sound else [])
 
 
 def coded_pictures(flv: bytes) -> list[chip.Coded]:
@@ -426,13 +475,13 @@ def test_who_leaves_or_fails_costs_nobody_else_the_video(
 ) -> None:
     audience = chip.Audience()
     pictures = coded_pictures(video())
-    audience.join(chip.Join(1, ["/nonexistent/ffmpeg"], []))
+    audience.join(chip.Join(1, 128, 1, ["/nonexistent/ffmpeg"], []))
     audience.join(watcher(2, tmp_path / "leaves"))
     audience.join(watcher(3, tmp_path / "stays"))
     # These two take nothing: the one is stuck, the other ends at once.
     sleeps = [sys.executable, "-I", "-c", "import time; time.sleep(60)"]
-    audience.join(chip.Join(4, sleeps, []))
-    audience.join(chip.Join(5, sleeps, [sys.executable, "-I", "-c", ""]))
+    audience.join(chip.Join(4, 128, 1, sleeps, []))
+    audience.join(chip.Join(5, 128, 1, sleeps, [sys.executable, "-I", "-c", ""]))
     programs = [p for v in audience._viewers.values() for p in v._programs]
     programs[-1].wait()
     audience.hear(b"sound")
@@ -456,31 +505,137 @@ def test_who_leaves_or_fails_costs_nobody_else_the_video(
     assert 2 not in gone
 
 
-def test_watching_starts_and_ends_while_the_video_runs(
-    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    asked: list[int] = []
-    monkeypatch.setattr(chip.Chip, "refresh", lambda _self: asked.append(1))
-    source, target = os.pipe()
-    audience = MagicMock()
-    early, late = chip.Join(1, ["a"], ["b"]), chip.Join(2, ["c"], [])
-    os.write(target, chip.bitrate_message(500) + chip.join_message(early))
-    with os.fdopen(source, "rb", 0) as cards:
-        messages = chip.Messages(cards)
-        messages.read()
-        # Those that are there from the start come first.
-        assert list(messages.joins()) == [early]
-        relay = chip.Relay(make_chip(), audience, cards, messages)
-        assert not asked
-        text = chip.join_message(late) + chip.leave_message(1)
-        monkeypatch.setattr(chip, "PIPE_SIZE", 7)
-        os.write(target, text)
-        os.close(target)
-        while relay._told():
+def written(name: Path) -> None:
+    """Wait until somebody has everything: who leaves is stopped at once."""
+    for _ in range(200):
+        with contextlib.suppress(av.FFmpegError):
+            if len(frames(name.read_bytes())) >= 12:
+                return
+        time.sleep(0.05)
+
+
+class Program:
+    """The program with a pipe for messages, one step after the other."""
+
+    def __init__(self, kernel: FakeKernel, *heights: int) -> None:
+        said, self.says = os.pipe()
+        self.source = os.fdopen(said, "rb", 0)
+        self.kernel = kernel
+        self.messages = chip.Messages(self.source)
+        self.relay = making(heights, messages=self.messages, always=False)
+        self.coded = pictures_of(video())
+
+    def tell(self, *what: bytes) -> None:
+        os.write(self.says, b"".join(what))
+        while self.messages._data or not self.relay._told():
             pass
-    audience.join.assert_called_once_with(late)
-    audience.leave.assert_called_once_with(1)
-    assert asked == [1]
+
+    def feed(self, first: int, last: int) -> None:
+        for picture in self.coded[first:last]:
+            self.relay._decode(picture)
+            for _ in range(3):
+                work(self.relay, self.kernel)
+                for level in self.relay._levels.values():
+                    level.send(float("inf"), live=True)
+
+    def end(self) -> None:
+        for level in self.relay._levels.values():
+            level.audience.end()
+        os.close(self.says)
+        self.source.close()
+
+
+def test_somebody_who_goes_before_the_first_picture(
+    kernel: FakeKernel, tmp_path: Path
+) -> None:
+    program = Program(kernel, 128)
+    program.tell(chip.join_message(watcher(9, tmp_path / "out")))
+    program.tell(chip.leave_message(9))
+    program.feed(0, 3)
+    assert "encoder" not in kernel.opened
+    program.end()
+
+
+def test_every_size_is_made_while_somebody_watches(
+    kernel: FakeKernel, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """One decoder for all: the chip has no memory for a second one."""
+    program = Program(kernel, 128, 64, 32)
+    names = [tmp_path / name for name in ("one", "two", "small", "middle")]
+    one, two, small, middle = (watcher(i + 1, n) for i, n in enumerate(names))
+    small, middle = small._replace(height=32, kbps=500), middle._replace(height=64)
+    program.tell(chip.join_message(one))
+    program.feed(0, 6)
+    program.tell(
+        chip.for_level(128, chip.dial_message(64, 0, _turns())),
+        chip.for_level(128, chip.cards_message([bitmap()])),
+        chip.join_message(two),
+        chip.for_level(32, chip.cards_message([bitmap(at=(0, 0))])),
+        chip.join_message(small),
+        chip.for_level(32, chip.bitrate_message(700)),
+    )
+    program.feed(6, 12)
+    written(names[0])
+    program.tell(chip.join_message(middle), chip.leave_message(1))
+    program.feed(12, 18)
+    written(names[1])
+    encoders = kernel.opened["encoder"]
+    rates = [each.controls[chip.BITRATE] for each in encoders]
+    assert rates == [6_000_000, 700_000, 6_000_000]
+    # The last one who watches a size takes it along.
+    program.tell(chip.leave_message(2), chip.leave_message(3))
+    gone = [each.fd not in kernel.devices for each in encoders]
+    assert gone == [True, True, False]
+    program.feed(18, 22)
+    program.tell(chip.join_message(small._replace(number=5)))
+    program.feed(22, 24)
+    program.end()
+    assert len(kernel.opened["decoder"]) == 1
+    shown = [frames(name.read_bytes()) for name in names]
+    assert [len(each) for each in shown[:2]] == [12, 12]
+    assert {p.shape for _, p in shown[2]} == {(48, 24)}
+    assert {p.shape for _, p in shown[3]} == {(96, 48)}
+    assert len(shown[3]) == 12
+    # Each size has its own cards.
+    assert int(shown[0][-1][1][80, 40]) < 20
+    assert int(shown[3][-1][1][40, 20]) > 190
+    assert not [line for line in news(capfd) if "gone" in line]
+
+
+def test_a_size_there_is_no_room_for_costs_nobody_else_the_video(
+    kernel: FakeKernel, capfd: pytest.CaptureFixture[str]
+) -> None:
+    relay = making((128, 64))
+    coded = pictures_of(video())
+    relay._decode(coded[0])
+    step(relay, kernel)
+    kernel.odd = 16
+    relay._levels[64].audience._viewers[7] = MagicMock()
+    relay._arrange()
+    (told,) = news(capfd)
+    assert (told["gone"], told["room"]) == (7, False)
+    assert "does not take" in told["why"]
+    # The picture processor goes on as well, once it is wanted again.
+    kernel.odd = 0
+    kernel.free = b"reloc=5M"
+    relay._levels[64].audience._viewers[8] = MagicMock()
+    relay._arrange()
+    (told,) = news(capfd)
+    assert (told["gone"], told["room"]) == (8, False)
+    assert "has only 5 MB left" in told["why"]
+    kernel.free = b"reloc=50M"
+    relay._levels[64].audience._viewers[8] = MagicMock()
+    relay._arrange()
+    kernel.broken = chip.SET_RATE
+    relay._levels[64].audience._viewers.clear()
+    relay._arrange()
+    relay._levels[64].audience._viewers[9] = MagicMock()
+    relay._arrange()
+    kernel.broken = None
+    assert [line["gone"] for line in news(capfd)] == [9]
+    relay._decode(coded[1])
+    came = [step(relay, kernel) for _ in range(4)]
+    assert [ms for each in came for ms in each[128]] == [400, 440]
 
 
 def test_the_sound_takes_its_own_way(
@@ -508,7 +663,8 @@ def test_the_sound_takes_its_own_way(
             str(tmp_path / "in.flv"),
         ]
         # Without anybody who watches: that is how the chip is tried.
-        assert chip.main(["--fps", "30", "--kbps", "6000", "--", *camera]) == 0
+        options = ("--fps", "30", "--heights", "128", "--always", "6000")
+        assert chip.main([*options, "--", *camera]) == 0
     assert b"".join(heard) == b"samples"
 
 
@@ -597,7 +753,7 @@ def test_a_camera_that_shows_something_else_takes_over_at_a_keyframe(
     assert splice.done
 
 
-@pytest.mark.parametrize("height", [0, 64])
+@pytest.mark.parametrize("height", [128, 64])
 def test_a_view_starts_with_the_buffer(
     run: Any,
     capfd: pytest.CaptureFixture[str],
@@ -617,8 +773,11 @@ def test_a_view_starts_with_the_buffer(
     code, out = run(
         video(),
         chip.bitrate_message(4000),
-        *("--start", str(source), "--height", str(height)),
+        *("--start", str(source), "--heights", str(height)),
     )
+    # Nobody reads the buffer any more.
+    with pytest.raises(BrokenPipeError):
+        os.write(target, b"more")
     os.close(target)
     assert code == 0
     pictures = frames(out)
@@ -626,13 +785,11 @@ def test_a_view_starts_with_the_buffer(
     times = [ms for ms, _ in pictures]
     assert times[0] == 0
     assert times == sorted(set(times))
-    size = (64, 48) if height else SIZE[::-1]
+    size = (height, height * 3 // 4)
     for _, shown in pictures:
         assert shown.shape == (size[0] * 3 // 2, size[1])
         assert np.abs(shown[: size[0], :32].astype(int) - 200).max() < 4
     assert '"live"' in capfd.readouterr().err
-    with pytest.raises(OSError, match="Bad file"):
-        os.fstat(source)
 
 
 def test_a_buffer_that_ends_leaves_the_rest_to_the_camera(
@@ -661,8 +818,47 @@ def test_says_so_if_the_camera_never_came(run: Any) -> None:
 # ------------------------------------------------------------------- chip ---
 
 
-def make_chip() -> chip.Chip:
-    return chip.Chip("/dev/decoder", "/dev/encoder", fps=30, kbps=6000)
+def making(
+    heights: Sequence[int] = (128,),
+    *,
+    source: chip.Source | None = None,
+    camera: Any = None,
+    messages: chip.Messages | None = None,
+    always: bool = True,
+    catch_up: bool = False,
+) -> chip.Relay:
+    """Everything but the program around it."""
+    places = [(0, 0), (1, 0), (1, 1)]
+    levels = [
+        chip.Level(height, place, fast=False)
+        for height, place in zip(heights, places, strict=False)
+    ]
+    levels[0].audience.always = always
+    levels[0].kbps = 6000
+    relay = chip.Relay(
+        source or chip.Decoder("/dev/fake-decoder", catch_up=catch_up),
+        levels,
+        camera or NOTHING,
+        messages or chip.Messages(NOTHING),
+        fps=30,
+    )
+    relay._arrange()
+    return relay
+
+
+def work(relay: chip.Relay, kernel: FakeKernel) -> None:
+    ready = {fd: got for fd, d in kernel.devices.items() if (got := d.ready())}
+    relay._work(ready)
+
+
+def step(relay: chip.Relay, kernel: FakeKernel) -> dict[int, list[int]]:
+    """Let every part of the chip do one thing; return the times that came out."""
+    work(relay, kernel)
+    out = {}
+    for level in relay._levels.values():
+        out[level.height] = [ms for _, ms, _ in level.held]
+        level.held.clear()
+    return out
 
 
 def pictures_of(flv: bytes) -> list[chip.Coded]:
@@ -726,24 +922,24 @@ def test_pictures_have_the_time_to_show_them() -> None:
 
 
 def test_starts_with_a_keyframe(kernel: FakeKernel) -> None:
-    unit = make_chip()
+    unit = chip.Decoder("/dev/fake-decoder")
     coded = pictures_of(video())
     assert [i for i, c in enumerate(coded) if c.key] == [0, 12]
     for picture in coded[1:12]:
         unit.decode(picture)
-    assert not unit.busy
+    assert unit.taken == 0
     unit.decode(coded[12])
-    assert unit.busy
+    assert unit.taken == 1
 
 
 def test_limits(kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch) -> None:
     coded = pictures_of(video())
     kernel.silent = True
     monkeypatch.setattr(chip, "MAX_WAITING", 3)
-    unit = make_chip()
+    unit = chip.Decoder("/dev/fake-decoder")
     with pytest.raises(chip.ChipError, match="does not keep up"):
         deque(map(unit.decode, coded), maxlen=0)
-    unit = make_chip()
+    unit = chip.Decoder("/dev/fake-decoder")
     huge = chip.Coded(0, key=True, data=bytes(chip.CODED_SIZE + 1))
     with pytest.raises(chip.ChipError, match="too large"):
         unit.decode(huge)
@@ -753,12 +949,13 @@ def test_a_video_that_is_behind_catches_up(
     kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     coded = pictures_of(video())
-    unit = chip.Chip("/dev/decoder", "/dev/encoder", fps=30, kbps=1, catch_up=True)
+    relay = making(catch_up=True)
+    unit: Any = relay._source
     now = [0.0]
     monkeypatch.setattr(chip, "BEHIND", 8)
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     # The chip is busy, so they pile up.
-    monkeypatch.setattr(unit, "_put", lambda _coded: False)
+    unit._put = lambda _coded: False
     for picture in coded[: chip.BEHIND - 1]:
         unit.decode(picture)
     assert not unit.behind
@@ -769,27 +966,26 @@ def test_a_video_that_is_behind_catches_up(
     assert [c.ms for c in unit._waiting] == [coded[12].ms]
     for picture in coded[13:]:
         unit.decode(picture)
-    monkeypatch.undo()
-    kernel.install(monkeypatch)
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    del unit._put
     unit._feed()
     came = []
     for _ in range(60):
-        came += [c.ms for c in _work(unit, kernel)]
+        came += step(relay, kernel)[128]
         now[0] += chip.FAST_GAP_S / 2
     # First every other one, since they come out twice as fast as that. The
     # last ones are all shown.
     assert came[:3] == [coded[i].ms for i in (12, 14, 16)]
     assert came[-2:] == [coded[i].ms for i in (22, 23)]
     assert not unit.behind
-    assert not unit.busy
+    assert unit.done == unit.taken
 
 
 @pytest.mark.parametrize("catch_up", [True, False])
 def test_pictures_the_chip_took_in_at_once_count_as_well(
     kernel: FakeKernel, *, catch_up: bool
 ) -> None:
-    unit = chip.Chip("/dev/decoder", "/dev/encoder", fps=30, kbps=1, catch_up=catch_up)
+    relay = making(catch_up=catch_up)
+    unit: Any = relay._source
     coded = pictures_of(video())
     for picture in coded[: chip.BEHIND - 1]:
         unit.decode(picture)
@@ -800,49 +996,39 @@ def test_pictures_the_chip_took_in_at_once_count_as_well(
     assert unit.behind is catch_up
     came = []
     for _ in range(60):
-        came += _work(unit, kernel)
+        came += step(relay, kernel)[128]
     assert (len(came) < chip.BEHIND) is catch_up
     assert not unit.behind
 
 
 def test_the_bitrate_changes_while_it_runs(kernel: FakeKernel) -> None:
-    unit = make_chip()
-    unit.set_bitrate(1000)  # before anything is set up
-    assert kernel.encoder.controls == {}
-    unit.decode(pictures_of(video())[0])
-    _work(unit, kernel)
+    relay = making()
+    level = relay._levels[128]
+    level.told(chip.Bitrate(1000))  # before anything is set up
+    relay._decode(pictures_of(video())[0])
+    step(relay, kernel)
     assert kernel.encoder.controls[chip.BITRATE] == 1_000_000
-    unit.set_bitrate(2500)
+    level.told(chip.Bitrate(2500))
     assert kernel.encoder.controls[chip.BITRATE] == 2_500_000
     kernel.broken = chip.SET_CONTROL  # a driver that does not take it
-    unit.set_bitrate(3000)
-
-
-def _work(unit: chip.Chip, kernel: FakeKernel) -> list[chip.Coded]:
-    devices = (kernel.decoder, kernel.encoder)
-    ready = {d.fd: d.ready() for d in devices if d.ready()}
-    return [c._replace(data=bytes(c.data)) for c in unit.work(ready)]
+    level.told(chip.Bitrate(3000))
 
 
 def test_broken_pictures_are_left_out(kernel: FakeKernel) -> None:
-    unit = make_chip()
+    relay = making()
     coded = pictures_of(video())
     kernel.flags.append(chip.BROKEN)
-    unit.decode(coded[0])
-    assert not _work(unit, kernel)  # now it knows the size
-    assert unit.busy
-    assert not _work(unit, kernel)
-    assert not unit.busy
-    unit.decode(coded[1])
-    assert not _work(unit, kernel)
-    assert unit.busy
-    assert [c.ms for c in _work(unit, kernel)] == [440]
+    relay._decode(coded[0])
+    relay._decode(coded[1])
+    came = [step(relay, kernel)[128] for _ in range(5)]
+    assert [ms for each in came for ms in each] == [440]
+    assert relay._source.left_out == 1
 
 
 def test_an_error_of_the_chip_ends_it(kernel: FakeKernel) -> None:
-    unit = make_chip()
+    relay = making()
     with pytest.raises(chip.ChipError, match="reports an error"):
-        list(unit.work({kernel.encoder.fd: select.POLLERR}))
+        relay._work({kernel.decoder.fd: select.POLLERR})
 
 
 def test_the_reader_takes_blocks_of_any_size(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -887,24 +1073,24 @@ def test_the_writer_waits_for_a_keyframe() -> None:
 
 
 def test_another_size_ends_it(kernel: FakeKernel) -> None:
-    unit = make_chip()
-    unit.decode(pictures_of(video())[0])
-    _work(unit, kernel)
+    relay = making()
+    relay._decode(pictures_of(video())[0])
+    step(relay, kernel)
     kernel.decoder.events.append(3)  # some other event is ignored
-    _work(unit, kernel)
+    step(relay, kernel)
     kernel.decoder.events.append(chip.SOURCE_CHANGE)
     with pytest.raises(chip.ChipError, match="changed the size"):
-        _work(unit, kernel)
+        step(relay, kernel)
 
 
 def test_an_encoder_that_wants_other_lines(
     kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    unit = make_chip()
+    relay = making()
     monkeypatch.setattr(chip, "LINE_ALIGN", 32)
-    unit.decode(pictures_of(video((90, 128)))[0])
+    relay._decode(pictures_of(video((90, 128)))[0])
     with pytest.raises(chip.ChipError, match="does not encode 90x128"):
-        _work(unit, kernel)
+        step(relay, kernel)
 
 
 def test_structures_match_the_kernel() -> None:
@@ -940,23 +1126,36 @@ def test_structures_match_the_kernel() -> None:
 # ------------------------------------------------------------------ cards ---
 
 
-def test_a_bitrate_may_come_in_pieces(
-    run: Any, monkeypatch: pytest.MonkeyPatch, kernel: FakeKernel
+def test_messages_for_a_size_may_come_in_pieces(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(chip, "PIPE_SIZE", 3)
-    monkeypatch.setattr(chip.FlvReader, "room", property(lambda _self: memoryview(b"")))
-    got: list[int] = []
-    monkeypatch.setattr(chip.Chip, "set_bitrate", lambda _self, kbps: got.append(kbps))
-    source, target = os.pipe()
-    message = chip.bitrate_message(70_000) + chip.cards_message([])
-    os.write(target, message + chip.bitrate_message(500))
-    os.close(target)
-    with os.fdopen(source, "rb", 0) as cards:
+    said, says = os.pipe()
+    parts = [
+        chip.for_level(1600, chip.bitrate_message(70_000)),
+        chip.for_level(480, chip.cards_message([])),
+        chip.leave_message(3),
+        chip.for_level(480, chip.bitrate_message(500)),
+        chip.for_level(1600, chip.KEYFRAME_MESSAGE),
+        chip.join_message(chip.Join(4, 480, 540, ["a"], [])),
+        chip.for_level(480, chip.cards_message([bitmap()])),
+    ]
+    os.write(says, b"".join(parts))
+    os.close(says)
+    with os.fdopen(said, "rb", 0) as cards:
         messages = chip.Messages(cards)
-        relay = chip.Relay(make_chip(), chip.Audience(), cards, messages)
-        while relay._told():
+        while messages.read():
             pass
-    assert got == [70_000, 500]
+    assert list(messages) == [
+        (1600, chip.Bitrate(70_000)),
+        (480, []),
+        (0, chip.Leave(3)),
+        (480, chip.Bitrate(500)),
+        (1600, chip.Refresh()),
+        (0, chip.Join(4, 480, 540, ["a"], [])),
+        (480, [bitmap()]),
+    ]
+    assert not list(messages)
 
 
 def test_messages_may_come_in_pieces() -> None:
@@ -1037,9 +1236,7 @@ def test_counts_what_the_camera_did_not_send(monkeypatch: pytest.MonkeyPatch) ->
     taken = [i * 33 + i % 3 for i in range(60)]
     for ms in (*taken[:30], *taken[31:40], *taken[43:]):
         pace.came(ms)
-    first, second = (
-        json.loads((pace.report(7) or "").removeprefix(chip.PACE)) for _ in range(2)
-    )
+    first, second = (pace.report(7) or {} for _ in range(2))
     assert (first["missing"], first["left_out"]) == (4, 7)
     assert (second["missing"], second["left_out"]) == (0, 0)
 

@@ -20,7 +20,6 @@ from typing import Any
 import numpy as np
 import pytest
 
-from custom_components.unifi_access_intercom.hap import chip as video_chip
 from custom_components.unifi_access_intercom.hap import (
     encoder_slot,
     ffmpeg,
@@ -1018,29 +1017,20 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
     assert not night.chip
     assert not night.chip_night  # it does not even encode for ffmpeg
     both = EncoderSlot(lambda: dark, always=True)
-    monkeypatch.setattr(video_chip, "toners", lambda: [("in", "out")] * 5)
-    await both.probe()
-    assert both.chip
-    dark = False
-    # It has room for two videos.
-    assert [both.claim(name) for name in "abc"] == ["chip", "chip", "copy"]
-    # The night picture takes all there is, and nothing is started next to it.
-    dark = True
-    assert both.claim("d") is Making.COPY
-    both.release("a")
-    both.release("b")
-    assert both.claim("d") is Making.NIGHT
-    dark = False
+    probe = asyncio.create_task(both.probe())
+    await asyncio.sleep(0)
+    # Two on the chip at once can hang it.
     assert both.claim("a") is Making.COPY
-    both.release("d")
-    # Each video needs a picture processor.
-    monkeypatch.setattr(video_chip, "toners", list)
-    await both.probe()
+    await probe
+    assert both.chip
+    assert not both.tones  # nobody wants a look
+    dark = False
     assert [both.claim(name) for name in "ab"] == ["chip", "copy"]
+    dark = True
+    assert both.claim("b") is Making.COPY
     both.release("a")
     # The night look is work for the processor either way.
-    dark = True
-    assert both.claim("a") is Making.NIGHT
+    assert [both.claim(name) for name in "ab"] == ["night", "copy"]
     both.release("a")
     program.write_text("raise SystemExit('no chip')")
     await both.probe()
@@ -1050,7 +1040,7 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
-async def test_the_chip_makes_room_for_the_night_picture(
+async def test_the_chip_encodes_the_night_picture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     program = tmp_path / "chip.py"
@@ -1061,16 +1051,8 @@ async def test_the_chip_makes_room_for_the_night_picture(
     slot = EncoderSlot(lambda: dark, always=True)
     await slot.probe()
     assert (slot.chip_night, slot.chip) == (True, False)
-    assert [slot.claim(name) for name in "abc"] == ["chip_night"] * 2 + ["copy"]
-    slot.release("a")
-    # What the processor does all by itself has to be alone.
-    dark = False
-    assert slot.claim("c") is Making.COPY
-    # At dusk both are open.
-    slot.chip = True
-    assert slot.claim("c") is Making.CHIP
-    slot.failed("c")
-    slot.release("b")
+    assert [slot.claim(name) for name in "ab"] == ["chip_night", "copy"]
+    slot.failed("a")
     assert not slot.active
 
 
@@ -1080,20 +1062,11 @@ async def test_the_chip_can_be_there_for_the_look_alone(
 ) -> None:
     program = tmp_path / "chip.py"
     monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
-    program.write_text("raise SystemExit(0)")
+    program.write_text("import sys; raise SystemExit('--tone' not in sys.argv)")
     slot = EncoderSlot(lambda: True, night=False, look=True)
     assert slot.claim("a") is Making.COPY
     await slot.probe()
     assert slot.tones
-    assert slot.claim("a") is Making.CHIP
-    # A chip that cannot do it still draws cards.
-    program.write_text("import sys; raise SystemExit('--tone' in sys.argv)")
-    slot = EncoderSlot(lambda: False, look=True)
-    await slot.probe()
-    assert slot.claim("a") is Making.COPY
-    slot = EncoderSlot(lambda: False, look=True, always=True)
-    await slot.probe()
-    assert (slot.chip, slot.tones) == (True, False)
     assert slot.claim("a") is Making.CHIP
 
 

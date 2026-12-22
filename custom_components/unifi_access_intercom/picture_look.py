@@ -275,7 +275,7 @@ class LookView(PageView):
             ),
             "period": homekit.look.period.value,
             "nightPicture": bool(entry.options.get(CONF_NIGHT_PICTURE, False)),
-            "videoChip": chip.can_tone(),
+            "videoChip": chip.present(),
         }
         return await async_page(request.app[KEY_HASS], _FILE, state)
 
