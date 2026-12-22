@@ -152,6 +152,7 @@ async def test_diagnostics_show_the_state(
         "webhook_error": None,
         "webhook_confirmed": False,
         "webhook_deliveries": 0,
+        "webhook_events": {},
         "webhook_rejected": 0,
         "webhook_last_delivery": None,
         "log_fallback_polling": True,
@@ -172,6 +173,7 @@ async def test_diagnostics_show_the_state(
             "frames": 1,
             "unreadable": 0,
             "last_frame_at": None,
+            "events": {"access.data.device.update": 1},
         },
     }
     assert diagnostics["connection_losses"] == 0
