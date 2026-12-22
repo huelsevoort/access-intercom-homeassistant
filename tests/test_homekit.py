@@ -442,11 +442,11 @@ async def test_door_follows_the_topology_and_counts_as_motion(
     assert acc._lock_current.value == 1
     assert acc.status.motion_sources == {"door"}
     acc.set_motion("door", False)
-    mock_stream[0].push(log_frame("log-1", "NFC", "user"))
+    mock_stream[0].push(log_frame("NFC", "user"))
     await hass.async_block_till_done()
     assert acc.status.motion_sources == {"door"}
     acc.set_motion("door", False)
-    mock_stream[0].push(log_frame("log-2", "NFC", "user", door="door-elsewhere"))
+    mock_stream[0].push(log_frame("NFC", "user", door="door-elsewhere"))
     await hass.async_block_till_done()
     assert not acc.status.motion_sources
 

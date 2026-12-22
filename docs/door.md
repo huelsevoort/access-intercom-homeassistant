@@ -34,7 +34,6 @@ Each Door has an **Access** event that fires for every attempt to get in. The ev
 | `actor_type` | What kind of actor it was, such as `user`, `visitor` or `intercom` |
 | `credential_provider` | The method as UniFi Access writes it |
 | `capture_id` | The id of the picture taken |
-| `log_id` | The id of the entry in the system log |
 
 The event never contains names of residents or visitors. UniFi Access logs a missed Ring as a blocked unlock, and the integration leaves those entries out.
 

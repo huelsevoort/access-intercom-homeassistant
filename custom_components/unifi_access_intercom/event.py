@@ -184,7 +184,6 @@ class DoorAccess(UnifiAccessIntercomEntity, EventEntity):
                 "actor_type": access.actor_type,
                 "credential_provider": access.credential_provider,
                 "capture_id": access.capture_id,
-                "log_id": access.log_id,
             },
         )
         self.async_write_ha_state()
