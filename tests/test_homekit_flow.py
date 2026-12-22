@@ -21,13 +21,14 @@ from custom_components.unifi_access_intercom.const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_OTHERS_AWAY,
     CONF_LIVE_QUALITY,
+    CONF_LIVE_QUALITY_AWAY,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
-    LIVE_QUALITY_AUTO,
     STALE_AFTER,
     SUBENTRY_HOMEKIT,
 )
@@ -218,9 +219,22 @@ async def test_options_reload_with_motion_detection(hass: HomeAssistant) -> None
     homekit = entry.runtime_data.homekit
     assert homekit.motion is not None
     assert homekit.motion.sensitivity == 70
-    assert entry.options[CONF_LIVE_QUALITY] == LIVE_QUALITY_AUTO
     # What the other topic stored stays.
     assert entry.options["preview_crop_camera"] is False
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "live"}
+    )
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_LIVE_QUALITY: "high"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[CONF_LIVE_QUALITY] == "high"
+    assert entry.options[CONF_LIVE_QUALITY_AWAY] == "auto"
+    assert entry.options[CONF_LIVE_OTHERS_AWAY] is False
+    assert entry.options[CONF_MOTION_SENSITIVITY] == 70
     await hass.config_entries.async_unload(entry.entry_id)
 
 

@@ -303,7 +303,9 @@
     "live_quality": {
       "options": {
         "auto": "Automatic",
-        "high": "Always High"
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
       }
     },
     "lock_rule_type": {
@@ -400,7 +402,8 @@
       "init": {
         "title": "What do you want to change?",
         "menu_options": {
-          "settings": "Microphone, motion, live view and night picture",
+          "settings": "Microphone, motion and night picture",
+          "live": "Live view quality",
           "look": "Picture settings",
           "zones": "Motion zones and events",
           "crop": "Preview crop",
@@ -408,20 +411,32 @@
         }
       },
       "settings": {
-        "title": "Microphone, motion, live view and night picture",
+        "title": "Microphone, motion and night picture",
         "data": {
           "audio_gain_db": "Microphone gain",
           "motion_detection": "Motion detection",
           "motion_sensitivity": "Motion sensitivity",
-          "live_quality": "Live view quality",
           "night_picture": "Night picture"
         },
         "data_description": {
           "audio_gain_db": "The Intercom's microphone is quiet. This gain applies to HomeKit live view and HKSV recordings.",
           "motion_detection": "Watch the Intercom's low channel for motion: adds a motion sensor and lets HomeKit doorbells record without a Ring. Costs some CPU.",
           "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
-          "live_quality": "Automatic sends a picture as large as Apple Home asks for, usually the Medium channel (960x1280). Always High sends 1200x1600, which is sharper in a large window but needs more bandwidth: about 6 instead of 4 Mbit/s with info cards. The night picture stays at 960x1280.",
           "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
+        }
+      },
+      "live": {
+        "title": "Live view quality",
+        "description": "The Intercom sends its video in three sizes: Low (360x480), Medium (960x1280) and High (1200x1600). Low and Medium need the UniFi OS API key. An Apple Watch always gets Low.",
+        "data": {
+          "live_quality": "At home",
+          "live_quality_away": "Away",
+          "live_other_networks_away": "Other networks count as away"
+        },
+        "data_description": {
+          "live_quality": "Automatic sends a picture as large as Apple Home asks for, usually Medium. High is sharper in a large window and takes the most bandwidth.",
+          "live_quality_away": "Applies on a mobile connection. Medium or Low saves data and jerks less when reception is poor. Someone else's Wi-Fi cannot be told from yours.",
+          "live_other_networks_away": "Turn this on if you watch through a VPN. Leave it off if your devices at home are in another network than Home Assistant, for example in a VLAN."
         }
       },
       "crop": {

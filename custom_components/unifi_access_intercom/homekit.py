@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
+from ipaddress import ip_interface
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -48,7 +49,9 @@ from .const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_OTHERS_AWAY,
     CONF_LIVE_QUALITY,
+    CONF_LIVE_QUALITY_AWAY,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
@@ -56,7 +59,6 @@ from .const import (
     DEFAULT_AUDIO_GAIN,
     DEFAULT_MOTION_SENSITIVITY,
     DOMAIN,
-    LIVE_QUALITY_HIGH,
     MANUFACTURER,
     SUBENTRY_HOMEKIT,
 )
@@ -71,6 +73,7 @@ from .hap.look import NEUTRAL, Look
 from .hap.motion import MotionDetector
 from .hap.prebuffer import TsPrebuffer
 from .hap.pull import Pull
+from .hap.quality import LiveQuality, Quality, is_outside
 from .hap.recorder import KEEP_S
 from .hap.server import DoorbellServer
 from .hap.zones import Alert
@@ -261,10 +264,6 @@ class HomeKitDoorbells:
     def _gain(self) -> float:
         return float(self.entry.options.get(CONF_AUDIO_GAIN, DEFAULT_AUDIO_GAIN))
 
-    @property
-    def _always_high(self) -> bool:
-        return self.entry.options.get(CONF_LIVE_QUALITY) == LIVE_QUALITY_HIGH
-
     async def async_start(self) -> None:
         """Start a server per subentry and subscribe to Rings and Door events."""
         await self.hass.async_add_executor_job(self._remove_orphan_state)
@@ -350,6 +349,20 @@ class HomeKitDoorbells:
             crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,
             look=self._look_now,
+        )
+
+    async def _async_live_quality(self) -> LiveQuality:
+        options = self.entry.options
+        networks = [
+            ip_interface(f"{ip['address']}/{ip['network_prefix']}").network
+            for adapter in await network.async_get_adapters(self.hass)
+            for ip in (*adapter["ipv4"], *adapter["ipv6"])
+        ]
+        return LiveQuality(
+            Quality(options.get(CONF_LIVE_QUALITY, Quality.AUTO)),
+            Quality(options.get(CONF_LIVE_QUALITY_AWAY, Quality.AUTO)),
+            others_away=bool(options.get(CONF_LIVE_OTHERS_AWAY, False)),
+            is_other=partial(is_outside, networks),
         )
 
     def _look_now(self) -> Look:
@@ -461,7 +474,7 @@ class HomeKitDoorbells:
             cards=self.info_cards.cards,
             encoder=self.encoder,
             look=self._look_now,
-            always_high=self._always_high,
+            quality=await self._async_live_quality(),
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -796,7 +809,14 @@ class HomeKitDoorbells:
                 if self.encoder
                 else None
             ),
-            "live_always_high": self._always_high,
+            "live_quality": {
+                key: self.entry.options.get(key)
+                for key in (
+                    CONF_LIVE_QUALITY,
+                    CONF_LIVE_QUALITY_AWAY,
+                    CONF_LIVE_OTHERS_AWAY,
+                )
+            },
             "info_cards": self.info_cards.layout.as_dict(),
             "picture_look": self.look.as_diagnostics() if self.look else None,
             "camera_pictures": self.pictures.status.as_dict()
