@@ -59,6 +59,11 @@ class Kind(StrEnum):
     CLOCK = "clock"
     NAME = "name"
     VIDEO = "video"
+    FLOW = "flow"
+
+
+# A dial says nothing in a picture that does not move.
+_LIVE_ONLY: Final = frozenset({Kind.FLOW})
 
 
 # Pictures cannot use Home Assistant's translations: those belong to the
@@ -76,6 +81,14 @@ _TEXTS: Final = {
         "off": "Turned off",
         "paused": "Paused in live view",
         "video": "Video",
+        "home": "At home",
+        "away": "Away",
+        "watch": "Apple Watch",
+        "auto": "Automatic",
+        "asked": "{place}: {quality}, asked for {size}",
+        "flow": "Smoothness",
+        "missing": "{fps} fps, {count} pictures missing",
+        "lost": "{count} packets lost",
         "days": "Mon Tue Wed Thu Fri Sat Sun",
         "months": "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",
         "date": "{weekday} {day} {month}",
@@ -93,6 +106,14 @@ _TEXTS: Final = {
         "off": "Ausgeschaltet",
         "paused": "Im Live-Bild pausiert",
         "video": "Video",
+        "home": "Zu Hause",
+        "away": "Unterwegs",
+        "watch": "Apple Watch",
+        "auto": "Automatisch",
+        "asked": "{place}: {quality}, angefragt {size}",
+        "flow": "Bildfluss",
+        "missing": "{fps} fps, {count} Bilder fehlen",
+        "lost": "{count} Pakete verloren",
         "days": "Mo. Di. Mi. Do. Fr. Sa. So.",
         "months": "Jan. Feb. März Apr. Mai Juni Juli Aug. Sep. Okt. Nov. Dez.",
         "date": "{weekday} {day}. {month}",
@@ -127,6 +148,9 @@ class Layout:
                 raise ValueError(msg)
             # Kind() raises ValueError for a card that does not exist.
             places[view] = {Kind(k): Place.from_dict(p) for k, p in cards.items()}
+            if view is not View.LIVE and _LIVE_ONLY & places[view].keys():
+                msg = f"{view} cannot have that card"
+                raise ValueError(msg)
         by_day = data.get(_LIVE_BY_DAY, False)
         if not isinstance(by_day, bool):
             msg = f"{_LIVE_BY_DAY} is not true or false"
@@ -191,7 +215,9 @@ class InfoCards:
         if kind is Kind.NAME:
             intercom = site_intercom(self._entry.runtime_data)
             return Card("name", intercom.display_name) if intercom else None
-        return self._video(facts) if facts else None
+        if facts is None:
+            return None
+        return self._flow(facts) if kind is Kind.FLOW else self._video(facts)
 
     def _learning(self) -> Card:
         """Say what the night picture has learned, and what keeps it from working."""
@@ -225,7 +251,7 @@ class InfoCards:
     def _video(self, facts: VideoFacts) -> Card:
         parts = [f"{facts.fps} fps"]
         if facts.size:
-            parts.insert(0, f"{facts.size[0]} × {facts.size[1]}")  # noqa: RUF001
+            parts.insert(0, _size(facts.size))
         if facts.kbps:
             rate = f"{facts.kbps / 1000:.1f}".replace(".", self._texts["point"])
             parts.append(f"{rate} Mbit/s")
@@ -233,7 +259,33 @@ class InfoCards:
         if facts.channel:
             # Called the same in every language, as in UniFi Protect.
             title += f": {facts.channel.capitalize()}"
-        return Card("video", title, ", ".join(parts))
+        more = ""
+        if facts.asked and facts.connection and facts.quality:
+            more = self._texts["asked"].format(
+                place=self._texts[facts.connection],
+                quality=self._texts.get(facts.quality, facts.quality.capitalize()),
+                size=_size(facts.asked),
+            )
+        return Card("video", title, ", ".join(parts), more=more)
+
+    def _flow(self, facts: VideoFacts) -> Card:
+        """Show whether pictures are missing, and where they went."""
+        texts = self._texts
+        text = f"{facts.fps} fps"
+        if facts.missing is not None:
+            text = texts["missing"].format(fps=facts.fps, count=facts.missing)
+        # Always the same, so that the card stays where the dial turns.
+        room = texts["missing"].format(fps=99, count=9999)
+        more = ""
+        if facts.lost is not None:
+            more = texts["lost"].format(count=facts.lost)
+        return Card(
+            *("dial", texts["flow"], text, Tone.ACTIVE), more=more, dial=True, room=room
+        )
+
+
+def _size(size: tuple[int, int]) -> str:
+    return f"{size[0]} × {size[1]}"  # noqa: RUF001
 
 
 async def _async_has_chip(
@@ -294,7 +346,14 @@ class OverlayCardView(PageView):
         hass = request.app[KEY_HASS]
         entry = self.session(request, token).entry
         example = (
-            VideoFacts(DAY_FPS, (NIGHT_WIDTH, NIGHT_HEIGHT), channel="medium")
+            VideoFacts(
+                *(DAY_FPS, (NIGHT_WIDTH, NIGHT_HEIGHT), 4000, "medium"),
+                asked=(1280, 720),
+                connection="home",
+                quality="auto",
+                missing=0,
+                lost=0,
+            )
             if view == View.LIVE
             else VideoFacts(DAY_FPS, kbps=6000)
         )

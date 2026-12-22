@@ -66,13 +66,14 @@ class LiveQuality:
 
     def height(self, connection: Connection, asked: int) -> int:
         """Return the height of the picture to send."""
-        return _HEIGHTS.get(self._chosen(connection), asked)
+        return _HEIGHTS.get(self.chosen(connection), asked)
 
     def low(self, connection: Connection) -> bool:
         """Whether such a view gets the smallest channel whatever it asks for."""
-        return self._chosen(connection) is Quality.LOW
+        return self.chosen(connection) is Quality.LOW
 
-    def _chosen(self, connection: Connection) -> Quality:
+    def chosen(self, connection: Connection) -> Quality:
+        """Return what the owner wants for such a view."""
         if connection is Connection.WATCH:
             return Quality.LOW
         return self.away if connection is Connection.AWAY else self.home

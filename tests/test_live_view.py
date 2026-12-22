@@ -191,8 +191,12 @@ async def test_diagnostics_say_how_the_video_arrives(
         "from_buffer": False,
         "seconds_until": {},
         "kbps": None,
+        "fps": None,
+        "pictures_missed": None,
         "chip": [],
     }
+    said = shown._video(30, (360, 480))
+    assert (said.fps, said.missing, said.lost) == (30, None, 9)
 
 
 def test_reports_tell_the_way_there_and_back() -> None:
@@ -508,7 +512,8 @@ CHIP = """
 import json, os, sys
 with open(os.environ["CHIP_LOG"], "a") as log:
     data = sys.stdin.buffer.read1()
-    print('pace {"seconds": 5.0}\\npace nonsense', file=sys.stderr, flush=True)
+    told = '{"seconds": 5.0, "out": [148], "missing": 2, "left_out": 1}'
+    print(f"pace {told}\\npace nonsense", file=sys.stderr, flush=True)
     log.write(json.dumps([sys.argv[1:], len(data)]) + "\\n")
 if code := os.environ.get("CHIP_CODE"):
     sys.exit(int(code))
@@ -691,7 +696,8 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     await until(lambda: chip_log.exists() and chip_log.read_text())
     assert shared.encoder.active
     assert "(info cards) (video chip)" in notes[-1]
-    await until(lambda: shown.facts()["chip"] == [{"seconds": 5.0}])
+    await until(lambda: shown.facts()["chip"])
+    assert (shown.facts()["fps"], shown.facts()["pictures_missed"]) == (29.6, 3)
     await shown.stop()
     assert not shared.encoder.active
     args, cards = json.loads(chip_log.read_text())
@@ -711,9 +717,10 @@ args = sys.argv[1:]
 stored = os.read(int(args[args.index("--start") + 1]), 1 << 20)
 def tell(what):
     print("pace " + json.dumps(what), file=sys.stderr, flush=True)
-tell({{"news": "first"}})
-tell({{"news": "live"}})
-tell({{"stored": len(stored), "args": args[:args.index("--")]}})
+tell({{"news": "first", "left_out": 0}})
+tell({{"news": "live", "left_out": 40}})
+report = {{"seconds": 5.0, "out": [150], "missing": 1, "left_out": 42}}
+tell({{"stored": len(stored), "args": args[:args.index("--")], **report}})
 data = bytearray()
 while block := sys.stdin.buffer.read1():
     data += block
@@ -765,6 +772,15 @@ async def test_a_view_starts_with_the_video_buffer(
     assert 0 < facts()["seconds_until"]["first"] < 10
     told, *rates = facts()["chip"]
     assert told["stored"] == 188
+    # Those that the start in fast motion left out do not count.
+    assert facts()["pictures_missed"] == 3
+    said = shown._video(15, (1200, 1600))
+    assert (said.fps, said.missing, said.lost, said.kbps) == (30, 3, None, most)
+    assert (said.asked, said.connection, said.quality) == (
+        (640, height),
+        "home",
+        "auto",
+    )
     # Medium is made of the buffer's High.
     smaller = told["args"][4:-2]
     assert smaller == ([] if height == 1600 else ["--height", "1280"])
@@ -772,7 +788,7 @@ async def test_a_view_starts_with_the_video_buffer(
     assert shared.buffer.pull.watched
     await shown.stop()
     assert not shared.buffer.pull.watched
-    shown._told("first")  # one more on its way
+    shown._told("first", 0)  # one more on its way
 
 
 @pytest.mark.usefixtures("chip_log")

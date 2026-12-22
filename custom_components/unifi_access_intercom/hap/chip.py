@@ -95,6 +95,10 @@ HOLD_LESS_S: Final = 0.0005
 # a line starts with.
 PACE_S: Final = 5.0
 PACE: Final = "pace "
+# The camera takes its pictures at a steady rate: so many tell which. If the
+# next one takes twice as long, less this share, one is missing in between.
+USUAL: Final = 15
+EARLY: Final = 0.35
 # The exit code if the camera's ffmpeg ended without any video.
 NO_CAMERA: Final = 3
 
@@ -121,6 +125,8 @@ KEYFRAME_MESSAGE: Final = _COUNT.pack(0xFFFF)
 # And from now on, the video is to have this many kbit/s.
 _BITRATE_MESSAGE: Final = _COUNT.pack(0xFFFE)
 _KBPS: Final = struct.Struct("<I")
+# And this is a dial: its place, its size, and as many pictures of it.
+_DIAL_MESSAGE: Final = _COUNT.pack(0xFFFD)
 
 
 def bitrate_message(kbps: int) -> bytes:
@@ -155,6 +161,47 @@ def read_cards(data: bytearray) -> list[Bitmap] | None:
         at = end
     del data[:at]
     return cards
+
+
+class Dial(NamedTuple):
+    """Something that turns with every picture; all numbers are even."""
+
+    x: int
+    y: int
+    size: int
+    # What it looks like, one after the other: brightness and the two colours.
+    turns: list[tuple[Plane, ...]]
+
+
+def dial_message(x: int, y: int, turns: Sequence[NDArray[np.uint8]]) -> bytes:
+    """Pack a dial that is shown from now on; ``turns`` are its RGB pictures.
+
+    Working out their colours takes a while, so that is done here and not
+    between two pictures of the video.
+    """
+    parts = [_DIAL_MESSAGE, _PLACE.pack(x, y, len(turns[0]), len(turns))]
+    for turn in turns:
+        for plane, (weights, black) in enumerate(_TO_YUV):
+            value = turn.astype(np.float32) @ np.array(weights, np.float32) + black
+            shown = np.rint(_halved(value) if plane else value)
+            parts.append(shown.astype(np.uint8).tobytes())
+    return b"".join(parts)
+
+
+def read_dial(data: bytearray) -> Dial | None:
+    """Take a dial off the front of ``data``; None if it is not whole."""
+    at = len(_DIAL_MESSAGE) + _PLACE.size
+    if len(data) < at:
+        return None
+    x, y, size, count = _PLACE.unpack_from(data, len(_DIAL_MESSAGE))
+    end = at + count * size * size * 3 // 2
+    if len(data) < end:
+        return None
+    one = size * size * 3 // 2
+    shown = memoryview(bytes(data[at:end]))
+    del data[:end]
+    turns = [_planes(shown[i * one :][:one], size, size) for i in range(count)]
+    return Dial(x, y, size, turns)
 
 
 # BT.709 with limited range, as the Intercom's video has it: weights of R, G
@@ -221,6 +268,33 @@ def _span(full: NDArray[np.bool] | np.bool) -> tuple[int, int]:
     return (int(at[0]), int(at[-1]) + 1) if at.size else (0, 0)
 
 
+class Beat:
+    """Counts the time of a video in steps of a 30th of a second.
+
+    With 30 pictures a second each one is a step further, also if the camera
+    took it a little early or late. Where one is missing, it is two.
+    """
+
+    _STEP_MS: Final = 1000 / 30
+
+    def __init__(self) -> None:
+        """Start with the first picture."""
+        self._at: float | None = None
+        self._count = 0
+
+    def next(self, ms: int) -> int:
+        """Return how far the picture of this time is."""
+        if self._at is None:
+            self._at = ms
+            return 0
+        steps = max(1, round((ms - self._at) / self._STEP_MS))
+        self._count += steps
+        self._at += steps * self._STEP_MS
+        # What is left over is half the camera's unrest, half a different rate.
+        self._at += (ms - self._at) / 2
+        return self._count
+
+
 class Painter:
     """Writes the cards into pictures of one size."""
 
@@ -228,6 +302,12 @@ class Painter:
         """Start without cards."""
         self._patches: list[tuple[int, _Patch]] = []
         self._count = 0
+        self._dial: Dial | None = None
+        self._beat = Beat()
+
+    def turn(self, dial: Dial) -> None:
+        """Show a dial from the next picture on."""
+        self._dial = dial
 
     def load(self, cards: Iterable[Bitmap], width: int, height: int) -> None:
         """Take new cards; what is outside of the picture is left out."""
@@ -256,14 +336,24 @@ class Painter:
             columns = slice(left, left + share.shape[1])
             self._patches.append((plane, _Patch((rows, columns), value, share)))
 
-    def paint(self, planes: Sequence[Plane]) -> None:
-        """Write the cards into a picture."""
+    def paint(self, planes: Sequence[Plane], ms: int) -> None:
+        """Write the cards into the picture of a time."""
         blend = self._count % BLEND_EVERY == 0
         self._count += 1
         for plane, patch in self._patches:
             if blend:
                 patch.blend(planes[plane])
             patch.write(planes[plane])
+        position = self._beat.next(ms)
+        if (dial := self._dial) is None:
+            return
+        x, y, size = dial[:3]
+        if y + size > planes[0].shape[0] or x + size > planes[0].shape[1]:
+            return
+        for index, turn in enumerate(dial.turns[position % len(dial.turns)]):
+            half = 2 if index else 1
+            rows = slice(y // half, (y + size) // half)
+            planes[index][rows, x // half : (x + size) // half] = turn
 
 
 def _halved(values: Values) -> Values:
@@ -1100,6 +1190,8 @@ class Chip:
         # Pictures that went in and came out again.
         self._taken = 0
         self.made = 0
+        # Those that did not, because the video was behind or they were broken.
+        self.left_out = 0
 
         fcntl.ioctl(self._decoder, SUBSCRIBE, Subscription(event=SOURCE_CHANGE))
         self._coded = Queue(self._decoder, OUTPUT)
@@ -1125,6 +1217,10 @@ class Chip:
         """Show these cards from the next picture on."""
         self._cards = cards
         self._painter.load(cards, *self._size)
+
+    def turn(self, dial: Dial) -> None:
+        """Show a dial that turns with every picture."""
+        self._painter.turn(dial)
 
     def refresh(self) -> None:
         """Make the next picture a keyframe; the first one is always one."""
@@ -1231,6 +1327,7 @@ class Chip:
         if done.flags & BROKEN or not done.used or self._passed_over():
             self._pictures.put(done.buffer)
             self._taken -= 1
+            self.left_out += 1
         elif self._toner:
             size = len(self._pictures.maps[done.buffer])
             self._toner.put(done.buffer, done.ms, self._raw[done.buffer], size)
@@ -1259,7 +1356,7 @@ class Chip:
             self._pictures.put(index)
 
     def _paint(self, index: int, ms: int) -> None:
-        self._painter.paint(self._planes[index])
+        self._painter.paint(self._planes[index], ms)
         self._painted.put(
             index,
             self._picture_size,
@@ -1423,11 +1520,16 @@ class Pace:
         """Start the first report."""
         self._came: dict[int, float] = {}
         self._last: dict[str, float] = {}
+        # The time of the last picture, and between the ones before it.
+        self._at: int | None = None
+        self._gaps: deque[int] = deque(maxlen=USUAL)
+        self._left_out = 0
         self._begin(time.monotonic())
 
     def _begin(self, now: float) -> None:
         self._start = now
         self._times: dict[str, list[float]] = {"in": [], "out": [], "took": []}
+        self._missing = 0
 
     def _next(self, way: str, now: float) -> None:
         if way in self._last:
@@ -1439,6 +1541,13 @@ class Pace:
         now = time.monotonic()
         self._next("in", now)
         self._came[ms] = now
+        if self._at is not None:
+            gap = ms - self._at
+            if len(self._gaps) == USUAL:
+                usual = sorted(self._gaps)[USUAL // 2]
+                self._missing += max(0, int(gap / max(1, usual) + EARLY) - 1)
+            self._gaps.append(gap)
+        self._at = ms
 
     def went(self, ms: int) -> None:
         """Note a picture that was sent on."""
@@ -1447,12 +1556,13 @@ class Pace:
         if (came := self._came.pop(ms, None)) is not None:
             self._times["took"].append(now - came)
 
-    def report(self) -> str | None:
+    def report(self, left_out: int) -> str | None:
         """Return the report if it is time for one.
 
         Each way has the number of pictures and the milliseconds between two
         of them, ``took`` those inside: the middle, the 95th percentile and
-        the longest.
+        the longest. By the camera's times so many pictures are ``missing``.
+        ``left_out`` is how many were left out here, up to now.
         """
         now = time.monotonic()
         if (seconds := now - self._start) < PACE_S:
@@ -1462,6 +1572,9 @@ class Pace:
             times.sort()
             marks = (len(times) // 2, len(times) * 95 // 100, -1) if times else ()
             out[way] = [len(times), *(round(times[at] * 1000) for at in marks)]
+        out["missing"] = self._missing
+        out["left_out"] = left_out - self._left_out
+        self._left_out = left_out
         # Pictures that never came out would stay for ever.
         self._came = {ms: at for ms, at in self._came.items() if now - at < STALL_S}
         self._begin(now)
@@ -1528,7 +1641,7 @@ class Relay:
             if self._asked is not None and now - self._asked >= STALL_S:
                 msg = "the video chip does not answer"
                 raise ChipError(msg)
-            if report := self._pace.report():
+            if report := self._pace.report(self._chip.left_out):
                 print(report, file=sys.stderr, flush=True)  # noqa: T201
             if ended and not self._held and now - self._heard >= DRAIN_S:
                 return
@@ -1547,6 +1660,10 @@ class Relay:
                 (kbps,) = _KBPS.unpack_from(self._message, len(_BITRATE_MESSAGE))
                 del self._message[:end]
                 self._chip.set_bitrate(kbps)
+            elif self._message.startswith(_DIAL_MESSAGE):
+                if (dial := read_dial(self._message)) is None:
+                    break
+                self._chip.turn(dial)
             elif (cards := read_cards(self._message)) is not None:
                 self._chip.show(cards)
             else:
@@ -1610,7 +1727,7 @@ class Relay:
             os.write(self._sender, data)
             self._pace.went(ms)
             if self._news and (self._news[0] == "first" or not self._chip.behind):
-                news = {"news": self._news.pop(0)}
+                news = {"news": self._news.pop(0), "left_out": self._chip.left_out}
                 print(PACE + json.dumps(news), file=sys.stderr, flush=True)  # noqa: T201
 
 

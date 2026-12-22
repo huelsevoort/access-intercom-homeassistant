@@ -125,6 +125,43 @@ class Band(NamedTuple):
     height: int
 
 
+class Dial(NamedTuple):
+    """Where a dial turns in the video, on a tile of this colour."""
+
+    x: int
+    y: int
+    size: int
+    colour: tuple[int, ...]
+
+
+class DialSheet(NamedTuple):
+    """Where a layer has all the turns of a dial, line by line."""
+
+    dial: Dial
+    top: int
+    columns: int
+    turns: int
+
+    @property
+    def height(self) -> int:
+        """How many lines they take."""
+        return -(-self.turns // self.columns) * self.dial.size
+
+    def place(self, turn: int) -> tuple[int, int]:
+        """Return the upper left corner of a turn."""
+        row, column = divmod(turn, self.columns)
+        return column * self.dial.size, self.top + row * self.dial.size
+
+    def filters(self, fps: int) -> str:
+        """Show the turn that belongs to the time: once round in a second."""
+        size, turn = self.dial.size, f"mod(round(t*{self.turns}),{self.turns})"
+        return (
+            f"crop=iw:{self.height}:0:{self.top},fps={fps},crop={size}:{size}"
+            f":'mod({turn},{self.columns})*{size}'"
+            f":'floor({turn}/{self.columns})*{size}'"
+        )
+
+
 # The night picture: 15 fps is all the Intercom delivers in the dark, and
 # 960x1280 (its medium channel) is what a Pi 4 filters in real time.
 NIGHT_FPS: Final = 15
@@ -204,21 +241,30 @@ def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False)
     return ",".join(parts + ([] if live else look.sharpening()))
 
 
-def _layered(filters: str, bands: Sequence[Band]) -> str:
+def _layered(
+    filters: str, bands: Sequence[Band], fps: int, sheet: DialSheet | None
+) -> str:
     """Lay bands over the filtered video; only their lines cost anything."""
+    parts = len(bands) + (sheet is not None)
     chains = [
         f"[0:v:0]{filters}[v0]",
-        f"[1:v]split={len(bands)}" + "".join(f"[s{i}]" for i in range(len(bands))),
+        f"[1:v]split={parts}" + "".join(f"[s{i}]" for i in range(parts)),
     ]
     at = 0
     for i, (top, height) in enumerate(bands):
-        out = LAYERED if i == len(bands) - 1 else f"v{i + 1}"
+        out = LAYERED if i == parts - 1 else f"v{i + 1}"
         chains += [
             f"[s{i}]crop=iw:{height}:0:{at}[b{i}]",
             # When no more pictures come in, the last one stays.
             f"[v{i}][b{i}]overlay=0:{top}:format=yuv420[{out}]",
         ]
         at += height
+    if sheet:
+        x, y = sheet.dial[:2]
+        chains += [
+            f"[s{parts - 1}]{sheet.filters(fps)}[dial]",
+            f"[v{parts - 1}][dial]overlay={x}:{y}:format=yuv420[{LAYERED}]",
+        ]
     return ";".join(chains)
 
 
@@ -229,13 +275,14 @@ def encoded_video_args(  # noqa: PLR0913
     hardware: bool,
     night: bool = True,
     bands: Sequence[Band] = (),
+    sheet: DialSheet | None = None,
     look: Look = NEUTRAL,
 ) -> list[str]:
     """Filter and encode a live view, ``height`` lines high.
 
     ``night`` applies the night look, ``look`` is the owner's. The
     pictures from ``LAYER_INPUT`` hold the ``bands`` one below the other; each
-    is laid over its place.
+    is laid over its place. The ``sheet`` under them has a dial that turns.
     """
     fps = NIGHT_FPS if night else DAY_FPS
     if night:
@@ -247,7 +294,7 @@ def encoded_video_args(  # noqa: PLR0913
     kbps = max(NIGHT_MIN_KBPS, min(NIGHT_MAX_KBPS, kbps))
     args = ["-vf", filters]
     if bands:
-        args = ["-filter_complex", _layered(filters, bands)]
+        args = ["-filter_complex", _layered(filters, bands, fps, sheet)]
     if hardware:
         args += ["-c:v", "h264_v4l2m2m", "-b:v", f"{kbps}k"]
     else:
