@@ -43,8 +43,8 @@ _LOGGER = logging.getLogger(__name__)
 # The Home app gives up on a picture after 5 s; answer before that, with the
 # last one if need be. The new one may take longer and is there next time.
 ANSWER_S: Final = 4.5
-# After a Ring no older picture will do. If the good one is not there by now, a
-# quick one is made next to it.
+# Without an older picture that will do, none from before a Ring, a quick one is
+# made next to the good one if that is not there by now.
 QUICK_AFTER_S: Final = 2.5
 FFMPEG_TIMEOUT: Final = 15.0
 # Protect answers at once or not in time for the Home app.
@@ -95,7 +95,7 @@ class PictureStatus:
 
     made: int = 0
     failed: int = 0
-    # Quick ones after a Ring, because the good one took too long.
+    # Quick ones, because the good one took too long and there was no older one.
     quick: int = 0
     # Where they came from: buffer (its last keyframe, or seconds of it at
     # night), buffer_now (decoded up to now), protect, protect_small or stream.
@@ -275,8 +275,8 @@ class CameraPicture:
     async def preview(self, width: int, height: int, *, tile: bool = False) -> Preview:
         """Return what Apple Home shows for a doorbell, in time for it.
 
-        That is a new picture, else one of up to 90 s ago. After a Ring it is
-        a quick one instead, without the night look.
+        That is a new picture, else one of up to 90 s ago. If there is none,
+        or only from before a Ring, it is a quick one without the night look.
 
         A ``tile`` shows only the middle of the portrait picture. Apple first
         shrinks what it gets until it fits in 640x360, which leaves 270 pixels
@@ -290,7 +290,7 @@ class CameraPicture:
         making = self._start(wish)
         tasks = {making.task}
         left = ANSWER_S
-        if older is None and self._clock() - self._rang_at < STALE_S:
+        if older is None:
             await asyncio.wait(tasks, timeout=QUICK_AFTER_S)
             left -= QUICK_AFTER_S
             # By day the quick one is no quicker, unless this one still waits.

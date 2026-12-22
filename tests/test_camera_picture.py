@@ -134,6 +134,7 @@ async def test_an_older_picture_is_better_than_none(
     await pictures.preview(640, 360)
     clock.now += 60
     monkeypatch.setattr(module, "ANSWER_S", 0.1)
+    monkeypatch.setattr(module, "QUICK_AFTER_S", 0.05)
     monkeypatch.setenv("FAKE_FFMPEG_IMAGE_S", "0.4")
     assert await pictures.preview(640, 360) == (FAKE, True)
     # The new one is still made, and there next time.
@@ -378,6 +379,7 @@ async def test_a_ring_does_not_wait_for_an_older_picture(
         await before
 
 
+@pytest.mark.parametrize("rang", [True, False])
 @pytest.mark.parametrize("fails", [True, False])
 async def test_quick_picture_when_the_night_look_takes_too_long(
     make: Make,
@@ -387,6 +389,7 @@ async def test_quick_picture_when_the_night_look_takes_too_long(
     monkeypatch: pytest.MonkeyPatch,
     *,
     fails: bool,
+    rang: bool,
 ) -> None:
     monkeypatch.setattr(module, "QUICK_AFTER_S", 0.2)
     pictures = make(dark=lambda: True)
@@ -408,7 +411,11 @@ async def test_quick_picture_when_the_night_look_takes_too_long(
         monkeypatch.setattr(pictures, "_run", no_filter)
     else:
         monkeypatch.setenv("FAKE_FFMPEG_HANG", "image2pipe")
-    pictures.ring()
+    if rang:
+        pictures.ring()
+    else:  # the older picture is too old
+        clock.now += module.STALE_S
+        buffer.feed(KEY + NEXT)
     assert await pictures.preview(640, 360) == (FAKE, False)
     assert "image2" in calls(fake_ffmpeg)[-1]
     if not fails:
