@@ -325,7 +325,7 @@ def config_entry() -> MockConfigEntry:
 def mock_stream_probe() -> Generator[AsyncMock]:
     """Stand in for opening the RTSPS stream in the config flow."""
     with patch(
-        "custom_components.unifi_access_intercom.config_flow."
+        "custom_components.unifi_access_intercom.stream_url."
         "async_check_stream_client_error",
         new=AsyncMock(return_value=None),
     ) as probe:

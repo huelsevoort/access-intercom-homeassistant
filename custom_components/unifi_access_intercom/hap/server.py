@@ -88,7 +88,7 @@ class DoorbellServer:
         self,
         *,
         name: str,
-        sources: Sources,
+        sources: Callable[[], Sources],
         address: str,
         port: int,
         persist_file: str,

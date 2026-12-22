@@ -55,13 +55,19 @@ async def notes() -> list[str]:
 
 
 @pytest.fixture
+def channels() -> list[Sources]:
+    """The channels known now, as the only item; a test may exchange it."""
+    return [Sources(HIGH, MEDIUM, LOW)]
+
+
+@pytest.fixture
 async def doorbell(
-    tmp_path: Path, notes: list[str]
+    tmp_path: Path, notes: list[str], channels: list[Sources]
 ) -> AsyncGenerator[IntercomDoorbell]:
     """A doorbell that is set up but not served."""
     server = DoorbellServer(
         name="Test",
-        sources=Sources(HIGH, MEDIUM, LOW),
+        sources=lambda: channels[0],
         address="127.0.0.1",
         port=0,
         persist_file=str(tmp_path / "state"),
@@ -170,7 +176,9 @@ async def test_live_view_that_cannot_start_leaves_nothing_behind(
 
 
 async def test_live_view_grows_but_never_shrinks(
-    doorbell: IntercomDoorbell, fake_ffmpeg: Path
+    doorbell: IntercomDoorbell,
+    fake_ffmpeg: Path,
+    channels: list[Sources],
 ) -> None:
     _, session, config = open_session(doorbell)
     assert await doorbell.start_stream(session, config)
@@ -191,7 +199,7 @@ async def test_live_view_grows_but_never_shrinks(
     assert view.source == HIGH
     await until(lambda: len(calls(fake_ffmpeg)) == 3)
     third = view.process
-    doorbell.sources = Sources("rtsps://192.0.2.1:7441/new")
+    channels[0] = Sources("rtsps://192.0.2.1:7441/new")
     assert await doorbell.reconfigure_stream(session, {"width": 1200, "height": 1600})
     assert view.process is third
     await doorbell.stop_stream(session)

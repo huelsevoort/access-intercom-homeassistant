@@ -237,7 +237,7 @@ class IntercomDoorbell(Camera):
         driver: AccessoryDriver,
         name: str,
         *,
-        sources: Sources,
+        sources: Callable[[], Sources],
         address: str,
         hooks: DoorbellHooks,
         lock: bool,
@@ -246,14 +246,15 @@ class IntercomDoorbell(Camera):
     ) -> None:
         """Build the services; ``lock`` adds a LockMechanism for the Door.
 
-        ``prebuffer`` is shared by the doorbells of one Intercom.
+        ``sources`` is asked whenever a channel is picked: Protect may tell of
+        more later. ``prebuffer`` is shared by the doorbells of one Intercom.
         """
-        self.sources = sources
+        self._sources = sources
         self.hooks = hooks
         self.status = DoorbellStatus()
         self._ffmpeg = ffmpeg
         self.recorder = IntercomRecorder(
-            sources.high,
+            self.sources.high,
             gain_db=self._gain_db,
             ffmpeg=ffmpeg,
             prebuffer=prebuffer,
@@ -282,6 +283,11 @@ class IntercomDoorbell(Camera):
         self._tasks: set[asyncio.Task[Any]] = set()
         self._images: dict[tuple[int, int], tuple[float, bytes]] = {}
         self._imaging: dict[tuple[int, int], asyncio.Task[bytes]] = {}
+
+    @property
+    def sources(self) -> Sources:
+        """The Intercom's channels known now."""
+        return self._sources()
 
     def _gain_db(self) -> float:
         return self.hooks.gain_db()
