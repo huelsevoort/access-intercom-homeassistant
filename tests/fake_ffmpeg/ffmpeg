@@ -67,11 +67,11 @@ if kind == "mp4":
         out.flush()
         time.sleep(float(os.environ.get("FAKE_FFMPEG_FRAGMENT_S", "0")))
 elif kind == "rawvideo":
-    still = bytes(60 * 80)
-    moving = bytes([1]) * (60 * 80)
-    out.write(still + still + moving[:100])  # frames may come in pieces
+    still = bytes(90 * 120)
+    moving = bytes([90]) * (90 * 120)
+    out.write(still * 11 + moving[:100])  # frames may come in pieces
     out.flush()
-    out.write(moving[100:] + still + still)
+    out.write(moving[100:] + moving * 3 + still)
     out.flush()
 elif kind == "mpegts":
     # PAT pointing at PMT PID 0x1000, then a PMT, then video and audio.

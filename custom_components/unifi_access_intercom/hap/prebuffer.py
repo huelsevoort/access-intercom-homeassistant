@@ -3,7 +3,7 @@
 While the hub has recording on, one ffmpeg copies the high channel to
 MPEG-TS. The ring keeps (time, chunk, starts a keyframe); PAT and PMT are
 cached and put in front of every replay, so a consumer can start at any
-keyframe. A recording starts at the first real keyframe inside the
+keyframe. A recording starts at the last real keyframe before the
 prebuffer window, not on a fixed clock: the Intercom's keyframes come
 about every 5 s, irregularly and sometimes in pairs.
 
@@ -217,20 +217,20 @@ class TsPrebuffer:
             self._ring.popleft()
 
     def subscribe(self, back_s: float) -> Replay:
-        """Replay from the first keyframe after ``now - back_s``, then follow live.
+        """Replay at least ``back_s`` seconds if there are, then follow live.
 
-        Starting inside the window keeps the first fragment no longer than
-        ``back_s`` (a 5.9 s first fragment made the hub drop a clip); with
-        no keyframe inside the window, the newest one is used.
+        Starts at the newest keyframe that is that old, else at the oldest.
+        Starting at the first one inside the window instead cost up to a
+        whole keyframe interval, so clips began too late.
         """
         self._forget_old()
         now = self._clock()
         start = None
         for i, chunk in enumerate(self._ring):
             if chunk.key:
-                start = i
-                if chunk.arrived >= now - back_s:
+                if start is not None and chunk.arrived > now - back_s:
                     break
+                start = i
         head = self._pat + self._pmt
         reach = 0.0
         if start is not None:

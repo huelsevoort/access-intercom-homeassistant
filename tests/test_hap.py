@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
 from custom_components.unifi_access_intercom.hap import (
@@ -36,7 +37,6 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     encoded_video_args,
     input_args,
     live_args,
-    motion_args,
     recording_args,
     snapshot_args,
     tlv_int,
@@ -44,7 +44,8 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
 )
 from custom_components.unifi_access_intercom.hap.motion import (
     MotionDetector,
-    area_for_sensitivity,
+    spot_for_sensitivity,
+    spots,
 )
 from custom_components.unifi_access_intercom.hap.prebuffer import (
     LostSyncError,
@@ -258,54 +259,85 @@ def test_recording_args_with_and_without_audio() -> None:
     assert "-c:a" not in without
 
 
-def test_motion_area() -> None:
-    assert area_for_sensitivity(1) == pytest.approx(motion.MAX_AREA)
-    assert area_for_sensitivity(100) == pytest.approx(motion.MIN_AREA)
-    assert area_for_sensitivity(500) == area_for_sensitivity(100)
+def test_motion_spot() -> None:
+    assert spot_for_sensitivity(1) == pytest.approx(motion.MAX_SPOT)
+    assert spot_for_sensitivity(100) == pytest.approx(motion.MIN_SPOT)
+    assert spot_for_sensitivity(500) == spot_for_sensitivity(100)
 
 
-def test_motion_holds_then_clears() -> None:
-    clock = Clock()
-    seen: list[bool] = []
-    detector = MotionDetector(lambda: LOW, seen.append, sensitivity=100, clock=clock)
-    still = bytes(motion.FRAME)
-    moved = bytes([1]) * 10 + bytes(motion.FRAME - 10)
-    detector.feed(still + still)
-    assert seen == []
-    detector.feed(moved[:5])
-    assert seen == []
-    detector.feed(moved[5:])
-    assert seen == [True]
-    clock.now += 5
-    detector.feed(still)
-    assert seen == [True]
-    clock.now += motion.HOLD_S
-    detector.feed(still)
-    assert seen == [True, False]
-    assert detector.frames == 5
+def test_motion_counts_connected_changes_only() -> None:
+    changed = np.zeros((motion.HEIGHT, motion.WIDTH), np.bool_)
+    changed[0:6, 0:12] = True  # two cells side by side
+    changed[6:12, 12:18] = True  # and one touching at the corner
+    changed[60:66, 60:66] = True  # one elsewhere
+    changed[100, 0:4] = True  # too few in their cell
+    assert sorted(spot.size for spot in spots(changed)) == [36, 3 * 36]
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
-def test_motion_filter_marks_changed_pixels() -> None:
-    """The top half turns from black to white in the second second."""
-    args = motion_args("x", width=6, height=8, fps=3, threshold=25)
-    video = args[args.index("-an") :]
-    done = subprocess.run(  # noqa: S603
-        [
-            *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"),
-            (
-                "color=black:s=60x80:r=15:d=2,"
-                "drawbox=h=40:color=white:t=fill:enable='gte(t,1)'"
-            ),
-            *video,
-        ],
-        capture_output=True,
-        check=True,
-    )
-    frames = [done.stdout[i : i + 48] for i in range(0, len(done.stdout), 48)]
-    changed = [frame.count(1) for frame in frames]
-    assert sum(changed) == pytest.approx(24, abs=6)
-    assert changed.count(0) == len(changed) - 1
+class Yard:
+    """Pictures of a still scene with noise, and a detector that sees them."""
+
+    def __init__(self, brightness: int) -> None:
+        self.clock = Clock()
+        self.seen: list[bool] = []
+        self.detector = MotionDetector(
+            lambda: LOW, self.seen.append, sensitivity=50, clock=self.clock
+        )
+        self._random = np.random.default_rng(1)
+        columns = np.arange(motion.WIDTH) % 9 * brightness // 40
+        self.empty = np.tile(brightness + columns, (motion.HEIGHT, 1))
+        self.watch(5, lambda _second: self.empty)
+        assert self.seen == []
+
+    def watch(self, seconds: float, look: Callable[[float], Any]) -> None:
+        for i in range(round(seconds * motion.FPS)):
+            noise = self._random.integers(-1, 2, self.empty.shape)
+            picture = np.clip(look(i / motion.FPS) + noise, 0, 255)
+            self.detector.feed(picture.astype(np.uint8).tobytes())
+            self.clock.now += 1 / motion.FPS
+
+    def person(self, column: int, height: int, contrast: int) -> Any:
+        picture = self.empty.copy()
+        picture[80 - height : 80, column : column + height // 4] += contrast
+        return picture
+
+
+@pytest.mark.parametrize(("brightness", "contrast"), [(110, -50), (6, 12)])
+def test_motion_finds_a_person_far_away(brightness: int, contrast: int) -> None:
+    """By day and in the dark; under 1 % of the picture, which used to be missed."""
+    yard = Yard(brightness)
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, contrast))
+    assert yard.seen == [True]
+    yard.watch(motion.HOLD_S - 2, lambda _second: yard.empty)
+    assert yard.seen == [True]
+    yard.watch(4, lambda _second: yard.empty)
+    assert yard.seen == [True, False]
+
+
+def test_motion_goes_on_while_someone_stands_at_the_door() -> None:
+    yard = Yard(110)
+    yard.watch(60, lambda second: yard.person(40 + int(second) % 2, 40, -50))
+    assert yard.seen == [True]
+
+
+def test_motion_ends_for_a_parked_car() -> None:
+    yard = Yard(110)
+    still = motion.STILL_FRAMES / motion.FPS
+    yard.watch(still + motion.HOLD_S + 2, lambda _second: yard.person(20, 60, -50))
+    assert yard.seen == [True, False]
+
+
+def test_motion_ignores_a_changing_exposure() -> None:
+    yard = Yard(110)
+    yard.watch(20, lambda second: yard.empty * (1 - second / 100))
+    assert yard.seen == []
+
+
+def test_motion_ignores_a_raindrop() -> None:
+    yard = Yard(110)
+    yard.watch(0.4, lambda _second: yard.person(20, 60, 50))
+    yard.watch(3, lambda _second: yard.empty)
+    assert yard.seen == []
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
@@ -324,7 +356,7 @@ async def test_motion_detector_reads_ffmpeg_frames(fake_ffmpeg: Path) -> None:
     assert seen == [True, False]
     assert not detector.running
     args = calls(fake_ffmpeg)[0]
-    assert "fps=3,scale=60:80,format=gray" in args[args.index("-vf") + 1]
+    assert "fps=5,scale=90:120,format=gray" in args[args.index("-vf") + 1]
     assert LOW in args
 
 
@@ -493,7 +525,7 @@ MORE = _ts(0x100)
 SOUND = _ts(0x101, start=True)
 
 
-def test_prebuffer_replays_from_the_first_keyframe_in_the_window() -> None:
+def test_prebuffer_replays_from_the_last_keyframe_before_the_window() -> None:
     clock = Clock()
     buffer = TsPrebuffer(HIGH, keep_s=12, clock=clock)
     buffer.feed(PAT + PMT)
@@ -502,12 +534,12 @@ def test_prebuffer_replays_from_the_first_keyframe_in_the_window() -> None:
         clock.now += 5
     buffer.feed(NEXT + KEY)
     replay = buffer.subscribe(4)
-    assert replay.head == PAT + PMT + KEY
-    assert replay.reach_s == 0
-    clock.now += 1
-    replay = buffer.subscribe(7)
     assert replay.head == PAT + PMT + KEY + SOUND + NEXT + NEXT + KEY
-    assert replay.reach_s == 6
+    assert replay.reach_s == 5
+    # Exactly as old as asked for is old enough.
+    assert buffer.subscribe(5).reach_s == 5
+    assert buffer.subscribe(0).reach_s == 0
+    clock.now += 1
     # A wide window starts at the oldest keyframe still kept.
     assert buffer.subscribe(60).reach_s == 11
     buffer.feed(NEXT)

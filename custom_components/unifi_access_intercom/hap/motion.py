@@ -1,42 +1,182 @@
 """Own motion detection on the Intercom's low channel.
 
 Protect has no motion detection for the Intercom, so this compares small
-grey frames (60x80 at 3 fps from the 360x480@15 low channel): when enough
-pixels change between frames, that is motion. ffmpeg decodes, scales and
-compares; Python only counts the changed pixels of each frame.
+grey pictures (90x120 at 5 fps from the 360x480@15 low channel) with a
+picture of the empty scene that it keeps learning. Comparing with the empty
+scene, not with the picture before, also finds someone who stands at the door
+or walks up slowly, and someone small at the end of the yard: what counts is
+the size of one connected spot, not how much changed in the whole picture.
+
+The Home hub looks at every recording itself and keeps only what the owner
+chose, so a needless start costs little and a missed one is a lost clip.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Final
+from typing import Final, NamedTuple
+
+import numpy as np
+from numpy.typing import NDArray
 
 from .ffmpeg import motion_args
 from .pull import Pull
 
-WIDTH: Final = 60
-HEIGHT: Final = 80
+type Grey = NDArray[np.uint8]
+type Plane = NDArray[np.float32]
+type Mask = NDArray[np.bool_]
+
+WIDTH: Final = 90
+HEIGHT: Final = 120
 FRAME: Final = WIDTH * HEIGHT
-FPS: Final = 3
-# A pixel counts as changed above this grey-level difference.
-PIXEL_THRESHOLD: Final = 25
-# Share of changed pixels that counts as motion, by sensitivity 1..100.
-MIN_AREA: Final = 0.002
-MAX_AREA: Final = 0.10
+FPS: Final = 5
+# Size of a connected spot that counts, in pixels, by sensitivity 1..100. At
+# 50 (about 40) that is a person at the other end of a yard.
+MIN_SPOT: Final = 8.0
+MAX_SPOT: Final = 200.0
+# A pixel differs from the empty scene above this grey level, more in bright
+# places, and above this many times its usual unrest (noise, leaves).
+MIN_DIFFERENCE: Final = 4.0
+BRIGHT_DIFFERENCE: Final = 0.06
+UNREST_FACTOR: Final = 4.0
+START_UNREST: Final = 1.0
+MAX_UNREST: Final = 12.0
+# The camera's exposure moves the whole picture; followed within these limits.
+EXPOSURE_OFFSET: Final = 8.0
+EXPOSURE_LIMITS: Final = (0.75, 1.33)
+# Changed pixels are gathered in cells, and touching cells make a spot.
+CELL: Final = 6
+CELL_PIXELS: Final = 5
+NEIGHBOURS: Final = [
+    (down, right) for down in (-1, 0, 1) for right in (-1, 0, 1) if down or right
+]
+# So many of the last pictures must show a spot (a raindrop shows in one).
+RECENT: Final = 4
+RECENT_NEEDED: Final = 3
+# How fast the empty scene and the unrest of its pixels are learned (share per
+# picture). The unrest of leaves in the wind takes about a minute.
+LEARN_SCENE: Final = 1 / (10 * FPS)
+LEARN_UNREST: Final = 1 / (60 * FPS)
+# What differs but has not moved for this long belongs to the scene: a parked
+# car, or the place where one was.
+STILL_FRAMES: Final = 20 * FPS
+# So many pixels moving in a spot keep all of it from counting as still:
+# someone who stands at the door moves only at the edges.
+MOVING_PIXELS: Final = 3
+# Pictures to learn from before anything counts.
+WARM_UP: Final = 2 * FPS
 # Motion is reported off only after this long without any.
-HOLD_S: Final = 10.0
+HOLD_S: Final = 20.0
 MAX_RESTART_DELAY: Final = 60.0
 
 
-def area_for_sensitivity(sensitivity: int) -> float:
-    """Map a 1..100 sensitivity to the share of pixels that must change."""
+def spot_for_sensitivity(sensitivity: int) -> float:
+    """Map a 1..100 sensitivity to the pixels a spot must have."""
     sensitivity = max(1, min(100, sensitivity))
-    return MAX_AREA - (MAX_AREA - MIN_AREA) * (sensitivity - 1) / 99
+    return float(MAX_SPOT * (MIN_SPOT / MAX_SPOT) ** ((sensitivity - 1) / 99))
+
+
+class Spot(NamedTuple):
+    """Changed pixels in a group of touching cells."""
+
+    size: int
+    cells: list[tuple[int, int]]
+
+
+def spots(changed: Mask) -> list[Spot]:
+    """Gather the changed pixels in spots."""
+    rows, columns = changed.shape[0] // CELL, changed.shape[1] // CELL
+    counts = changed.reshape(rows, CELL, columns, CELL).sum(axis=(1, 3))
+    left = {
+        (int(row), int(column)): int(counts[row, column])
+        for row, column in np.argwhere(counts >= CELL_PIXELS)
+    }
+    found = []
+    while left:
+        first, size = left.popitem()
+        cells = [first]
+        for row, column in cells:  # grows while it is read
+            for down, right in NEIGHBOURS:
+                near = (row + down, column + right)
+                if near in left:
+                    size += left.pop(near)
+                    cells.append(near)
+        found.append(Spot(size, cells))
+    return found
+
+
+class SceneWatcher:
+    """Find what does not belong to the scene, picture by picture."""
+
+    def __init__(self) -> None:
+        """Know nothing yet; the first picture is taken for the empty scene."""
+        self._scene: Plane | None = None
+        self._before: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
+        self._unrest: Plane = np.full((HEIGHT, WIDTH), START_UNREST, np.float32)
+        self._still = np.zeros((HEIGHT, WIDTH), np.uint8)
+        self._seen = 0
+
+    def look(self, picture: Grey) -> int:
+        """Return the size of the largest spot; 0 while still learning."""
+        now = picture.astype(np.float32)
+        if self._scene is None:
+            self._scene = now.copy()
+            self._before = now
+        self._seen += 1
+        warm = self._seen > WARM_UP
+        difference = np.abs(now - self._expected(now, self._scene))
+        limit = np.maximum(
+            MIN_DIFFERENCE + BRIGHT_DIFFERENCE * self._scene,
+            UNREST_FACTOR * self._unrest,
+        )
+        changed: Mask = difference > limit
+        found = spots(changed) if warm else []
+
+        step = np.abs(now - self._before)
+        self._still[~changed] = 0
+        self._keep_moving(found, step > limit)
+        self._still[changed] += 1
+        settled = self._still >= STILL_FRAMES
+        self._still[settled] = 0
+        rate = np.where(changed & warm, np.float32(0), np.float32(LEARN_SCENE))
+        rate[settled] = 1
+        self._scene += (now - self._scene) * rate
+        # From picture to picture, so that someone who stands is no unrest.
+        self._unrest += (np.minimum(step, MAX_UNREST) - self._unrest) * np.float32(
+            LEARN_UNREST
+        )
+        self._before = now
+        return max((spot.size for spot in found), default=0)
+
+    def _keep_moving(self, found: list[Spot], moved: Mask) -> None:
+        """Nothing in a spot is still while a part of it moves."""
+        for spot in found:
+            places = [
+                np.s_[
+                    row * CELL : (row + 1) * CELL, column * CELL : (column + 1) * CELL
+                ]
+                for row, column in spot.cells
+            ]
+            if sum(int(moved[place].sum()) for place in places) >= MOVING_PIXELS:
+                for place in places:
+                    self._still[place] = 0
+
+    @staticmethod
+    def _expected(now: Plane, scene: Plane) -> Plane:
+        """Return the empty scene in the exposure of this picture."""
+        ratio = float(
+            np.median(
+                (now[::3, ::3] + EXPOSURE_OFFSET) / (scene[::3, ::3] + EXPOSURE_OFFSET)
+            )
+        )
+        ratio = min(max(ratio, EXPOSURE_LIMITS[0]), EXPOSURE_LIMITS[1])
+        expected: Plane = (scene + EXPOSURE_OFFSET) * np.float32(ratio)
+        return expected - np.float32(EXPOSURE_OFFSET)
 
 
 class MotionDetector:
-    """Report motion on/off from the changed pixels of a stream."""
+    """Report motion on/off from the small pictures of a stream."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -52,21 +192,17 @@ class MotionDetector:
         """Watch ``source()``; ``on_change`` gets each motion state change."""
         self._on_change = on_change
         self.sensitivity = sensitivity
-        self._threshold = area_for_sensitivity(sensitivity) * FRAME
+        self._needed = spot_for_sensitivity(sensitivity)
         self._clock = clock
         self._rest = b""
+        self._watcher = SceneWatcher()
+        self._recent = 0
         self._last_motion = 0.0
         self.motion = False
         self.frames = 0
         self.pull = Pull(
             "Motion detection",
-            lambda: motion_args(
-                source(),
-                width=WIDTH,
-                height=HEIGHT,
-                fps=FPS,
-                threshold=PIXEL_THRESHOLD,
-            ),
+            lambda: motion_args(source(), width=WIDTH, height=HEIGHT, fps=FPS),
             self.feed,
             on_open=self._opened,
             on_outage=on_outage,
@@ -93,20 +229,26 @@ class MotionDetector:
     def _opened(self) -> None:
         """Start afresh: motion from before the gap does not go on."""
         self._rest = b""
+        self._watcher = SceneWatcher()
+        self._recent = 0
         self._set(False)  # noqa: FBT003
 
     def feed(self, data: bytes) -> None:
-        """Take ffmpeg's output: one byte per pixel, 1 where it changed."""
+        """Take ffmpeg's output: small grey pictures, one byte per pixel."""
         data = self._rest + data
         whole = len(data) - len(data) % FRAME
         self._rest = data[whole:]
         for start in range(0, whole, FRAME):
-            self._frame(data.count(1, start, start + FRAME))
+            self._frame(
+                np.frombuffer(data, np.uint8, FRAME, start).reshape(HEIGHT, WIDTH)
+            )
 
-    def _frame(self, changed: int) -> None:
+    def _frame(self, picture: Grey) -> None:
         self.frames += 1
         now = self._clock()
-        if changed >= self._threshold:
+        found = self._watcher.look(picture) >= self._needed
+        self._recent = (self._recent << 1 | found) & ((1 << RECENT) - 1)
+        if self._recent.bit_count() >= RECENT_NEEDED:
             self._last_motion = now
             self._set(True)  # noqa: FBT003
         elif self.motion and now - self._last_motion >= HOLD_S:

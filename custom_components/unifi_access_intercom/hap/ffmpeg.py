@@ -474,14 +474,11 @@ def snapshot_args(
     ]
 
 
-def motion_args(
-    source: str, *, width: int, height: int, fps: int, threshold: int
-) -> list[str]:
-    """Which pixels changed since the last small grey frame, video only.
+def motion_args(source: str, *, width: int, height: int, fps: int) -> list[str]:
+    """Small grey pictures, one byte per pixel, video only.
 
-    One byte per pixel, 1 where the grey level moved by more than
-    ``threshold``. One decoder thread and no deblocking: a third less CPU,
-    and the difference does not matter at this size.
+    One decoder thread and no deblocking: a third less CPU, and the
+    difference does not matter at this size.
     """
     return [
         "-hide_banner",
@@ -496,10 +493,7 @@ def motion_args(
         "-filter_threads",
         "1",
         "-vf",
-        (
-            f"fps={fps},scale={width}:{height},format=gray,"
-            f"tblend=all_mode=difference,lut=c0='gt(val,{threshold})'"
-        ),
+        f"fps={fps},scale={width}:{height},format=gray",
         "-f",
         "rawvideo",
         "-",
