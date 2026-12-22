@@ -49,7 +49,7 @@ Small views, for example in a notification or on the Apple Watch, use the Interc
 
 ### Recording
 
-The doorbell supports HomeKit Secure Video. A recording begins about 8 to 13 seconds before the event and ends after 3 minutes at the latest. The Home hub examines the video and keeps only clips in which it sees motion, so a Ring with nobody in the picture leaves no clip.
+The doorbell supports HomeKit Secure Video. A recording begins about 5 to 10 seconds before the event and ends after 3 minutes at the latest. The Home hub examines the video and keeps only clips in which it sees motion, so a Ring with nobody in the picture leaves no clip.
 
 Recordings start on motion. A Ring of this Call target, an attempt to open the Door and the Door opening each count as motion for 30 seconds.
 
