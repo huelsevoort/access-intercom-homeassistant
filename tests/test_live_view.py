@@ -7,6 +7,8 @@ import asyncio
 import base64
 import json
 import socket
+import sys
+import time
 from collections.abc import AsyncGenerator, Callable, Sequence
 from functools import partial
 from ipaddress import ip_network
@@ -21,7 +23,10 @@ from custom_components.unifi_access_intercom.hap import chip, ffmpeg, live_view
 from custom_components.unifi_access_intercom.hap import overlay as drawing
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
-from custom_components.unifi_access_intercom.hap.live import TalkbackReceiver
+from custom_components.unifi_access_intercom.hap.live import (
+    Reception,
+    TalkbackReceiver,
+)
 from custom_components.unifi_access_intercom.hap.live_view import LiveShared, LiveView
 from custom_components.unifi_access_intercom.hap.look import Look
 from custom_components.unifi_access_intercom.hap.overlay import (
@@ -31,6 +36,7 @@ from custom_components.unifi_access_intercom.hap.overlay import (
     VideoFacts,
     View,
 )
+from custom_components.unifi_access_intercom.hap.prebuffer import TsPrebuffer
 from custom_components.unifi_access_intercom.hap.quality import (
     Connection,
     LiveQuality,
@@ -123,13 +129,13 @@ async def test_ends_once_the_iphone_is_gone(
         sock.bind(("0.0.0.0", port))  # noqa: S104
 
 
-def report(*, lost: int, share: int, jitter: int) -> bytes:
+def report(*, lost: int, share: int, jitter: int, sent: bytes = bytes(8)) -> bytes:
     """What a controller reports about the video, and other things it says.
 
     It asks for a keyframe, for 1000 kbit/s, and says something unknown.
     """
     block = (5).to_bytes(4) + bytes([share]) + lost.to_bytes(3, signed=True)
-    block += bytes(4) + jitter.to_bytes(4) + bytes(8)
+    block += bytes(4) + jitter.to_bytes(4) + sent
     keyframe = b"\x81\xce\0\x02" + bytes(8)
     bitrate = b"\x83\xcd\0\x04" + bytes(12) + (3 << 26 | 125_000 << 9).to_bytes(4)
     unknown = b"\x8f\xce\0\x02" + bytes(8)
@@ -177,12 +183,41 @@ async def test_diagnostics_say_how_the_video_arrives(
             "jitter": 900,
             "worst_jitter": 2700,
             "keyframe_requests": 2,
+            "round_trip_ms": None,
             "wanted_kbps": 1000,
             "other_feedback": {"picture 15": 2},
         },
         "keyframes_on_request": 0,  # the camera's own video has its own rhythm
+        "from_buffer": False,
+        "seconds_until": {},
+        "kbps": None,
         "chip": [],
     }
+
+
+def test_reports_tell_the_way_there_and_back() -> None:
+    reception = Reception.of({"v_srtp_key": base64.b64encode(KEY).decode()})
+    assert reception is not None
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+
+    def hears(took: float, share: int = 0) -> Any:
+        # ffmpeg's report was sent so long ago, and waited there for 2 s.
+        sent = round((time.time() + 2208988800 - 2 - took) * 65536) % (1 << 32)
+        times = sent.to_bytes(4) + (2 * 65536).to_bytes(4)
+        data = report(lost=1, share=share, jitter=0, sent=times)
+        reception.packet(phone.protect_rtcp(data))
+        return reception.facts()["round_trip_ms"]
+
+    assert reception.take_loss() is None
+    assert hears(0.05) == pytest.approx((50, 50, 50), abs=8)
+    assert hears(0.3, 64) == pytest.approx((300, 50, 300), abs=8)
+    assert hears(0.1) == pytest.approx((100, 50, 300), abs=8)
+    assert hears(60) == pytest.approx((100, 50, 300), abs=8)  # nonsense
+    # The worst since it was asked for last.
+    assert reception.take_loss() == 25
+    assert reception.take_loss() is None
 
 
 async def test_ends_if_nobody_ever_reports(
@@ -639,7 +674,8 @@ def chip_log(
 
 
 @pytest.mark.parametrize(
-    ("height", "source", "kbps"), [(1600, HIGH, 6000), (360, MEDIUM, 3840)]
+    ("height", "source", "asked"),
+    [(1600, HIGH, {}), (360, MEDIUM, {}), (1600, HIGH, {"a_packet_time": b"\x3c"})],
 )
 async def test_the_chip_draws_cards_into_the_full_picture(
     view: Open,
@@ -648,9 +684,9 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     chip_log: Path,
     height: int,
     source: str,
-    kbps: int,
+    asked: dict[str, Any],
 ) -> None:
-    shown = view(height=height)
+    shown = view(height=height, **asked)
     assert await shown.start()
     await until(lambda: chip_log.exists() and chip_log.read_text())
     assert shared.encoder.active
@@ -659,9 +695,138 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     await shown.stop()
     assert not shared.encoder.active
     args, cards = json.loads(chip_log.read_text())
-    assert args[:4] == ["--fps", "30", "--kbps", str(kbps)]
+    # It starts with little, and with less when away.
+    assert args[:4] == ["--fps", "30", "--kbps", "1000" if asked else "2000"]
+    assert "--start" not in args
     assert source in args
     assert cards > 1000
+
+
+# Says what the buffer has, then that a picture was sent; notes the bitrates.
+STARTED = f"""
+import json, os, struct, sys
+sys.path.insert(0, {str(Path(chip.__file__).parent)!r})
+import chip
+args = sys.argv[1:]
+stored = os.read(int(args[args.index("--start") + 1]), 1 << 20)
+def tell(what):
+    print("pace " + json.dumps(what), file=sys.stderr, flush=True)
+tell({{"news": "first"}})
+tell({{"news": "live"}})
+tell({{"stored": len(stored), "args": args[:args.index("--")]}})
+data = bytearray()
+while block := sys.stdin.buffer.read1():
+    data += block
+    while data:
+        if data.startswith(chip.bitrate_message(0)[:2]) and len(data) > 5:
+            tell({{"kbps": struct.unpack_from("<I", data, 2)[0]}})
+            del data[:6]
+        elif chip.read_cards(data) is None:
+            break
+"""
+
+
+@pytest.mark.parametrize("height", [1600, 720])
+async def test_a_view_starts_with_the_video_buffer(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    height: int,
+) -> None:
+    monkeypatch.setattr(live_view, "ADAPT_S", 0.02)
+    chip_log.with_name("chip.py").write_text(STARTED)
+    keyframe = bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff")
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shown = view(height=height)
+    assert await shown.start()
+    assert not shown.facts()["from_buffer"]  # it is empty
+    await shown.stop()
+
+    shared.buffer.feed(keyframe)
+    if height != 1600:
+        # Without the picture processor, Medium has to come from the camera.
+        shown = view(height=height)
+        assert await shown.start()
+        assert not shown.facts()["from_buffer"]
+        await shown.stop()
+        shared.encoder.scales = True
+    shown = view(height=height)
+    assert await shown.start()
+    most = 6000 if height == 1600 else 3840
+
+    def facts() -> Any:
+        return shown.facts()
+
+    await until(lambda: facts()["chip"][-1:] == [{"kbps": most}])
+    assert facts()["kbps"] == most
+    assert facts()["from_buffer"]
+    assert list(facts()["seconds_until"]) == ["first", "live"]
+    assert 0 < facts()["seconds_until"]["first"] < 10
+    told, *rates = facts()["chip"]
+    assert told["stored"] == 188
+    # Medium is made of the buffer's High.
+    smaller = told["args"][4:-2]
+    assert smaller == ([] if height == 1600 else ["--height", "1280"])
+    assert [rate["kbps"] for rate in rates] == ([4000, most] if most > 4000 else [most])
+    assert shared.buffer.pull.watched
+    await shown.stop()
+    assert not shared.buffer.pull.watched
+    shown._told("first")  # one more on its way
+
+
+@pytest.mark.usefixtures("chip_log")
+async def test_a_stream_that_cannot_be_read_in_haste_gets_more_time(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    ended: MagicMock,
+    notes: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chip_log.with_name("chip.py").write_text(ARGS + "sys.exit(3)")
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shared.buffer.feed(bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff"))
+    # The program ends by itself.
+    real = asyncio.create_subprocess_exec
+
+    async def started(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await real(*args, **kwargs)
+        assert process.stdin is not None
+        process.stdin.close()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", started)
+    monkeypatch.setattr(shared, "cards", lambda *_: [])
+    shared.look = lambda: Look(brightness=30)
+    shared.encoder.tones = True
+    assert await view(height=1600).start()
+    # Without haste there is nothing else to try: the camera is not there.
+    await until(lambda: ended.called)
+    hasty, patient = chip_log.read_text().split("]][[")
+    assert "500000" in hasty
+    assert "500000" not in patient
+    assert "--start" in patient
+    assert sum("needs more time" in note for note in notes) == 1
+    assert not shared.hasty
+    assert not shared.encoder.paused
+
+
+@pytest.mark.usefixtures("chip_log")
+async def test_nothing_is_left_behind_if_the_chip_cannot_start(
+    view: Open, shared: LiveShared, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shared.buffer.feed(bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff"))
+    monkeypatch.setattr(sys, "executable", "/nonexistent/python")
+
+    def files() -> int:
+        return len(list(Path("/proc/self/fd").iterdir()))
+
+    before = files()
+    assert not await view(height=1600).start()
+    assert files() <= before
+    assert not shared.buffer.pull.watched
 
 
 # Without cards nothing comes on stdin at first.

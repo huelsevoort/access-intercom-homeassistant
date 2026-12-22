@@ -21,10 +21,10 @@ import itertools
 import logging
 import time
 from collections.abc import Callable, Hashable, Iterator
-from typing import Final, NamedTuple
+from typing import IO, Final, NamedTuple
 
 from .ffmpeg import prebuffer_args
-from .pull import Pull
+from .pull import Pull, enlarge
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +38,8 @@ VIDEO_PID: Final = 0x100
 MAX_BACKLOG: Final = 32 * 1024 * 1024
 # A keyframe older than this is no picture of now (the stream hangs).
 MAX_KEYFRAME_AGE_S: Final = 12.0
+# Without anything new for this long, the stream does not flow.
+FLOWING_S: Final = 2.0
 # Less of the stream says too little about its rate.
 MIN_RATE_S: Final = 2.0
 
@@ -208,7 +210,9 @@ class TsPrebuffer:
         self._forget_old()
         for replay in list(self._replays):
             if not replay.put(data):
-                _LOGGER.warning("A recording fell too far behind the stream, ending it")
+                _LOGGER.warning(
+                    "A recording or live view fell too far behind the stream, ending it"
+                )
                 self._replays.remove(replay)
 
     def _forget_old(self) -> None:
@@ -246,6 +250,43 @@ class TsPrebuffer:
         """Stop feeding a replay."""
         with contextlib.suppress(ValueError):
             self._replays.remove(replay)
+
+    @property
+    def flowing(self) -> bool:
+        """Whether a live view can start from here: a keyframe, and more comes."""
+        return (
+            bool(self._ring)
+            and self._ring[-1].arrived >= self._clock() - FLOWING_S
+            and any(chunk.key for chunk in self._ring)
+        )
+
+    async def pour(self, pipe: IO[bytes]) -> None:
+        """Write everything from the newest keyframe on into a pipe, and close it.
+
+        Ends when the reader closes its end: it has seen enough.
+        """
+        loop = asyncio.get_running_loop()
+        # It holds megabytes at first.
+        enlarge(pipe.fileno())
+        transport, protocol = await loop.connect_write_pipe(
+            asyncio.streams.FlowControlMixin, pipe
+        )
+        writer = asyncio.StreamWriter(transport, protocol, None, loop)
+        replay = self.subscribe(0)
+        self.pull.watched += 1
+        try:
+            data: bytes | None = replay.head
+            while data is not None and not transport.is_closing():
+                writer.write(data)
+                await writer.drain()
+                data = await replay.next()
+        except ConnectionError:
+            pass  # closed while something was still on the way
+        finally:
+            self.pull.watched -= 1
+            self.unsubscribe(replay)
+            if not transport.is_closing():
+                transport.abort()
 
     def recent(
         self, back_s: float, max_age_s: float = MAX_KEYFRAME_AGE_S

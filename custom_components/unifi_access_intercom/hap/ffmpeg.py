@@ -34,6 +34,10 @@ RTSP_INPUT: Final = (
     "-timeout",
     str(RTSP_TIMEOUT_US),
 )
+# ffmpeg looks at a stream until it has seen a keyframe, but for 5 s at most. This
+# makes it half a second. It then knows the size only from what the camera says
+# about the stream beforehand.
+HASTY_INPUT: Final = ("-analyzeduration", "500000")
 # What a snapshot is made of when it does not come from the stream itself.
 TS_INPUT: Final = ("-f", "mpegts", "-i", "pipe:0")
 JPEG_INPUT: Final = ("-f", "mjpeg", "-i", "pipe:0")
@@ -138,7 +142,18 @@ DAY_FPS: Final = 15
 # also its bitrate; smaller ones get less by their area.
 CHIP_FPS: Final = 30
 CHIP_KBPS: Final = 6000
+# When a view starts, only so much: the first picture is small then and there at
+# once. ``Bandwidth`` raises it.
+CHIP_FIRST_KBPS: Final = 2000
+CHIP_FIRST_KBPS_AWAY: Final = 1000
 CHIP_PROGRAM: Final = Path(__file__).with_name("chip.py")
+# Runs a program from the bytecode that Home Assistant keeps of it. Python
+# itself compiles a program anew every time, which takes a Pi a quarter second.
+_LAUNCH: Final = (
+    "import sys, importlib.util as u; sys.argv.pop(0); "
+    "s = u.spec_from_file_location('__main__', sys.argv[0]); "
+    "s.loader.exec_module(u.module_from_spec(s))"
+)
 # Video between ffmpeg and ``chip.py``. Without ``nobuffer``: it drops the
 # keyframe that was read for probing.
 CHIP_OUTPUT: Final = ("-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1")
@@ -315,22 +330,32 @@ def chip_command(  # noqa: PLR0913
     source: str,
     config: dict[str, object],
     *,
-    height: int,
+    kbps: int,
     gain_db: float,
     restarts: int = 0,
     ffmpeg: str = "ffmpeg",
     look: Look = NEUTRAL,
+    height: int = 0,
+    start: int | None = None,
+    hasty: bool = True,
 ) -> list[str]:
     """Return the live view with cards and look made on the Pi's video chip.
 
     ``chip.py`` runs two ffmpegs: the first gets video and sound from the
     camera and sends the sound, the second sends the chip's video. The cards
-    come on stdin.
+    come on stdin. It makes larger pictures ``height`` lines high. ``start`` is
+    a pipe with what the video buffer has of ``source``; then ffmpeg need not wait
+    for a keyframe, and if it is ``hasty`` it does not.
     """
     quiet = ("-hide_banner", "-loglevel", "error")
     camera = [
-        *(ffmpeg, *quiet, *input_args(source)),
-        *("-map", "0:v:0", "-c:v", "copy", *CHIP_OUTPUT),
+        *(ffmpeg, *quiet),
+        *(HASTY_INPUT if start is not None and hasty else ()),
+        *input_args(source),
+        *("-map", "0:v:0", "-c:v", "copy"),
+        # Not only from the next keyframe on: the buffer has the one before.
+        *(("-copyinkf:v",) if start is not None else ()),
+        *CHIP_OUTPUT,
         *_audio_output(config, restarts, gain_db),
     ]
     sender = [
@@ -338,7 +363,15 @@ def chip_command(  # noqa: PLR0913
         *("-c:v", "copy", "-bsf:v", "h264_mp4toannexb"),
         *_video_output(config, restarts),
     ]
-    return _chip(camera, sender, height, look)
+    more = ["--height", str(height)] if height else []
+    if start is not None:
+        more += ["--start", str(start)]
+    return _chip(camera, sender, kbps, look, more)
+
+
+def chip_kbps(height: int) -> int:
+    """Return the full bitrate of a picture of this height."""
+    return CHIP_KBPS * height**2 // HEIGHTS[-1] ** 2
 
 
 def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str]:
@@ -351,16 +384,21 @@ def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str
         *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
     ]
     sender = [ffmpeg, *quiet, *CHIP_INPUT, "-c", "copy", "-f", "null", "-"]
-    return _chip(camera, sender, HEIGHTS[-1], look)
+    return _chip(camera, sender, CHIP_KBPS, look)
 
 
-def _chip(camera: list[str], sender: list[str], height: int, look: Look) -> list[str]:
+def _chip(
+    camera: list[str],
+    sender: list[str],
+    kbps: int,
+    look: Look,
+    more: Sequence[str] = (),
+) -> list[str]:
     tone = look.tone_for_chip()
-    kbps = CHIP_KBPS * height**2 // HEIGHTS[-1] ** 2
     # Isolated: neither the environment nor files next to it are imported.
     return [
-        *(sys.executable, "-I", str(CHIP_PROGRAM)),
-        *("--fps", str(CHIP_FPS), "--kbps", str(kbps)),
+        *(sys.executable, "-I", "-c", _LAUNCH, str(CHIP_PROGRAM)),
+        *("--fps", str(CHIP_FPS), "--kbps", str(kbps), *more),
         *(("--tone", tone) if tone else ()),
         *("--", *camera, "--", *sender),
     ]

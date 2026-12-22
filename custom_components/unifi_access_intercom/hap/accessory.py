@@ -229,6 +229,7 @@ class IntercomDoorbell(Camera):
             prebuffer=prebuffer,
             note=hooks.note,
         )
+        self._live.buffer = self.recorder.prebuffer
         super().__init__(doorbell_options(address, self.recorder), driver, name)
         bell = self.add_preload_service("Doorbell")
         # Scrypted and native doorbells mark it as the primary service.

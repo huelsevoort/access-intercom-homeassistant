@@ -29,6 +29,8 @@ _LOGGER = logging.getLogger(__name__)
 PIPE_SIZE: Final = 1 << 20
 DEFAULT_PIPE_SIZE: Final = 1 << 16
 POLL_S: Final = 0.2
+# While someone watches what comes (``Pull.watched``), they need it sooner.
+WATCHED_POLL_S: Final = 0.05
 # Poll a pipe that could not be made large often enough for this many bytes
 # a second (the high channel has about 850 kB/s, more in bursts).
 PEAK_RATE: Final = 4_000_000
@@ -40,7 +42,7 @@ HEALTHY_S: Final = 30.0
 OUTAGE_S: Final = 600.0
 
 
-def _enlarge(pipe: int) -> int:
+def enlarge(pipe: int) -> int:
     """Make a pipe large where the system allows it; return its size."""
     try:
         return fcntl.fcntl(pipe, fcntl.F_SETPIPE_SZ, PIPE_SIZE)
@@ -84,6 +86,8 @@ class Pull:
         self._data_since: float | None = None
         self._outage_since: float | None = None
         self._outage_reported = False
+        # How many want the data as soon as it is there.
+        self.watched = 0
         self.restarts = 0
         self.last_error: str | None = None
 
@@ -169,11 +173,11 @@ class Pull:
 
     async def _read(self, output: int) -> str:
         os.set_blocking(output, False)
-        size = _enlarge(output)
+        size = enlarge(output)
         pause = min(POLL_S, size / PEAK_RATE)
         heard = self._clock()
         while True:
-            await asyncio.sleep(pause)
+            await asyncio.sleep(min(pause, WATCHED_POLL_S) if self.watched else pause)
             try:
                 data = os.read(output, size)
             except BlockingIOError:

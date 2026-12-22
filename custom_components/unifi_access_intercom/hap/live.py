@@ -13,6 +13,7 @@ import asyncio
 import base64
 import logging
 import socket
+import time
 from collections import Counter
 from collections.abc import Callable
 from typing import Any, Final, Self
@@ -28,6 +29,10 @@ MAX_BURST: Final = 32
 RTCP_TYPES: Final = range(192, 224)
 _REPORTS: Final = {200: 28, 201: 8}  # where their blocks start (RFC 3550)
 _REPORT_BLOCK: Final = 24
+# ffmpeg's reports tell the time as in NTP: seconds since 1900.
+_NTP_EPOCH: Final = 2208988800
+# A longer way there and back is no measurement but nonsense in a report.
+MAX_ROUND_TRIP_S: Final = 10
 # What else it may ask for, by kind and format (RFC 4585 and 5104).
 _FEEDBACK: Final = {205: "transport", 206: "picture"}
 _KEYFRAME_REQUESTS: Final = {(206, 1), (206, 4)}  # PLI, FIR
@@ -152,6 +157,9 @@ class Reception:
         # Packets that never arrived, and the worst share between two reports.
         self.lost = 0
         self.worst_loss_percent = 0
+        self._loss: int | None = None
+        # The way there and back, if the reports tell; last, shortest, longest.
+        self.round_trip_ms: tuple[int, int, int] | None = None
         # As reported. By RFC 3550 the unit is 1/90000 s, but then the Home app on
         # a Mac reported ten times what ping measured on the same way.
         self.jitter = 0
@@ -170,6 +178,11 @@ class Reception:
         except (KeyError, ValueError, pylibsrtp.Error) as err:
             _LOGGER.debug("Cannot read the controller's reports: %s", type(err))
             return None
+
+    def take_loss(self) -> int | None:
+        """Return the worst share lost since the last call; None without a report."""
+        loss, self._loss = self._loss, None
+        return loss
 
     def packet(self, data: bytes) -> bool:
         """Take one packet with one or more reports.
@@ -207,11 +220,24 @@ class Reception:
             return
         self.reports += 1
         self.lost = int.from_bytes(block[5:8], signed=True)
-        self.worst_loss_percent = max(
-            self.worst_loss_percent, round(block[4] * 100 / 256)
-        )
+        loss = round(block[4] * 100 / 256)
+        self._loss = max(self._loss or 0, loss)
+        self.worst_loss_percent = max(self.worst_loss_percent, loss)
         self.jitter = int.from_bytes(block[12:16])
         self.worst_jitter = max(self.worst_jitter, self.jitter)
+        self._round_trip(int.from_bytes(block[16:20]), int.from_bytes(block[20:24]))
+
+    def _round_trip(self, sent: int, waited: int) -> None:
+        """Work out how long ffmpeg's last report was on its way, and this one.
+
+        In 1/65536 s: when it was sent, and how long this one came after it.
+        """
+        now = round((time.time() + _NTP_EPOCH) * 65536)
+        took = (now - sent - waited) % (1 << 32) / 65536
+        if sent and took < MAX_ROUND_TRIP_S:
+            ms = round(took * 1000)
+            _, least, most = self.round_trip_ms or (ms, ms, ms)
+            self.round_trip_ms = (ms, min(least, ms), max(most, ms))
 
     def facts(self) -> dict[str, object]:
         """For the diagnostics."""
@@ -222,6 +248,7 @@ class Reception:
             "worst_loss_percent": self.worst_loss_percent,
             "jitter": self.jitter,
             "worst_jitter": self.worst_jitter,
+            "round_trip_ms": self.round_trip_ms,
             "keyframe_requests": self.keyframe_requests,
             "wanted_kbps": self.wanted_kbps,
             "other_feedback": dict(self.other_feedback),
