@@ -112,6 +112,7 @@ class TalkbackReceiver:
         )
         self._on_payload = on_payload
         self._listener = UdpListener(loop, controller, self._packet)
+        self.opened_at = loop.time()
         self.on_heard: Callable[[], None] = lambda: None
         self.rejected = 0
 

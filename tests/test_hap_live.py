@@ -9,6 +9,7 @@ import contextlib
 import json
 import shutil
 import socket
+import struct
 import subprocess
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -18,6 +19,7 @@ from uuid import UUID, uuid4
 
 import pylibsrtp
 import pytest
+from pyhap import camera, tlv
 
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap import live
@@ -210,6 +212,51 @@ async def test_a_new_session_with_the_same_id_survives_the_end_of_the_old(
     assert doorbell.sessions[session_id] is renewed
     # Free for a new live view, unless there is one already.
     assert available.called is not started
+
+
+def ask_for_live_view(doorbell: IntercomDoorbell) -> UUID:
+    """Send what an iPhone sends before it starts a live view."""
+    session_id = uuid4()
+    keys = tlv.encode(
+        *(camera.SETUP_SRTP_PARAM["CRYPTO"], b"\0"),
+        *(camera.SETUP_SRTP_PARAM["MASTER_KEY"], KEY[:16]),
+        *(camera.SETUP_SRTP_PARAM["MASTER_SALT"], KEY[16:]),
+    )
+    address = tlv.encode(
+        *(camera.SETUP_ADDR_INFO["ADDRESS_VER"], b"\0"),
+        *(camera.SETUP_ADDR_INFO["ADDRESS"], b"127.0.0.1"),
+        *(camera.SETUP_ADDR_INFO["VIDEO_RTP_PORT"], struct.pack("<H", 9)),
+        *(camera.SETUP_ADDR_INFO["AUDIO_RTP_PORT"], struct.pack("<H", 9)),
+    )
+    doorbell.set_endpoints(
+        tlv.encode(
+            *(camera.SETUP_TYPES["SESSION_ID"], session_id.bytes),
+            *(camera.SETUP_TYPES["ADDRESS"], address),
+            *(camera.SETUP_TYPES["VIDEO_SRTP_PARAM"], keys),
+            *(camera.SETUP_TYPES["AUDIO_SRTP_PARAM"], keys),
+            to_base64=True,
+        ),
+        stream_idx=0,
+    )
+    return session_id
+
+
+async def test_live_views_that_never_start_leave_no_open_ports(
+    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Home app was closed, or the iPhone left the network, in between."""
+    ask_for_live_view(doorbell)
+    before = len(list(Path("/proc/self/fd").iterdir()))
+    waiting = ask_for_live_view(doorbell)
+    watched = ask_for_live_view(doorbell)
+    doorbell.sessions[watched]["live"] = MagicMock(stop=AsyncMock())
+    assert len(doorbell.sessions) == 3
+    monkeypatch.setattr(module, "UNSTARTED_S", -1)
+    for _ in range(20):
+        last = ask_for_live_view(doorbell)
+    assert waiting not in doorbell.sessions
+    assert set(doorbell.sessions) == {watched, last}
+    assert len(list(Path("/proc/self/fd").iterdir())) <= before + 1
 
 
 async def test_asking_twice_starts_one_live_view(
