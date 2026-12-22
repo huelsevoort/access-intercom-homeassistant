@@ -1,0 +1,10 @@
+name: Chip test
+version: "1"
+slug: chip_test
+description: Temporary measurement of live views, delete after use
+arch: [aarch64]
+startup: once
+boot: manual
+video: true
+map:
+  - share:rw
