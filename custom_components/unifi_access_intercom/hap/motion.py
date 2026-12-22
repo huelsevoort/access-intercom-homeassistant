@@ -22,10 +22,10 @@ from numpy.typing import NDArray
 
 from .ffmpeg import motion_args
 from .pull import Pull
+from .zones import Alert, Mask, MotionSetup, ZoneWatcher
 
 type Grey = NDArray[np.uint8]
 type Plane = NDArray[np.float32]
-type Mask = NDArray[np.bool_]
 
 WIDTH: Final = 90
 HEIGHT: Final = 120
@@ -51,9 +51,6 @@ CELL_PIXELS: Final = 5
 NEIGHBOURS: Final = [
     (down, right) for down in (-1, 0, 1) for right in (-1, 0, 1) if down or right
 ]
-# So many of the last pictures must show a spot (a raindrop shows in one).
-RECENT: Final = 4
-RECENT_NEEDED: Final = 3
 # How fast the empty scene and the unrest of its pixels are learned (share per
 # picture). The unrest of leaves in the wind takes about a minute.
 LEARN_SCENE: Final = 1 / (10 * FPS)
@@ -106,19 +103,33 @@ def spots(changed: Mask) -> list[Spot]:
     return found
 
 
+def _place(cell: tuple[int, int]) -> tuple[slice, slice]:
+    row, column = cell
+    return np.s_[row * CELL : (row + 1) * CELL, column * CELL : (column + 1) * CELL]
+
+
+def _mask_of(spot: Spot, changed: Mask) -> Mask:
+    mask = np.zeros_like(changed)
+    for place in map(_place, spot.cells):
+        mask[place] = changed[place]
+    return mask
+
+
 class SceneWatcher:
     """Find what does not belong to the scene, picture by picture."""
 
-    def __init__(self) -> None:
+    def __init__(self, looked_at: Mask | None = None) -> None:
         """Know nothing yet; the first picture is taken for the empty scene."""
+        self._looked_at = looked_at
         self._scene: Plane | None = None
         self._before: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
         self._unrest: Plane = np.full((HEIGHT, WIDTH), START_UNREST, np.float32)
         self._still = np.zeros((HEIGHT, WIDTH), np.uint8)
         self._seen = 0
+        self.largest = 0
 
-    def look(self, picture: Grey) -> int:
-        """Return the size of the largest spot; 0 while still learning."""
+    def look(self, picture: Grey, needed: float) -> list[Mask]:
+        """Return the spots of at least this size; none while still learning."""
         now = picture.astype(np.float32)
         if self._scene is None:
             self._scene = now.copy()
@@ -131,7 +142,8 @@ class SceneWatcher:
             UNREST_FACTOR * self._unrest,
         )
         changed: Mask = difference > limit
-        found = spots(changed) if warm else []
+        seen = changed if self._looked_at is None else changed & self._looked_at
+        found = spots(seen) if warm else []
 
         step = np.abs(now - self._before)
         self._still[~changed] = 0
@@ -147,17 +159,13 @@ class SceneWatcher:
             LEARN_UNREST
         )
         self._before = now
-        return max((spot.size for spot in found), default=0)
+        self.largest = max((spot.size for spot in found), default=0)
+        return [_mask_of(s, seen) for s in found if s.size >= needed]
 
     def _keep_moving(self, found: list[Spot], moved: Mask) -> None:
         """Nothing in a spot is still while a part of it moves."""
         for spot in found:
-            places = [
-                np.s_[
-                    row * CELL : (row + 1) * CELL, column * CELL : (column + 1) * CELL
-                ]
-                for row, column in spot.cells
-            ]
+            places = [_place(cell) for cell in spot.cells]
             if sum(int(moved[place].sum()) for place in places) >= MOVING_PIXELS:
                 for place in places:
                     self._still[place] = 0
@@ -184,20 +192,26 @@ class MotionDetector:
         on_change: Callable[[bool], None],
         *,
         sensitivity: int = 50,
+        setup: MotionSetup | None = None,
+        on_alert: Callable[[Alert], None] = lambda _alert: None,
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
         note: Callable[[str], None] = lambda _text: None,
         on_outage: Callable[[str | None], None] = lambda _reason: None,
     ) -> None:
-        """Watch ``source()``; ``on_change`` gets each motion state change."""
+        """Watch ``source()``; ``on_change`` gets each motion state change.
+
+        ``on_alert`` gets each beginning, also in the zones of ``setup``.
+        """
         self._on_change = on_change
         self.sensitivity = sensitivity
         self._needed = spot_for_sensitivity(sensitivity)
         self._clock = clock
         self._rest = b""
-        self._watcher = SceneWatcher()
-        self._recent = 0
-        self._last_motion = 0.0
+        self._zones = ZoneWatcher(
+            setup or MotionSetup(), (WIDTH, HEIGHT), HOLD_S, on_alert
+        )
+        self._watcher = SceneWatcher(self._zones.looked_at)
         self.motion = False
         self.frames = 0
         self.pull = Pull(
@@ -229,8 +243,8 @@ class MotionDetector:
     def _opened(self) -> None:
         """Start afresh: motion from before the gap does not go on."""
         self._rest = b""
-        self._watcher = SceneWatcher()
-        self._recent = 0
+        self._watcher = SceneWatcher(self._zones.looked_at)
+        self._zones.reset()
         self._set(False)  # noqa: FBT003
 
     def feed(self, data: bytes) -> None:
@@ -245,14 +259,9 @@ class MotionDetector:
 
     def _frame(self, picture: Grey) -> None:
         self.frames += 1
-        now = self._clock()
-        found = self._watcher.look(picture) >= self._needed
-        self._recent = (self._recent << 1 | found) & ((1 << RECENT) - 1)
-        if self._recent.bit_count() >= RECENT_NEEDED:
-            self._last_motion = now
-            self._set(True)  # noqa: FBT003
-        elif self.motion and now - self._last_motion >= HOLD_S:
-            self._set(False)  # noqa: FBT003
+        found = self._watcher.look(picture, self._needed)
+        self._zones.judge(found, self._clock())
+        self._set(self._zones.motion)
 
     def _set(self, motion: bool) -> None:  # noqa: FBT001
         if motion is not self.motion:

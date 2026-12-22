@@ -36,6 +36,7 @@ from .entity import (
     topology_item_ids,
 )
 from .homekit import HomeKitDoorbells, async_register_qr_view
+from .motion_zones import async_register_zones_views
 from .overlay import async_register_overlay_views
 from .services import async_setup_services
 
@@ -62,6 +63,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa:
     async_register_qr_view(hass)
     async_register_crop_views(hass)
     async_register_overlay_views(hass)
+    async_register_zones_views(hass)
     return True
 
 

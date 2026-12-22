@@ -27,6 +27,8 @@ CONF_PROTECT_API_KEY: Final = "protect_api_key"
 CONF_AUDIO_GAIN: Final = "audio_gain_db"
 CONF_MOTION_DETECTION: Final = "motion_detection"
 CONF_MOTION_SENSITIVITY: Final = "motion_sensitivity"
+# Zones, and what motion sets off (``hap/zones.py``).
+CONF_MOTION_SETUP: Final = "motion_setup"
 # The part of the picture previews show, as fractions; missing for all of it.
 CONF_PREVIEW_CROP: Final = "preview_crop"
 CONF_PREVIEW_CROP_CAMERA: Final = "preview_crop_camera"

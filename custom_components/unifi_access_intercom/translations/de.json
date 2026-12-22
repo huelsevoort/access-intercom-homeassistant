@@ -146,6 +146,21 @@
             "name": "Art des Auslösers"
           }
         }
+      },
+      "motion": {
+        "name": "Bewegung",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "motion": "Bewegung",
+              "zone_motion": "Bewegung in einer Zone",
+              "trespass": "Betreten"
+            }
+          },
+          "zone": {
+            "name": "Zone"
+          }
+        }
       }
     },
     "select": {
@@ -380,6 +395,7 @@
         "title": "Was möchtest du ändern?",
         "menu_options": {
           "settings": "Mikrofon, Bewegung und Nachtbild",
+          "zones": "Bewegungszonen und Ereignisse",
           "crop": "Bildausschnitt der Vorschau",
           "overlay": "Infoboxen im Bild"
         }
@@ -415,7 +431,8 @@
     },
     "progress": {
       "crop_page": "{link}Bildausschnitt wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Nach dem Speichern geht es hier von selbst weiter.",
-      "overlay_page": "{link}Infoboxen auswählen und platzieren{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Sobald du dort gespeichert hast, geht es hier von selbst weiter."
+      "overlay_page": "{link}Infoboxen auswählen und platzieren{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Sobald du dort gespeichert hast, geht es hier von selbst weiter.",
+      "zones_page": "{link}Zonen zeichnen und Ereignisse wählen{link_end}\n\nDie Seite öffnet sich in einem neuen Fenster. Sobald du dort gespeichert hast, geht es hier von selbst weiter."
     }
   },
   "config_subentries": {

@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Motion zones</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --card: #fff; --text: #1c1c1c;
+    --muted: #5e5e5e; --line: #d5d5d5; --accent: #006fff; --on: #fff;
+    --include: #1fa34a; --exclude: #d63a3a; --trespass: #e08600; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --card: #1c1c1c;
+    --text: #e6e6e6; --muted: #a0a0a0; --line: #3a3a3a; --accent: #4797ff; --on: #04162e; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 16px 32px; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  h2 { font-size: .95rem; margin: 0 0 8px; }
+  p { margin: 0 0 16px; color: var(--muted); }
+  small { display: block; color: var(--muted); font-size: .85rem; }
+  .cols { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+  #left { flex: 1 1 320px; min-width: 0; display: flex; justify-content: center; }
+  aside { flex: 1 1 320px; min-width: 0; }
+  #stage { position: relative; border-radius: 8px; overflow: hidden; background: #000; line-height: 0;
+    user-select: none; -webkit-user-select: none; }
+  #stage img { display: block; max-width: 100%; max-height: 76vh; pointer-events: none; }
+  #draw { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  polygon { fill: var(--c); fill-opacity: .22; fill-rule: evenodd; stroke: var(--c); stroke-width: 2; cursor: pointer; }
+  polygon.on { fill-opacity: .34; stroke-width: 3; cursor: move; }
+  polygon[data-m=exclude] { stroke-dasharray: 8 5; }
+  .grip { fill: transparent; cursor: grab; }
+  .dot { fill: #fff; stroke: var(--c); stroke-width: 3; pointer-events: none; }
+  .mid .dot { fill: var(--c); stroke: #fff; stroke-width: 1.5; }
+  g:focus, polygon:focus { outline: none; }
+  g:focus-visible .dot { stroke: var(--accent); stroke-width: 5; }
+  polygon:focus-visible { stroke: #fff; }
+  [data-m=include] { --c: var(--include); } [data-m=exclude] { --c: var(--exclude); }
+  [data-m=trespass] { --c: var(--trespass); }
+  label { display: flex; gap: 12px; align-items: center; min-height: 44px; cursor: pointer; }
+  input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(--accent); margin: 0; }
+  input[type=checkbox]:disabled + span { opacity: .5; }
+  input[type=text] { font: inherit; flex: 1; min-width: 0; min-height: 44px; padding: 8px 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  .box { border: 1px solid var(--line); background: var(--card); border-radius: 8px;
+    padding: 12px 16px; margin-bottom: 16px; }
+  button { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  #list button { display: flex; gap: 12px; align-items: center; width: 100%; text-align: left; margin-bottom: 8px; }
+  #list button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  #list b { font-weight: 500; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #list small { flex: none; }
+  .swatch { width: 14px; height: 14px; border-radius: 4px; background: var(--c); flex: none; }
+  #what { margin-top: 8px; }
+  #adds button { display: flex; gap: 8px; align-items: center; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #save { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  #status:empty { display: none; }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <h1 data-t="title"></h1>
+  <p id="intro" data-t="intro"></p>
+  <p id="off" data-t="off" hidden></p>
+  <div class="cols" id="editor" hidden>
+    <div id="left"><div id="stage"><img id="photo" alt=""><svg id="draw" role="group"></svg></div></div>
+    <aside>
+      <div class="box"><h2 data-t="zones"></h2>
+        <div id="list"></div>
+        <div class="row" id="adds">
+          <button data-m="include"><i class="swatch"></i><span data-t="addInclude"></span></button>
+          <button data-m="exclude"><i class="swatch"></i><span data-t="addExclude"></span></button>
+          <button data-m="trespass"><i class="swatch"></i><span data-t="addTrespass"></span></button>
+        </div></div>
+      <div class="box" id="zone" hidden>
+        <label><span data-t="name"></span><input type="text" id="name" autocomplete="off"></label>
+        <small id="what"></small>
+        <div id="acts">
+          <label><input type="checkbox" id="zevent"><span data-t="event"></span></label>
+          <label><input type="checkbox" id="zring"><span data-t="ring"></span></label></div>
+        <small data-t="corners"></small>
+        <div class="row" style="margin-top:12px"><button id="remove" data-t="remove"></button></div>
+      </div>
+      <div class="box"><h2 data-t="any"></h2><small id="anyhint"></small>
+        <label><input type="checkbox" id="event"><span data-t="event"></span></label>
+        <label><input type="checkbox" id="ring"><span data-t="ring"></span></label>
+        <small id="ringhint"></small></div>
+      <div class="row"><button id="save" data-t="save"></button><button id="reload" data-t="reload"></button></div>
+    </aside>
+  </div>
+  <p id="status" role="status" style="margin-top:16px"></p>
+  <div class="row"><button id="retry" data-t="reload" hidden></button></div>
+</main>
+<script>
+"use strict";
+const TEXTS = {
+  en: { title: "Motion zones and events",
+    intro: "Motion always switches the motion sensor and starts recordings. Draw zones to decide where it counts, and choose what else it sets off.",
+    off: "Motion detection is off at the moment. Saving here turns it on.",
+    zones: "Zones", addInclude: "+ Include", addExclude: "+ Exclude", addTrespass: "+ Trespass",
+    name: "Name", event: "Fire an event in Home Assistant", ring: "Ring the HomeKit doorbells",
+    include: "Include", exclude: "Exclude", trespass: "Trespass",
+    includeWhat: "Only motion in include zones counts. Trespass zones count as well.",
+    excludeWhat: "Motion here is ignored, also where another zone lies on top. Good for a street or a tree.",
+    trespassWhat: "Reports when somebody steps in. Draw it on the ground: their feet count, not their head.",
+    corners: "Drag corners or the whole zone. Drag a small dot to add a corner, double-click a corner to remove it.",
+    remove: "Delete zone", any: "Any motion that counts", anyAll: "Anywhere in the picture, except in exclude zones.",
+    anyZones: "In any include or trespass zone.",
+    ringHint: "All HomeKit doorbells ring, at most once a minute. The doorbell entities in Home Assistant stay silent.",
+    noBell: "There is no HomeKit doorbell yet, so nothing can ring.",
+    save: "Save", reload: "New picture", loading: "Getting the current picture …",
+    failed: "The Intercom gave no picture. Please try again.", saving: "Saving …",
+    saved: "Saved. You can close this window and go on in Home Assistant.",
+    gone: "This page has expired. Please open the options in Home Assistant again.",
+    error: "Saving did not work. Please try again.", unnamed: "Every zone needs a name of its own.",
+    corner: "Corner", newCorner: "Add a corner", numbered: "Zone",
+    keys: "Move with the arrow keys", keysCorner: "Move with the arrow keys, remove with Delete" },
+  de: { title: "Bewegungszonen und Ereignisse",
+    intro: "Bewegung schaltet immer den Bewegungssensor und startet Aufnahmen. Mit Zonen legst du fest, wo sie zählt, und du wählst, was sie sonst noch auslöst.",
+    off: "Die Bewegungserkennung ist gerade aus. Speichern schaltet sie ein.",
+    zones: "Zonen", addInclude: "+ Einschließen", addExclude: "+ Ausschließen", addTrespass: "+ Betreten",
+    name: "Name", event: "Ereignis in Home Assistant auslösen", ring: "HomeKit-Klingeln läuten lassen",
+    include: "Einschließen", exclude: "Ausschließen", trespass: "Betreten",
+    includeWhat: "Nur Bewegung in solchen Zonen zählt. Betreten-Zonen zählen ebenfalls.",
+    excludeWhat: "Bewegung hier wird ignoriert, auch wo eine andere Zone darüber liegt. Gut für eine Straße oder einen Baum.",
+    trespassWhat: "Meldet, wenn jemand hineintritt. Zeichne sie auf den Boden: Die Füße zählen, nicht der Kopf.",
+    corners: "Zieh an den Ecken oder an der ganzen Zone. Ein kleiner Punkt wird beim Ziehen zur neuen Ecke, ein Doppelklick entfernt eine Ecke.",
+    remove: "Zone löschen", any: "Jede Bewegung, die zählt", anyAll: "Überall im Bild, außer in ausgeschlossenen Zonen.",
+    anyZones: "In irgendeiner Einschließen- oder Betreten-Zone.",
+    ringHint: "Alle HomeKit-Klingeln läuten, höchstens einmal pro Minute. Die Klingel-Entitäten in Home Assistant bleiben still.",
+    noBell: "Es gibt noch keine HomeKit-Klingel, also kann nichts läuten.",
+    save: "Speichern", reload: "Neues Bild", loading: "Das aktuelle Bild wird geholt …",
+    failed: "Die Intercom hat kein Bild geliefert. Bitte versuch es noch einmal.", saving: "Wird gespeichert …",
+    saved: "Gespeichert. Du kannst dieses Fenster schließen und in Home Assistant weitermachen.",
+    gone: "Diese Seite ist abgelaufen. Bitte öffne die Optionen in Home Assistant noch einmal.",
+    error: "Das Speichern hat nicht geklappt. Bitte versuch es noch einmal.", unnamed: "Jede Zone braucht einen eigenen Namen.",
+    corner: "Ecke", newCorner: "Ecke hinzufügen", numbered: "Zone",
+    keys: "Mit den Pfeiltasten verschieben", keysCorner: "Mit den Pfeiltasten verschieben, mit Entf entfernen" },
+};
+const lang = navigator.language.toLowerCase().startsWith("de") ? "de" : "en";
+const t = TEXTS[lang];
+const $ = (id) => document.getElementById(id);
+const state = /*STATE*/ null;
+const { zones } = state.setup;
+const setup = state.setup;
+let chosen = zones.length ? 0 : -1;
+
+document.documentElement.lang = lang;
+document.title = t.title;
+for (const el of document.querySelectorAll("[data-t]")) el.textContent = t[el.dataset.t];
+$("off").hidden = state.detection;
+$("name").maxLength = state.limits.name;
+$("ringhint").textContent = state.doorbells ? t.ringHint : t.noBell;
+$("draw").setAttribute("aria-label", t.zones);
+
+const photo = $("photo"), svg = $("draw");
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+function shape(tag, attributes, parent) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
+  parent.append(el);
+  return el;
+}
+
+// Everything is drawn anew after each change; the focus stays on its part.
+function draw() {
+  const key = svg.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  const { width, height } = svg.getBoundingClientRect();
+  svg.replaceChildren();
+  const order = zones.map((_, i) => i).sort((a, b) => (a === chosen) - (b === chosen));
+  for (const i of order) {
+    const zone = zones[i], on = i === chosen;
+    shape("polygon", { points: zone.points.map(([x, y]) => `${x * width},${y * height}`).join(" "),
+      class: on ? "on" : "", "data-m": zone.mode, "data-zone": i, "data-key": `z${i}`, tabindex: 0,
+      role: "button", "aria-label": `${zone.name}. ${t[zone.mode]}. ${t.keys}` }, svg);
+    if (!on) continue;
+    const handle = (kind, n, x, y, label) => {
+      const g = shape("g", { class: kind, "data-m": zone.mode, [`data-${kind}`]: n, "data-key": `${kind}${n}`,
+        tabindex: 0, role: "button", "aria-label": label }, svg);
+      shape("circle", { class: "grip", cx: x * width, cy: y * height, r: kind === "mid" ? 14 : 20 }, g);
+      shape("circle", { class: "dot", cx: x * width, cy: y * height, r: kind === "mid" ? 5 : 8 }, g);
+    };
+    if (zone.points.length < state.limits.points) {
+      zone.points.forEach(([x, y], n) => {
+        const [u, v] = zone.points[(n + 1) % zone.points.length];
+        handle("mid", n, (x + u) / 2, (y + v) / 2, t.newCorner);
+      });
+    }
+    zone.points.forEach(([x, y], n) => handle("corner", n, x, y, `${t.corner} ${n + 1}. ${t.keysCorner}`));
+  }
+  if (key) svg.querySelector(`[data-key="${key}"]`)?.focus({ preventScroll: true });
+}
+
+function panel() {
+  $("list").replaceChildren(...zones.map((zone, i) => {
+    const button = document.createElement("button");
+    button.dataset.m = zone.mode;
+    button.setAttribute("aria-pressed", String(i === chosen));
+    const swatch = document.createElement("i"), name = document.createElement("b"), mode = document.createElement("small");
+    swatch.className = "swatch";
+    name.textContent = zone.name;
+    mode.textContent = t[zone.mode];
+    button.append(swatch, name, mode);
+    button.addEventListener("click", () => { choose(i); $("list").children[i].focus(); });
+    return button;
+  }));
+  for (const button of $("adds").children) button.disabled = zones.length >= state.limits.zones;
+  const zone = zones[chosen];
+  $("zone").hidden = !zone;
+  if (zone) {
+    if ($("name").value !== zone.name) $("name").value = zone.name;
+    $("what").textContent = t[`${zone.mode}What`];
+    $("acts").hidden = zone.mode === "exclude";
+    $("zevent").checked = zone.event;
+    $("zring").checked = zone.ring;
+    $("zring").disabled = !state.doorbells && !zone.ring;
+  }
+  $("anyhint").textContent = zones.some((z) => z.mode === "include") ? t.anyZones : t.anyAll;
+  $("event").checked = setup.event;
+  $("ring").checked = setup.ring;
+  $("ring").disabled = !state.doorbells && !setup.ring;
+}
+
+function choose(i) { chosen = i; panel(); draw(); }
+
+function moveCorner(zone, n, x, y) { zone.points[n] = [clamp(x, 0, 1), clamp(y, 0, 1)]; }
+
+function moveZone(zone, from, dx, dy) {
+  const xs = from.map((p) => p[0]), ys = from.map((p) => p[1]);
+  const x = clamp(dx, -Math.min(...xs), 1 - Math.max(...xs));
+  const y = clamp(dy, -Math.min(...ys), 1 - Math.max(...ys));
+  zone.points = from.map((p) => [clamp(p[0] + x, 0, 1), clamp(p[1] + y, 0, 1)]);
+}
+
+function addCorner(zone, n) {
+  const [x, y] = zone.points[n], [u, v] = zone.points[(n + 1) % zone.points.length];
+  zone.points.splice(n + 1, 0, [(x + u) / 2, (y + v) / 2]);
+  return n + 1;
+}
+
+function removeCorner(zone, n) { if (zone.points.length > 3) zone.points.splice(n, 1); }
+
+const focusOn = (key) => svg.querySelector(`[data-key="${key}"]`)?.focus({ preventScroll: true });
+
+// The last tap: two on the same corner remove it. A touch gives no dblclick.
+let tap = null;
+
+svg.addEventListener("pointerdown", (e) => {
+  const part = e.target.closest("[data-key]");
+  if (!part || e.button) return;
+  e.preventDefault();
+  if (part.dataset.zone && Number(part.dataset.zone) !== chosen) choose(Number(part.dataset.zone));
+  const zone = zones[chosen], area = svg.getBoundingClientRect();
+  let corner = part.dataset.corner === undefined ? -1 : Number(part.dataset.corner);
+  if (part.dataset.mid !== undefined) corner = addCorner(zone, Number(part.dataset.mid));
+  const from = zone.points.map((p) => [...p]), x0 = e.clientX, y0 = e.clientY;
+  const twice = tap?.corner === corner && corner >= 0 && e.timeStamp - tap.at < 500;
+  tap = { corner, at: e.timeStamp };
+  draw();
+  focusOn(corner < 0 ? `z${chosen}` : `corner${corner}`);
+  svg.setPointerCapture(e.pointerId);
+  const move = (m) => {
+    if (m.pointerId !== e.pointerId) return;
+    const dx = (m.clientX - x0) / area.width, dy = (m.clientY - y0) / area.height;
+    if (corner < 0) moveZone(zone, from, dx, dy);
+    else moveCorner(zone, corner, from[corner][0] + dx, from[corner][1] + dy);
+    if (Math.hypot(m.clientX - x0, m.clientY - y0) > 4) tap = null;
+    draw();
+  };
+  const end = (m) => {
+    if (m.pointerId !== e.pointerId) return;
+    svg.removeEventListener("pointermove", move);
+    svg.removeEventListener("pointerup", end);
+    svg.removeEventListener("pointercancel", end);
+    if (!twice || !tap) return;
+    tap = null;
+    removeCorner(zone, corner);
+    draw();
+  };
+  svg.addEventListener("pointermove", move);
+  svg.addEventListener("pointerup", end);
+  svg.addEventListener("pointercancel", end);
+});
+
+svg.addEventListener("keydown", (e) => {
+  const part = e.target.closest("[data-key]");
+  if (!part) return;
+  const press = e.key === "Enter" || e.key === " ";
+  const step = { ArrowLeft: [-0.01, 0], ArrowRight: [0.01, 0], ArrowUp: [0, -0.01], ArrowDown: [0, 0.01] }[e.key];
+  const { zone: index, corner, mid } = part.dataset;
+  if (index !== undefined && (press || step)) {
+    if (Number(index) !== chosen) choose(Number(index));
+    if (step) moveZone(zones[chosen], zones[chosen].points, ...step);
+  } else if (corner !== undefined && step) {
+    const [x, y] = zones[chosen].points[corner];
+    moveCorner(zones[chosen], Number(corner), x + step[0], y + step[1]);
+  } else if (corner !== undefined && (e.key === "Delete" || e.key === "Backspace")) {
+    removeCorner(zones[chosen], Number(corner));
+  } else if (mid !== undefined && press) {
+    const added = addCorner(zones[chosen], Number(mid));
+    draw();
+    focusOn(`corner${added}`);
+  } else return;
+  e.preventDefault();
+  draw();
+});
+
+$("adds").addEventListener("click", (e) => {
+  const button = e.target.closest("button");
+  if (!button) return;
+  const mode = button.dataset.m, names = zones.map((z) => z.name.trim().toLowerCase());
+  let n = 1;
+  while (names.includes(`${t.numbered} ${n}`.toLowerCase())) n++;
+  const shift = (zones.length % 5) * 0.03;
+  const [top, bottom] = mode === "trespass" ? [0.6, 0.85] : [0.25, 0.6];
+  zones.push({ name: `${t.numbered} ${n}`, mode, event: mode === "trespass", ring: false,
+    points: [[0.25, top], [0.65, top], [0.65, bottom], [0.25, bottom]].map(([x, y]) => [x + shift, y + shift]) });
+  choose(zones.length - 1);
+});
+
+$("name").addEventListener("input", () => { zones[chosen].name = $("name").value; panel(); draw(); });
+$("zevent").addEventListener("change", (e) => { zones[chosen].event = e.target.checked; });
+$("zring").addEventListener("change", (e) => { zones[chosen].ring = e.target.checked; });
+$("event").addEventListener("change", (e) => { setup.event = e.target.checked; });
+$("ring").addEventListener("change", (e) => { setup.ring = e.target.checked; });
+$("remove").addEventListener("click", () => {
+  zones.splice(chosen, 1);
+  choose(Math.min(chosen, zones.length - 1));
+  ($("list").children[chosen] ?? $("adds").firstElementChild).focus();
+});
+
+async function load() {
+  $("reload").disabled = $("retry").disabled = true;
+  $("status").textContent = t.loading;
+  try {
+    const answer = await fetch(`${location.pathname}/image`, { cache: "no-store" });
+    if (answer.status === 404) return finish(t.gone);
+    if (!answer.ok) throw new Error(answer.status);
+    const old = photo.src;
+    photo.src = URL.createObjectURL(await answer.blob());
+    await photo.decode();
+    if (old) URL.revokeObjectURL(old);
+    $("editor").hidden = false;
+    $("status").textContent = "";
+    panel();
+    draw();
+  } catch {
+    $("status").textContent = t.failed;
+  }
+  $("retry").hidden = !$("editor").hidden;
+  $("reload").disabled = $("retry").disabled = false;
+}
+
+function finish(text) {
+  $("status").textContent = text;
+  for (const id of ["editor", "intro", "off", "retry"]) $(id).hidden = true;
+}
+
+new ResizeObserver(draw).observe(svg);
+$("reload").addEventListener("click", load);
+$("retry").addEventListener("click", load);
+$("save").addEventListener("click", async () => {
+  const names = zones.map((z) => z.name.trim().toLowerCase());
+  const wrong = names.findIndex((name, i) => !name || names.indexOf(name) !== i);
+  if (wrong >= 0) {
+    choose(wrong);
+    $("name").focus();
+    $("status").textContent = t.unnamed;
+    return;
+  }
+  $("save").disabled = true;
+  $("status").textContent = t.saving;
+  try {
+    const answer = await fetch(location.pathname, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ setup }) });
+    if (answer.status === 404) return finish(t.gone);
+    if (!answer.ok) throw new Error(answer.status);
+    finish(t.saved);
+    window.close(); // works where Home Assistant opened the window itself
+  } catch {
+    $("status").textContent = t.error;
+    $("save").disabled = false;
+  }
+});
+load();
+</script>
+</html>
