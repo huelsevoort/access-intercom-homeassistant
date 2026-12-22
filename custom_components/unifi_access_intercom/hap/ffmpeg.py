@@ -82,6 +82,10 @@ def opus_clock_filter(sample_rate: int) -> str:
     return f"setts=pts=PTS*{scale}:dts=DTS*{scale}"
 
 
+# Heights of the Intercom's channels: low, medium, high.
+HEIGHTS: Final = (480, 1280, 1600)
+
+
 @dataclass(frozen=True, slots=True)
 class Sources:
     """RTSPS URLs of the Intercom's channels; only ``high`` is required."""
@@ -97,9 +101,9 @@ class Sources:
         letterboxes it, so the requested height is what counts: a 640x360
         notification preview is served from low, 1280x720 from medium.
         """
-        if height <= 480 and self.low:  # noqa: PLR2004 - low channel height
+        if height <= HEIGHTS[0] and self.low:
             return self.low
-        if height <= 1280 and self.medium:  # noqa: PLR2004 - medium channel height
+        if height <= HEIGHTS[1] and self.medium:
             return self.medium
         return self.high
 
@@ -128,7 +132,8 @@ GOP_S: Final = 2
 # Info cards by day without the video chip (``chip.py``): on the processor of a
 # Pi 4 they cost 1.3 cores at 15 fps and 1.9 at 30 fps.
 DAY_FPS: Final = 15
-# With the chip the picture keeps the size, rate and bitrate of the camera's.
+# With the chip the picture keeps the camera's size and rate, and in full size
+# also its bitrate; smaller ones get less by their area.
 CHIP_FPS: Final = 30
 CHIP_KBPS: Final = 6000
 CHIP_PROGRAM: Final = Path(__file__).with_name("chip.py")
@@ -283,10 +288,11 @@ def live_args(
     ]
 
 
-def chip_command(
+def chip_command(  # noqa: PLR0913
     source: str,
     config: dict[str, object],
     *,
+    height: int,
     gain_db: float,
     restarts: int = 0,
     ffmpeg: str = "ffmpeg",
@@ -308,7 +314,7 @@ def chip_command(
         *("-c:v", "copy", "-bsf:v", "h264_mp4toannexb"),
         *_video_output(config, restarts),
     ]
-    return _chip(camera, sender)
+    return _chip(camera, sender, height)
 
 
 def chip_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
@@ -321,14 +327,15 @@ def chip_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
         *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
     ]
     sender = [ffmpeg, *quiet, *CHIP_INPUT, "-c", "copy", "-f", "null", "-"]
-    return _chip(camera, sender)
+    return _chip(camera, sender, HEIGHTS[-1])
 
 
-def _chip(camera: list[str], sender: list[str]) -> list[str]:
+def _chip(camera: list[str], sender: list[str], height: int) -> list[str]:
+    kbps = CHIP_KBPS * height**2 // HEIGHTS[-1] ** 2
     # Isolated: neither the environment nor files next to it are imported.
     return [
         *(sys.executable, "-I", str(CHIP_PROGRAM)),
-        *("--fps", str(CHIP_FPS), "--kbps", str(CHIP_KBPS)),
+        *("--fps", str(CHIP_FPS), "--kbps", str(kbps)),
         *("--", *camera, "--", *sender),
     ]
 

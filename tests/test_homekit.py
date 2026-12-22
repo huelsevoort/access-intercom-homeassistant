@@ -62,6 +62,7 @@ from custom_components.unifi_access_intercom.entity import STALE_AFTER, serial_n
 from custom_components.unifi_access_intercom.hap import accessory as module
 from custom_components.unifi_access_intercom.hap.accessory import SnapshotError
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
+from custom_components.unifi_access_intercom.hap.night import Making
 from custom_components.unifi_access_intercom.hap.server import DoorbellServer
 from custom_components.unifi_access_intercom.homekit import (
     HomeKitDoorbells,
@@ -1014,7 +1015,7 @@ async def test_night_picture_failure_falls_back_to_the_copy(
                 break
             await asyncio.sleep(0.05)
         assert session["live"].process is not broken
-        assert session["live"].filtered is False
+        assert session["live"].making is Making.COPY
         assert session["live"].process.returncode is None
         assert homekit.night.failures == 1
         # The controller must not take the new packets for replayed ones.

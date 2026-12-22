@@ -7,6 +7,7 @@ program runs against it, from the camera's H.264 to the encoded picture.
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import mmap
 import os
 import select
@@ -176,7 +177,8 @@ class Device:
                 source = np.frombuffer(plane, np.uint8).reshape(-1, plane.line_size)
                 target[: plane.height, : plane.width] = source[:, : plane.width]
             size = pictures.format.planes[0].size
-            pictures.done.append((index, size, frame.pts, 0))
+            flags = self.kernel.flags.popleft() if self.kernel.flags else 0
+            pictures.done.append((index, size, frame.pts, flags))
 
     def _encode(self) -> None:
         pictures, coded = self.sides[chip.OUTPUT], self.sides[chip.CAPTURE]
@@ -247,7 +249,8 @@ class FakeKernel:
         self.size = (0, 0)
         self.shared: dict[int, Any] = {}
         self.mapping: list[Any] = []
-        # Tests: never answer, or refuse this request.
+        # Tests: flags of the next pictures; never answer; refuse this request.
+        self.flags: deque[int] = deque()
         self.silent = False
         self.broken: int | None = None
 
@@ -275,13 +278,13 @@ class FakeKernel:
                 return paths[path]
             return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(chip.os, "open", open_)
-        monkeypatch.setattr(chip.select, "poll", Poll)
+        monkeypatch.setattr(os, "open", open_)
+        monkeypatch.setattr(select, "poll", Poll)
         monkeypatch.setattr(
-            chip.fcntl, "ioctl", lambda fd, r, arg: self.devices[fd].ioctl(r, arg)
+            fcntl, "ioctl", lambda fd, r, arg: self.devices[fd].ioctl(r, arg)
         )
         monkeypatch.setattr(
-            chip.mmap, "mmap", lambda _fd, _length, offset: self.mapping[offset]
+            mmap, "mmap", lambda _fd, _length, offset: self.mapping[offset]
         )
         monkeypatch.setattr(
             chip,
