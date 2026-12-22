@@ -20,6 +20,8 @@ from typing import Any, Final
 import pylibsrtp
 from pyhap.camera_talkback import is_allowed_sender, parse_rtp_packet
 
+from .night import Making
+
 _LOGGER = logging.getLogger(__name__)
 
 # A controller that was heard and is silent for this long is gone.
@@ -144,10 +146,7 @@ class LiveView:
     started: float
     process: asyncio.subprocess.Process | None = None
     restarts: int = 0
-    # Whether the video is encoded here instead of copied, and if so whether
-    # with the night look.
-    filtered: bool = False
-    night: bool = False
+    making: Making = Making.COPY
     heard: float | None = None
     rtcp: UdpListener | None = None
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)

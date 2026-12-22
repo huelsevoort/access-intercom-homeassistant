@@ -111,9 +111,27 @@ The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-c
 | Night picture from the Medium channel (with a UniFi OS API key) | 176 % | 1.30 times real time |
 | Night picture from the High channel | 214 % | 1.12 times real time |
 | Night picture and info cards | 237 % | 0.88 times real time |
-| Info cards by day | 129 % | keeps up |
+| Info cards by day, without the video chip | 129 % | keeps up |
 
-The High channel barely keeps up, so the integration uses 768x1024 there. The night picture with info cards does not keep up at this size, so it is a fifth smaller. We have not measured the smaller size on the Raspberry Pi yet. A night preview takes about 1.6 seconds.
+The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds.
+
+The third row was measured with one layer over the whole picture. Now only the lines that have cards are laid over it. We measured that again on the same Raspberry Pi, with an artificial video and its video chip as the encoder. The other apps kept running:
+
+| Night picture, 960x1280 at 15 pictures per second | Processor |
+| --- | --- |
+| Without cards | 177 % |
+| With cards on one or two lines | 185 % |
+| With one layer over the whole picture | 196 % |
+
+By day, the video chip of the Raspberry Pi takes over: it decodes and encodes the video, and the pictures never leave its memory. A small program of its own (`hap/chip.py`) hands them from one part of the chip to the other and writes only the pixels of the cards:
+
+| Live view by day | Processor |
+| --- | --- |
+| Copied, no cards, 1200x1600 at 30 pictures per second | 15 % |
+| One card, video chip, 1200x1600 at 30 pictures per second | 59 to 64 % |
+| One card, video chip, 960x1280 at 30 pictures per second | 34 to 36 % |
+
+We measured each of them twice. In the run with 59 %, FFmpeg took 25 % to read the video and convert the sound, the small program 22 %, and FFmpeg 12 % to send the video. The chip delays the picture by about 50 ms, and by up to half a second in the first two seconds.
 
 ## Device page
 

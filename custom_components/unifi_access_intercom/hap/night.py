@@ -5,7 +5,9 @@ filtered here. That costs more than a CPU core of a Pi 4, so only one live
 view at a time gets it; recordings and further views stay copied. Snapshots
 are filtered too: they are small and rare.
 
-Info cards by day (option) need an encoder as well and share that one place.
+Info cards by day (option) need new video as well and share that one place.
+The video chip of a Raspberry Pi makes it (``chip.py``), where there is one:
+it has room for one video of the Intercom's full size.
 """
 
 from __future__ import annotations
@@ -14,9 +16,11 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from enum import StrEnum
 from typing import Final
 
-from .ffmpeg import encoder_probe_args, stop_process
+from .ffmpeg import chip_probe_command, encoder_probe_args, stop_process
+from .redact import redact
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +29,15 @@ PROBE_TIMEOUT: Final = 10.0
 EARLY_FAILURE_S: Final = 10.0
 # After a failure live views are copied for this long, then tried again.
 PAUSE_S: Final = 600.0
+
+
+class Making(StrEnum):
+    """How the video of a live view is made."""
+
+    COPY = "copy"  # the camera's own
+    NIGHT = "night"  # filtered by ffmpeg, with info cards if there are any
+    CARDS = "cards"  # info cards drawn by ffmpeg
+    CHIP = "chip"  # info cards drawn on the Pi's video chip
 
 
 class NightView:
@@ -50,8 +63,10 @@ class NightView:
         self._clock = clock
         self._owner: object | None = None
         self._paused_until: float | None = None
-        # Whether the Pi's video chip encodes; False until the probe says so.
+        # Whether the Pi's video chip encodes for ffmpeg, and whether it does
+        # all the work for info cards; False until the probes say so.
         self.hardware = False
+        self.chip = False
         self.views = 0
         self.failures = 0
 
@@ -71,39 +86,54 @@ class NightView:
         return self._paused_until is not None and self._clock() < self._paused_until
 
     async def probe(self) -> None:
-        """Let the video chip encode a few frames of the real size."""
+        """Let the video chip work on a few pictures of the real size."""
+        encoded = await self._run(self._ffmpeg, *encoder_probe_args())
+        self.hardware = bool(encoded)
+        if self._always:
+            # Writes nothing itself; it ends with an error if the chip did not.
+            command = chip_probe_command(self._ffmpeg)
+            self.chip = await self._run(*command) is not None
+        _LOGGER.debug("Video chip: encodes %s, cards %s", self.hardware, self.chip)
+
+    async def _run(self, *command: str) -> bytes | None:
+        """Run a probe; return what it wrote, None if it failed."""
         try:
             proc = await asyncio.create_subprocess_exec(
-                self._ffmpeg,
-                *encoder_probe_args(),
+                *command,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
         except OSError as err:
-            _LOGGER.debug("Night picture: no ffmpeg to probe (%s)", err)
-            return
+            _LOGGER.debug("Cannot probe the video chip: %s", err)
+            return None
         try:
             async with asyncio.timeout(PROBE_TIMEOUT):
-                encoded, _ = await proc.communicate()
+                output, errors = await proc.communicate()
         except TimeoutError:
-            encoded = b""
+            output, errors = b"", b"no answer"
         finally:
             await stop_process(proc, grace=1)
-        self.hardware = proc.returncode == 0 and bool(encoded)
-        _LOGGER.debug(
-            "Night picture encodes in %s", "hardware" if self.hardware else "software"
-        )
+        if proc.returncode != 0:
+            _LOGGER.debug(
+                "Video chip probe: %s", redact(errors.decode(errors="replace"))
+            )
+            return None
+        return output
 
-    def claim(self, owner: object) -> bool:
-        """Give the encoder to a live view if it is needed and free."""
+    def claim(self, owner: object) -> Making:
+        """Say how a new live view is made; only one at a time is encoded."""
         if self._owner is not None or self.paused:
-            return False
-        if not (self._always or self.dark):
-            return False
+            return Making.COPY
+        if self.dark:
+            making = Making.NIGHT
+        elif self._always:
+            making = Making.CHIP if self.chip else Making.CARDS
+        else:
+            return Making.COPY
         self._owner = owner
         self.views += 1
-        return True
+        return making
 
     def release(self, owner: object) -> None:
         """Free it again; ignored for a live view that does not have it."""

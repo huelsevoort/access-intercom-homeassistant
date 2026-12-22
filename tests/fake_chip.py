@@ -1,0 +1,296 @@
+"""The kernel's side of the Pi's video chip, with PyAV doing the work.
+
+Stands in for ``ioctl``, ``mmap`` and ``poll`` on the two devices, so the real
+program runs against it, from the camera's H.264 to the encoded picture.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import mmap
+import os
+import select
+import struct
+from collections import deque
+from fractions import Fraction
+from typing import Any
+
+import av
+import numpy as np
+import pytest
+
+from custom_components.unifi_access_intercom.hap import chip
+
+# The real one: ``install`` replaces it.
+MMAP = mmap.mmap
+ALIGN = {chip.CAPTURE: 32, chip.OUTPUT: 64}
+
+
+class Side:
+    """One queue of a device."""
+
+    def __init__(self) -> None:
+        self.format = chip.Format()
+        self.memories: list[Any] = []
+        self.queued: deque[tuple[int, int, int]] = deque()
+        self.done: deque[tuple[int, int, int, int]] = deque()
+        self.on = False
+        self.dmabufs: dict[int, int] = {}
+
+
+class Device:
+    """The decoder or the encoder."""
+
+    def __init__(self, name: str, kernel: FakeKernel) -> None:
+        self.name = name
+        self.kernel = kernel
+        self.fd = os.open(os.devnull, os.O_RDWR)
+        self.sides = {chip.CAPTURE: Side(), chip.OUTPUT: Side()}
+        self.controls: dict[int, int] = {}
+        self.events: deque[int] = deque()
+        self.rate = 0
+        self.codec: Any = None
+        self.frames: deque[Any] = deque()
+
+    # ------------------------------------------------------------ ioctls ---
+
+    def ioctl(self, request: int, arg: Any) -> int:
+        if self.kernel.broken == request:
+            raise OSError(22, "Invalid argument")
+        name = NAMES[request]
+        getattr(self, name)(arg)
+        if name in ("queue", "on"):
+            self.work()
+        return 0
+
+    def get_format(self, fmt: chip.Format) -> None:
+        ctypes.memmove(
+            ctypes.byref(fmt),
+            ctypes.byref(self.sides[fmt.queue].format),
+            ctypes.sizeof(fmt),
+        )
+
+    def set_format(self, fmt: chip.Format) -> None:
+        if fmt.fourcc == chip.YU12:
+            step = ALIGN[fmt.queue]
+            line = max(fmt.planes[0].line, fmt.width)
+            fmt.planes[0].line = -(-line // step) * step
+            if self.name == "decoder":
+                fmt.height = -(-fmt.height // 16) * 16
+            fmt.planes[0].size = fmt.planes[0].line * fmt.height * 3 // 2
+        ctypes.memmove(
+            ctypes.byref(self.sides[fmt.queue].format),
+            ctypes.byref(fmt),
+            ctypes.sizeof(fmt),
+        )
+
+    def request(self, request: chip.Request) -> None:
+        side = self.sides[request.queue]
+        if request.memory == chip.MMAP:
+            size = side.format.planes[0].size
+            side.memories = [MMAP(-1, size) for _ in range(request.count)]
+
+    def query(self, buffer: chip.Buffer) -> None:
+        side = self.sides[buffer.queue]
+        plane = buffer.planes[0]
+        plane.length = side.format.planes[0].size
+        plane.place = buffer.index
+        self.kernel.mapping = side.memories
+
+    def export(self, export: chip.Export) -> None:
+        export.fd = 1000 + export.index
+        self.kernel.shared[export.fd] = self.sides[export.queue].memories[export.index]
+
+    def queue(self, buffer: chip.Buffer) -> None:
+        plane = buffer.planes[0]
+        side = self.sides[buffer.queue]
+        if buffer.memory == chip.DMABUF:
+            side.dmabufs[buffer.index] = plane.place
+        ms = buffer.seconds * 1000 + buffer.micros // 1000
+        side.queued.append((buffer.index, plane.used, ms))
+
+    def take(self, buffer: chip.Buffer) -> None:
+        side = self.sides[buffer.queue]
+        if not side.done:
+            raise BlockingIOError
+        index, used, ms, flags = side.done.popleft()
+        buffer.index, buffer.flags = index, flags
+        buffer.planes[0].used = used
+        buffer.seconds, buffer.micros = ms // 1000, ms % 1000 * 1000
+
+    def on(self, kind: bytes) -> None:
+        self.sides[struct.unpack("i", kind)[0]].on = True
+
+    def set_rate(self, rate: chip.Rate) -> None:
+        self.rate = rate.denominator
+
+    def get_control(self, control: chip.Control) -> None:
+        control.value = 2
+
+    def set_control(self, control: chip.Control) -> None:
+        self.controls[control.id] = control.value
+
+    def take_event(self, event: chip.Event) -> None:
+        event.event = self.events.popleft()
+
+    def subscribe(self, _subscription: chip.Subscription) -> None:
+        pass
+
+    def selection(self, selection: chip.Selection) -> None:
+        selection.width, selection.height = self.kernel.size
+
+    # -------------------------------------------------------------- video ---
+
+    def work(self) -> None:
+        if self.kernel.silent:
+            return
+        if self.name == "decoder":
+            self._decode()
+        else:
+            self._encode()
+
+    def _decode(self) -> None:
+        coded, pictures = self.sides[chip.OUTPUT], self.sides[chip.CAPTURE]
+        if self.codec is None:
+            self.codec = av.CodecContext.create("h264", "r")
+        while coded.queued:
+            index, used, ms = coded.queued.popleft()
+            packet = av.Packet(bytes(coded.memories[index][:used]))
+            packet.pts = packet.dts = ms
+            self.frames += self.codec.decode(packet)
+            coded.done.append((index, 0, ms, 0))
+        if self.frames and self.kernel.size == (0, 0):
+            frame = self.frames[0]
+            self.kernel.size = (frame.width, frame.height)
+            fmt = pictures.format
+            fmt.queue, fmt.num_planes, fmt.fourcc = chip.CAPTURE, 1, chip.YU12
+            fmt.width, fmt.height = frame.width, frame.height
+            fmt.planes[0].line = -(-frame.width // 32) * 32
+            self.events.append(chip.SOURCE_CHANGE)
+        while pictures.on and self.frames and pictures.queued:
+            frame = self.frames.popleft()
+            index, _, _ = pictures.queued.popleft()
+            line = pictures.format.planes[0].line
+            planes = chip._planes(pictures.memories[index], line, frame.height)
+            for target, plane in zip(planes, frame.planes, strict=True):
+                source = np.frombuffer(plane, np.uint8).reshape(-1, plane.line_size)
+                target[: plane.height, : plane.width] = source[:, : plane.width]
+            size = pictures.format.planes[0].size
+            flags = self.kernel.flags.popleft() if self.kernel.flags else 0
+            pictures.done.append((index, size, frame.pts, flags))
+
+    def _encode(self) -> None:
+        pictures, coded = self.sides[chip.OUTPUT], self.sides[chip.CAPTURE]
+        while pictures.on and coded.on and pictures.queued and coded.queued:
+            index, _, ms = pictures.queued.popleft()
+            fmt = pictures.format
+            memory = self.kernel.shared[pictures.dmabufs[index]]
+            frame = av.VideoFrame(fmt.width, fmt.height, "yuv420p")
+            planes = chip._planes(memory, fmt.planes[0].line, fmt.height)
+            for source, plane in zip(planes, frame.planes, strict=True):
+                rows = np.zeros((plane.height, plane.line_size), np.uint8)
+                rows[:, : plane.width] = source[:, : plane.width]
+                plane.update(rows.tobytes())
+            frame.pts = ms
+            pictures.done.append((index, 0, ms, 0))
+            for packet in self._encoder(fmt).encode(frame):
+                target, _, _ = coded.queued.popleft()
+                data = bytes(packet)
+                coded.memories[target][: len(data)] = data
+                flags = chip.KEYFRAME if packet.is_keyframe else 0
+                coded.done.append((target, len(data), ms, flags))
+
+    def _encoder(self, fmt: chip.Format) -> Any:
+        if self.codec is None:
+            self.codec = av.CodecContext.create("libx264", "w")
+            self.codec.width, self.codec.height = fmt.width, fmt.height
+            self.codec.pix_fmt = "yuv420p"
+            self.codec.time_base = Fraction(1, 1000)
+            self.codec.options = {"preset": "ultrafast", "tune": "zerolatency"}
+        return self.codec
+
+    def ready(self) -> int:
+        coming = 0
+        if self.sides[chip.CAPTURE].done:
+            coming |= select.POLLIN
+        if self.sides[chip.OUTPUT].done:
+            coming |= select.POLLOUT
+        if self.events:
+            coming |= select.POLLPRI
+        return coming
+
+
+NAMES = {
+    chip.GET_FORMAT: "get_format",
+    chip.SET_FORMAT: "set_format",
+    chip.REQUEST_BUFFERS: "request",
+    chip.QUERY_BUFFER: "query",
+    chip.QUEUE_BUFFER: "queue",
+    chip.EXPORT_BUFFER: "export",
+    chip.TAKE_BUFFER: "take",
+    chip.STREAM_ON: "on",
+    chip.SET_RATE: "set_rate",
+    chip.GET_CONTROL: "get_control",
+    chip.SET_CONTROL: "set_control",
+    chip.TAKE_EVENT: "take_event",
+    chip.SUBSCRIBE: "subscribe",
+    chip.GET_SELECTION: "selection",
+}
+
+
+class FakeKernel:
+    """Both devices; ``install`` puts them in place of the real calls."""
+
+    def __init__(self) -> None:
+        self.decoder = Device("decoder", self)
+        self.encoder = Device("encoder", self)
+        self.devices = {d.fd: d for d in (self.decoder, self.encoder)}
+        self.size = (0, 0)
+        self.shared: dict[int, Any] = {}
+        self.mapping: list[Any] = []
+        # Tests: flags of the next pictures; never answer; refuse this request.
+        self.flags: deque[int] = deque()
+        self.silent = False
+        self.broken: int | None = None
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_open, real_poll, kernel = os.open, select.poll, self
+        paths = {"/dev/decoder": self.decoder.fd, "/dev/encoder": self.encoder.fd}
+
+        class Poll:
+            def __init__(self) -> None:
+                self.real = real_poll()
+                self.fake: list[tuple[Device, int]] = []
+
+            def register(self, fd: int, events: int) -> None:
+                if fd in kernel.devices:
+                    self.fake.append((kernel.devices[fd], events))
+                else:
+                    self.real.register(fd, events)
+
+            def poll(self, timeout: float) -> list[tuple[int, int]]:
+                fake = [(d.fd, got) for d, e in self.fake if (got := d.ready() & e)]
+                return fake + self.real.poll(0 if fake else timeout)
+
+        def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path in paths:
+                return paths[path]
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_)
+        monkeypatch.setattr(select, "poll", Poll)
+        monkeypatch.setattr(
+            fcntl, "ioctl", lambda fd, r, arg: self.devices[fd].ioctl(r, arg)
+        )
+        monkeypatch.setattr(
+            mmap, "mmap", lambda _fd, _length, offset: self.mapping[offset]
+        )
+        monkeypatch.setattr(
+            chip,
+            "find_device",
+            {
+                chip.DECODER: "/dev/decoder",
+                chip.ENCODER: "/dev/encoder",
+            }.get,
+        )

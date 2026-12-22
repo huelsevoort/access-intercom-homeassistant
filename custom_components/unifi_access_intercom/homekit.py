@@ -813,6 +813,8 @@ class HomeKitDoorbells:
                     "dark": self._is_dark(),
                     "active": self.night.active,
                     "hardware_encoder": self.night.hardware,
+                    # Tried only if info cards are wanted by day.
+                    "video_chip": self.night.chip,
                     "views": self.night.views,
                     "failures": self.night.failures,
                     "day_detail": self._scene_state(),

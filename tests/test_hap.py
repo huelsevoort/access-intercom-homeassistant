@@ -45,7 +45,7 @@ from custom_components.unifi_access_intercom.hap.motion import (
     MotionDetector,
     area_for_sensitivity,
 )
-from custom_components.unifi_access_intercom.hap.night import NightView
+from custom_components.unifi_access_intercom.hap.night import Making, NightView
 from custom_components.unifi_access_intercom.hap.prebuffer import (
     LostSyncError,
     TsPrebuffer,
@@ -874,18 +874,18 @@ async def test_night_view_serves_one_view_and_pauses_after_a_failure() -> None:
     clock = Clock()
     dark = True
     night = NightView(lambda: dark, clock=clock)
-    assert night.claim("a")
-    assert not night.claim("b")
+    assert night.claim("a") is Making.NIGHT
+    assert night.claim("b") is Making.COPY
     night.release("b")
     assert night.active
     night.failed("a")
     assert not night.active
-    assert not night.claim("b")
+    assert night.claim("b") is Making.COPY
     clock.now += 601
-    assert night.claim("b")
+    assert night.claim("b") is Making.NIGHT
     night.release("b")
     dark = False
-    assert not night.claim("b")
+    assert night.claim("b") is Making.COPY
     assert (night.views, night.failures) == (2, 1)
 
 
@@ -902,6 +902,34 @@ async def test_night_view_probes_the_video_chip(
     missing = NightView(lambda: True, ffmpeg="/nonexistent/ffmpeg")
     await missing.probe()
     assert not missing.hardware
+
+
+@pytest.mark.usefixtures("fake_ffmpeg")
+async def test_the_chip_is_tried_only_for_cards_by_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = tmp_path / "chip.py"
+    monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
+    program.write_text("raise SystemExit(0)")
+    dark = True
+    night = NightView(lambda: dark)
+    await night.probe()
+    assert not night.chip
+    both = NightView(lambda: dark, always=True)
+    await both.probe()
+    assert both.chip
+    dark = False
+    assert both.claim("a") is Making.CHIP
+    both.release("a")
+    # The night look is work for the processor either way.
+    dark = True
+    assert both.claim("a") is Making.NIGHT
+    both.release("a")
+    program.write_text("raise SystemExit('no chip')")
+    await both.probe()
+    assert not both.chip
+    dark = False
+    assert both.claim("a") is Making.CARDS
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
