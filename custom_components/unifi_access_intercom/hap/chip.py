@@ -93,12 +93,12 @@ STALL_S: Final = 3.0
 LOCK_S: Final = 3.0
 # Megabytes of the chip's own memory, measured on a Pi 4 with 55 MB free: what
 # the camera's decoder takes with a picture processor, what an encoder takes and
-# what more for every million pixels (5 MB for 360x480, 15 for 960x1280 and 21
-# for 1200x1600), and what has to be left for everything else.
+# what more for every million pixels (5 MB for 360x480, 9 for 720x960, 15 for
+# 960x1280 and 21 for 1200x1600), and what has to be left for everything else.
 DECODER_MB: Final = 20
-ENCODER_MB: Final = 3.5
-ENCODER_PIXELS_MB: Final = 9.2
-SPARE_MB: Final = 6
+ENCODER_MB: Final = 3
+ENCODER_PIXELS_MB: Final = 9
+SPARE_MB: Final = 4
 # So long the chip may take to give back the memory of what was closed.
 GIVE_BACK_S: Final = 0.5
 # After the last picture of a video that ends (a test), wait this long for more.
@@ -117,9 +117,9 @@ TONED_BUFFERS: Final = 6
 MOST_INSIDE: Final = 4
 # The processor gets fewer, or it would be late all the time once it was slow.
 MOST_WAITING: Final = 2
-# It works for the smaller sizes with two threads, after everything else.
-SOFT_THREADS: Final = 2
-SOFT_NICE: Final = 5
+# It is only good for small pictures. Next to the chip's work for 1200x1600, a
+# Pi 4 made 6 pictures a second of 960x1280.
+SOFT_PIXELS: Final = 200_000
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
@@ -1258,6 +1258,11 @@ def _need(megabytes: float) -> None:
         time.sleep(0.02)
 
 
+def _small(shape: Shape) -> bool:
+    """Whether the processor can encode this size in time."""
+    return shape.width * shape.height <= SOFT_PIXELS
+
+
 def _encoder_mb(shape: Shape) -> float:
     """Return how much of the chip's memory an encoder for this size takes."""
     return ENCODER_MB + ENCODER_PIXELS_MB * shape.width * shape.height / 1e6
@@ -1618,10 +1623,10 @@ class Encoder(Encoding):
 class SoftEncoder(Encoding):
     """The processor as an encoder, for a size the chip has no memory for.
 
-    Next to the full size, the chip has room for the smallest one only. For
-    960x1280 with 30 pictures per second this takes about 30 % of a Pi 4: 6 ms
-    to read a picture out of the chip's memory and 32 to encode it. A thread does
-    both, so the other sizes do not wait for it.
+    That is the smallest one, if the chip makes both others. For 360x480 with
+    30 pictures per second it takes about 6 % of a Pi 4: 1 ms to read a picture
+    out of the chip's memory and 6.5 to encode it. A thread does both, so the
+    other sizes do not wait for it.
     """
 
     soft = True
@@ -1688,8 +1693,6 @@ class SoftEncoder(Encoding):
     # ------------------------------------------------------------- thread ---
 
     def _run(self) -> None:
-        with contextlib.suppress(OSError):
-            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), SOFT_NICE)
         try:
             self._encode()
         except Exception as err:  # noqa: BLE001 - whatever PyAV says
@@ -1705,7 +1708,7 @@ class SoftEncoder(Encoding):
         codec.width, codec.height, codec.pix_fmt = width, height, "yuv420p"
         codec.time_base = Fraction(1, self._fps)
         codec.framerate = Fraction(self._fps)
-        codec.thread_count = SOFT_THREADS
+        codec.thread_count = 1
         codec.options = {
             "preset": "ultrafast",
             "tune": "zerolatency",
@@ -2492,8 +2495,8 @@ class Relay:
     def _on_chip(self, level: Level, raw: Shape) -> bool:
         """Whether the chip encodes this size as well; make room if that helps.
 
-        The processor could not keep up with the largest one, but it can take
-        over a smaller one from the chip.
+        The processor could not keep up with a large one, but it can take over
+        a small one from the chip.
         """
         if (left := self._free_for(level, raw)) >= 0:
             return True
@@ -2504,12 +2507,13 @@ class Relay:
         ]
         smaller = []
         for each in on_chip:
-            if left < 0 and each.height < level.height:
+            shape = _smaller(raw, each.height)
+            if left < 0 and each.height < level.height and _small(shape):
                 smaller.append(each)
-                left += _encoder_mb(_smaller(raw, each.height))
+                left += _encoder_mb(shape)
         if left < 0:
-            # Without a larger one there the chip says why it cannot be made.
-            return not any(each.height > level.height for each in on_chip)
+            # A large one is left to the chip, which says why it cannot be made.
+            return not (on_chip and _small(_smaller(raw, level.height)))
         for each in smaller:
             self._stop(each)
             self._make(each, raw, soft=True)

@@ -36,6 +36,7 @@ from .encoder_slot import EncoderSlot
 from .ffmpeg import (
     CHIP_FIRST_KBPS,
     CHIP_FPS,
+    CHIP_HEIGHTS,
     HEIGHTS,
     NIGHT_FPS,
     NIGHT_HIGH_HEIGHT,
@@ -363,10 +364,11 @@ class SharedVideo:
         self._loop = asyncio.get_running_loop()
         sources = shared.sources()
         self.source = sources.high
-        sizes = list(zip(CHANNELS, HEIGHTS, strict=True))
+        heights: Sequence[int] = CHIP_HEIGHTS
         if night and sources.medium:
-            self.source, sizes = sources.medium, sizes[:2]
-        elif night:
+            self.source, heights = sources.medium, HEIGHTS[:2]
+        sizes = list(zip(CHANNELS, heights, strict=False))
+        if night and not sources.medium:
             # From High the processor can only make a smaller one.
             sizes = [sizes[0], (CHANNELS[2], NIGHT_HIGH_HEIGHT)]
         # The largest first.
@@ -383,11 +385,13 @@ class SharedVideo:
         self.closing = False
 
     def level_for(self, height: int) -> Level:
-        """Return the smallest that is high enough, if the chip has room for it."""
+        """Return the smallest that is high enough, if the chip has room for it.
+
+        What counts is the camera's channel of that name, one of the ``HEIGHTS``.
+        """
         levels = [each for each in self.levels if not each.full] or self.levels
-        return next(
-            (each for each in reversed(levels) if each.height >= height), levels[0]
-        )
+        high_enough = (e for e in reversed(levels) if HEIGHTS[e.rank] >= height)
+        return next(high_enough, levels[0])
 
     def next_number(self) -> int:
         """Return a number for somebody who joins."""

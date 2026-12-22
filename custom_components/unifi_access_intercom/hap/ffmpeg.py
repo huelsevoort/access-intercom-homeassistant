@@ -94,6 +94,9 @@ def opus_clock_filter(sample_rate: int) -> str:
 
 # Heights of the Intercom's channels: low, medium, high.
 HEIGHTS: Final = (480, 1280, 1600)
+# What the video chip makes instead by day, all three of High. Its memory is
+# enough for 1200x1600 and 720x960 at the same time, but not for 960x1280.
+CHIP_HEIGHTS: Final = (480, 960, 1600)
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,7 +418,7 @@ def chip_command(  # noqa: PLR0913
         *_chip_sound(gain_db),
     ]
     more = ["--start", str(start)] if start is not None else []
-    return _chip(camera, HEIGHTS[::-1], look, more)
+    return _chip(camera, CHIP_HEIGHTS[::-1], look, more)
 
 
 class Start(NamedTuple):

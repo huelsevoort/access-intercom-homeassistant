@@ -55,7 +55,7 @@ On a Raspberry Pi 4, all of them show the same [info cards](#info-cards), [pictu
 
 - The video chip can make High, Medium and Low at the same time, for example High at home, Medium on the way and Low on a watch. It decodes the Intercom's High channel once and makes every quality of it that somebody is watching.
 - It makes each quality once, however many devices watch it. Each further device only costs the sending, about 0.05 of a processor core.
-- The chip has little memory of its own. High and Low fit into it at the same time. The processor then makes Medium, which takes about 30 % of the Raspberry Pi. If neither can make a quality, the device gets one that is already there.
+- The chip has little memory of its own. High and Medium fit into it at the same time, as Medium has 720x960 pixels with the chip. If Low is wanted as well, the processor makes that one, which takes about 6 % of the Raspberry Pi. If neither can make a quality, the device gets one that is already there.
 - Devices with the same quality share the bitrate. If one of them loses packets, the bitrate goes down for all of them until its connection has recovered.
 - The first device can stop watching without interrupting the others.
 
@@ -70,7 +70,7 @@ Apple Home says how large a picture it wants, and the live view follows that. Th
 | Channel | Size | Video with [info cards](#info-cards) |
 | --- | --- | --- |
 | Low | 360x480 | Up to about 0.5 Mbit/s |
-| Medium | 960x1280 | Up to about 4 Mbit/s |
+| Medium | 960x1280, or 720x960 with the video chip | Up to about 2 Mbit/s with the chip, otherwise 4 |
 | High | 1200x1600 | Up to about 6 Mbit/s |
 
 - **At home** and **Away** each have their own choice. **Automatic** is what Apple Home asks for.
@@ -175,7 +175,7 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
 
 - While the night picture is active, the cards come with it. They add less than a tenth of a processor core to its cost, because only the lines of the picture that have cards are touched.
 - By day, the cards appear only if you turn on **Show in live view by day too**.
-  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera's channel, at 30 pictures per second. With the Medium channel (960x1280, needs the [UniFi OS API key](#talkback)) that takes about 0.4 of a core, with the High channel (1200x1600) about two thirds, where a live view without cards takes 0.15. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there. Some devices ask for more at once, for example 1080x1440, and get the High channel. You can also [choose the channel](#live-view-quality).
+  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. The video keeps its 30 pictures per second, and High its 1200x1600 pixels. Medium has 720x960 pixels instead of 960x1280, so that it fits into the chip's memory next to High. Apple Home asks for 1280x720 there, so that is still more lines than it wants. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there. Some devices ask for more at once, for example 1080x1440, and get the High channel. You can also [choose the channel](#live-view-quality).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
 If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used by day (`video_chip`) and for the night picture (`video_chip_night`), and whether it can apply the [picture settings](#picture-settings) (`video_chip_look`). `video_chip_free_mb` is how much of its own memory the chip has left. If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost. After a lost packet the picture stops until the next keyframe. The chip sends one every two seconds, and at once when the iPhone asks for it. The camera's own video, without cards, cannot do that.

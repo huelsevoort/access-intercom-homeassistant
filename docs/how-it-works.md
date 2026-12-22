@@ -149,10 +149,11 @@ There is never a second decoder. The chip has 76 MB of memory of its own on a Ra
 | --- | --- |
 | Decoder with the picture processors, High | 18 to 20 MB |
 | Encoder for High, 1200x1600 | 21 MB |
-| Encoder for Medium, 960x1280 | 15 MB |
+| Encoder for 960x1280 | 15 MB |
+| Encoder for 720x960 | 9 MB |
 | Encoder for Low, 360x480 | 5 MB |
 
-So High and Low fit, but not Medium as well. The processor encodes that one instead (libx264 through PyAV, which Home Assistant has for its streams): 6 ms to read a picture out of the chip's memory and 32 ms to encode it, on a thread with a lower priority. If somebody watches Medium and High comes later, the processor takes Medium over at a keyframe, and the chip gets it back once High is gone. The processor never makes High, it would be too slow for that.
+So High fits next to 720x960, but not next to the 960x1280 of the camera's Medium channel. That is why Medium has 720x960 pixels when the chip makes it by day. The processor cannot help with 960x1280: next to High it made only 5 to 6 of 30 pictures per second. But it can make Low (libx264 through PyAV, which Home Assistant has for its streams): 1 ms to read a picture out of the chip's memory and 6.5 ms to encode it, on a thread of its own. If somebody watches Medium and Low and High comes later, the processor takes Low over at a keyframe, and the chip gets it back once there is room.
 
 The program gives the finished video to one FFmpeg for each device, which encrypts and sends it, and the camera's sound to a second one, because every device has its own key and its own sound format. A device that joins starts at a keyframe the chip makes for it. If the FFmpeg of one device gets stuck, only that one is started again, and the others notice nothing.
 

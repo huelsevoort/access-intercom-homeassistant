@@ -414,7 +414,7 @@ def test_the_chip_is_left_alone_if_it_has_no_memory_left(
 ) -> None:
     kernel.free = b"reloc=9M\n"
     assert run(video())[0] == 1
-    assert "has only 9 MB left, of 26 needed" in capfd.readouterr().err
+    assert "has only 9 MB left, of 24 needed" in capfd.readouterr().err
     assert not kernel.opened
     # An answer that says nothing is no reason to show nothing.
     kernel.free = b"error=1"
@@ -774,6 +774,43 @@ def test_the_processor_makes_what_the_chip_has_no_room_for(
     assert len(pictures) == len(shown) >= 12
     assert {each.shape for each in pictures} == {(96, 48)}
     assert all(190 < each[32, 24] < 210 for each in pictures)
+
+
+def test_the_processor_only_gets_small_pictures(
+    kernel: FakeKernel,
+    tight: Callable[[chip.Relay], None],
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chip, "SOFT_PIXELS", 24 * 32)
+    monkeypatch.setitem(MB, 64, 9)
+    monkeypatch.setattr(chip.SoftEncoder, "_run", lambda _self: None)
+    relay = making((128, 64, 32))
+    tight(relay)
+    wanted = {height: level.audience for height, level in relay._levels.items()}
+    coded = pictures_of(video())
+    relay._decode(coded[0])
+    step(relay, kernel)
+    wanted[32].always = True
+    relay._arrange()
+    assert on_chip(relay) == {128: 21, 32: 5}
+    # Both large ones fit into the chip once the small one makes room.
+    wanted[64].always = True
+    relay._arrange()
+    assert on_chip(relay) == {128: 21, 64: 9}
+    small = relay._levels[32].encoder
+    assert small
+    assert small.soft
+    # If they do not, that quality has to wait.
+    wanted[64].always = False
+    relay._arrange()
+    monkeypatch.setitem(MB, 64, 15)
+    wanted[64]._viewers[7] = MagicMock()
+    relay._arrange()
+    (told,) = news(capfd)
+    assert (told["gone"], told["room"]) == (7, False)
+    assert "has only" in told["why"]
+    assert relay._levels[64].encoder is None
 
 
 def test_a_processor_that_cannot_encode_costs_only_its_size(

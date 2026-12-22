@@ -606,7 +606,7 @@ async def test_every_quality_is_made_by_the_chip_at_the_same_time(
     # Each has its own bitrate, and its own cards.
     assert [each.facts()["kbps"] for each in views] == [540, 2000, 1000]
     await until(lambda: all(each.facts()["chip"] for each in views))
-    for shown, size in zip(views, ((360, 480), (1200, 1600), (960, 1280)), strict=True):
+    for shown, size in zip(views, ((360, 480), (1200, 1600), (720, 960)), strict=True):
         joined: Any = shown.facts()["chip"]
         assert [told["joined"] for told in joined] == [[size[1], shown.facts()["kbps"]]]
         assert shown._level
@@ -753,7 +753,7 @@ def chip_log(
 
 @pytest.mark.parametrize(
     ("height", "shows", "asked"),
-    [(1600, 1600, {}), (360, 1280, {}), (1600, 1600, {"a_packet_time": b"\x3c"})],
+    [(1600, 1600, {}), (360, 960, {}), (1600, 1600, {"a_packet_time": b"\x3c"})],
 )
 async def test_the_chip_draws_cards_into_the_full_picture(
     view: Open,
@@ -776,7 +776,7 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     # It starts with little, and with less when away.
     assert shown.facts()["kbps"] == (1000 if asked else 2000)
     args, cards, made = json.loads(chip_log.read_text())
-    assert args[:5] == ["--fps", "30", "--heights", "1600x1280x480", "--"]
+    assert args[:5] == ["--fps", "30", "--heights", "1600x960x480", "--"]
     # Every size is made of the largest one.
     assert HIGH in args
     assert (cards, made) == (1, shows)
@@ -816,7 +816,7 @@ async def test_a_view_starts_with_the_video_buffer(
     shared.buffer.feed(keyframe)
     shown = view(height=height)
     assert await shown.start()
-    most = 6000 if height == 1600 else 3840
+    most = 6000 if height == 1600 else 2160
 
     def facts() -> Any:
         return shown.facts()
@@ -1077,7 +1077,7 @@ async def test_devices_share_what_the_chip_makes(
         return [told.get("joined") or told["Bitrate"] for told in level.pace]
 
     # What arrives everywhere is right for all.
-    await until(lambda: said() == [[1280, 2000], [1280, 1000]])
+    await until(lambda: said() == [[960, 2000], [960, 1000]])
     assert first.facts()["kbps"] == second.facts()["kbps"] == 1000
     about = level.facts()
     assert (about.viewers, about.asked, about.connection) == (2, None, None)
