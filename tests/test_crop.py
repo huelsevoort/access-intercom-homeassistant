@@ -35,7 +35,7 @@ from custom_components.unifi_access_intercom.hap.crop import Crop
 from custom_components.unifi_access_intercom.protect import ProtectError
 
 from .conftest import RTSPS_URL, USER_INPUT
-from .test_hap import LOW, MEDIUM, calls, fake_ffmpeg  # noqa: F401 - fixture
+from .test_hap import HIGH, calls, fake_ffmpeg  # noqa: F401 - fixture
 from .test_hap_live import doorbell, notes  # noqa: F401 - fixtures
 
 CAMERA = "camera.front_door"
@@ -139,6 +139,28 @@ def test_ffmpeg_cuts_the_rectangle() -> None:
     assert is_green(out)
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+@pytest.mark.parametrize(
+    ("sharp", "size"),
+    [
+        (0, (60, 40)),  # as asked for
+        (60, (90, 60)),
+        (900, (120, 80)),  # all the camera has, not blown up
+    ],
+)
+def test_sharper_than_asked_for(sharp: int, size: tuple[int, int]) -> None:
+    crop = Crop.from_dict(CROP)
+    args = ffmpeg.snapshot_args(list(ffmpeg.JPEG_INPUT), 40, crop, sharp=sharp)
+    out = subprocess.run(  # noqa: S603
+        ["ffmpeg", *args],  # noqa: S607
+        input=picture(),
+        capture_output=True,
+        check=True,
+    ).stdout
+    with Image.open(io.BytesIO(out)) as image:
+        assert image.size == size
+
+
 async def test_homekit_picture_is_cut_from_a_big_enough_channel(
     doorbell: IntercomDoorbell,  # noqa: F811
     fake_ffmpeg: Path,  # noqa: F811
@@ -149,12 +171,12 @@ async def test_homekit_picture_is_cut_from_a_big_enough_channel(
     doorbell.hooks.crop = lambda: Crop.from_dict({**CROP, "height": 0.4})
     await doorbell.async_get_snapshot(size)
     whole, cut = calls(fake_ffmpeg)
-    assert LOW in whole
-    assert whole[whole.index("-vf") + 1] == "scale=-2:360"
-    # 40 % of the low channel's 480 lines would have to be blown up.
-    assert MEDIUM in cut
+    # Home fills a wide tile with the portrait picture: its width counts.
+    assert HIGH in whole
+    assert whole[whole.index("-vf") + 1] == "scale=-2:'max(360,min(ih,1706))'"
+    assert HIGH in cut
     assert cut[cut.index("-vf") + 1] == (
-        "crop=iw*1.0000:ih*0.4000:iw*0.0000:ih*0.2500,scale=-2:360"
+        "crop=iw*1.0000:ih*0.4000:iw*0.0000:ih*0.2500,scale=-2:'max(360,min(ih,720))'"
     )
     assert doorbell.status.snapshot_sizes == {"640x360": 2}
 

@@ -358,7 +358,8 @@ async def test_picture_from_protect_before_the_stream(
 
     doorbell.hooks.fetch_image = refuse
     assert await doorbell.async_get_snapshot({"image-height": 480})
-    assert LOW in calls(fake_ffmpeg)[1]
+    # The low channel has the 480 lines, but previews get twice as many.
+    assert MEDIUM in calls(fake_ffmpeg)[1]
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
