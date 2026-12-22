@@ -426,6 +426,26 @@ async def test_with_cards(
     assert notes[-1].endswith("from the high channel")
 
 
+async def test_the_cards_follow_the_channel_that_is_sent(
+    view: Open, shared: LiveShared
+) -> None:
+    seen: list[str | None] = []
+
+    def cards(_view: View, _at: float, facts: VideoFacts | None) -> Sequence[Placed]:
+        assert facts
+        seen.append(facts.channel)
+        return [(Place(0, 1), Card("video", "Video"))]
+
+    shared.cards = cards
+    shared.encoder = EncoderSlot(lambda: True)
+    growing = view()
+    assert await growing.start()
+    assert set(seen) == {"low"}
+    assert await growing.resize({"width": 1280, "height": 720})
+    await growing.stop()
+    assert seen[-1] == "medium"
+
+
 # Stands in for chip.py: notes its arguments and what comes on stdin.
 CHIP = """
 import json, os, sys

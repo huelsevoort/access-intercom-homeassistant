@@ -103,7 +103,7 @@ Night previews also get fine edges from the day, such as roofs, fences and pavin
 
 ### Info cards
 
-Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. They are off until you choose them:
+Small cards in the picture can show the time and date, the name of the camera, how far the night picture has learned, and the size, frame rate and bitrate of the video. In the live view, the video card also says which of the camera's channels is sent: Low, Medium or High. The cards are off until you choose them:
 
 1. On the page of the integration, select the gear (**Configure**), then **Info cards in the picture**.
 2. Follow the link. On the current camera picture, choose the cards, drag them to their place and pull the dot to change their size. Previews and the live view each have their own arrangement.
@@ -113,7 +113,7 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
 
 - While the night picture is active, the cards come with it. They add less than a tenth of a processor core to its cost, because only the lines of the picture that have cards are touched.
 - By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded.
-  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. That takes about two thirds of one core, where a live view without cards takes 0.15. Size and frame rate stay those of the camera (1200x1600 at 30 pictures per second).
+  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera's channel, at 30 pictures per second. With the Medium channel (960x1280, needs the [UniFi OS API key](#talkback)) that takes about 0.4 of a core, with the High channel (1200x1600) about two thirds, where a live view without cards takes 0.15. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there; Apple Home has not asked for more so far.
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
 If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost.
