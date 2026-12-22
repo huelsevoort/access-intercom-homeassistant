@@ -33,6 +33,10 @@ CONF_MOTION_SETUP: Final = "motion_setup"
 CONF_PREVIEW_CROP: Final = "preview_crop"
 CONF_PREVIEW_CROP_CAMERA: Final = "preview_crop_camera"
 CONF_NIGHT_PICTURE: Final = "night_picture"
+# Which channel a live view gets: as big as the Home app asks for, or always High.
+CONF_LIVE_QUALITY: Final = "live_quality"
+LIVE_QUALITY_AUTO: Final = "auto"
+LIVE_QUALITY_HIGH: Final = "high"
 # Info cards in the picture: their places, per kind of picture (``overlay.py``).
 CONF_OVERLAY: Final = "overlay"
 # Brightness, colours etc. by day and night (``picture_look.py``).

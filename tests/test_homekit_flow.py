@@ -21,11 +21,13 @@ from custom_components.unifi_access_intercom.const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_QUALITY,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_PROTECT_API_KEY,
     CONF_RTSPS_URL,
     DOMAIN,
+    LIVE_QUALITY_AUTO,
     STALE_AFTER,
     SUBENTRY_HOMEKIT,
 )
@@ -216,6 +218,7 @@ async def test_options_reload_with_motion_detection(hass: HomeAssistant) -> None
     homekit = entry.runtime_data.homekit
     assert homekit.motion is not None
     assert homekit.motion.sensitivity == 70
+    assert entry.options[CONF_LIVE_QUALITY] == LIVE_QUALITY_AUTO
     # What the other topic stored stays.
     assert entry.options["preview_crop_camera"] is False
     await hass.config_entries.async_unload(entry.entry_id)

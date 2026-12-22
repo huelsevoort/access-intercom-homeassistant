@@ -49,6 +49,7 @@ from .const import (
     CONF_CALL_TARGET,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
+    CONF_LIVE_QUALITY,
     CONF_MOTION_DETECTION,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
@@ -62,6 +63,8 @@ from .const import (
     DEFAULT_VERIFY_SSL,
     DOMAIN,
     HOMEKIT_PORT_START,
+    LIVE_QUALITY_AUTO,
+    LIVE_QUALITY_HIGH,
     SUBENTRY_HOMEKIT,
 )
 from .crop import CROP_PAGE
@@ -550,7 +553,7 @@ class UnifiAccessIntercomConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:  # noqa: ARG004
-        """Microphone, motion, night picture, picture settings, crop, info cards."""
+        """Microphone, motion, live view, night picture; pictures and cards."""
         return OptionsFlow()
 
     @classmethod
@@ -588,6 +591,13 @@ OPTIONS_SCHEMA = probatio.Schema(
             ),
             probatio.Coerce(int),
         ),
+        probatio.Required(CONF_LIVE_QUALITY, default=LIVE_QUALITY_AUTO): SelectSelector(
+            SelectSelectorConfig(
+                options=[LIVE_QUALITY_AUTO, LIVE_QUALITY_HIGH],
+                translation_key=CONF_LIVE_QUALITY,
+                mode=SelectSelectorMode.LIST,
+            )
+        ),
         probatio.Required(CONF_NIGHT_PICTURE, default=False): bool,
     }
 )
@@ -598,7 +608,7 @@ CROP_SCHEMA = probatio.Schema(
 
 
 class OptionsFlow(BaseOptionsFlow):
-    """Microphone, motion and night picture; the pages of our own."""
+    """Microphone, motion, live view and night picture; the pages of our own."""
 
     def __init__(self) -> None:
         """Nothing waits until a page is opened."""

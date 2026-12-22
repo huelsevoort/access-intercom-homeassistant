@@ -469,6 +469,56 @@ if code := os.environ.get("CHIP_CODE"):
 sys.stdin.buffer.read()
 """
 
+
+async def test_always_high_ignores_the_size_that_is_asked_for(
+    view: Open, shared: LiveShared, fake_ffmpeg: Path, chip_log: Path, notes: list[str]
+) -> None:
+    shared.always_high = True
+    drawn = view(height=360)
+    assert await drawn.start()
+    await until(lambda: chip_log.exists() and chip_log.read_text())
+    assert HIGH in json.loads(chip_log.read_text())[0]
+    # The next one is copied, as only one is encoded at a time.
+    copied = view(height=360)
+    assert await copied.start()
+    await until(lambda: calls(fake_ffmpeg))
+    assert HIGH in calls(fake_ffmpeg)[-1]
+    # A bigger request finds nothing bigger.
+    assert await copied.resize({"width": 1280, "height": 720})
+    assert copied.facts()["restarts"] == 0
+    await copied.stop()
+    await drawn.stop()
+    # The processor filters the night picture, and full size is too much for it.
+    shared.encoder = EncoderSlot(lambda: True)
+    night = view(height=360)
+    assert await night.start()
+    assert "medium channel" in notes[-1].replace(" (info cards) (night picture)", "")
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_a_view_right_after_a_restart_waits_for_the_chip(
+    view: Open,
+    shared: LiveShared,
+    notes: list[str],
+    chip_log: Path,
+    *,
+    stopped: bool,
+) -> None:
+    shared.encoder.chip = False
+    probe = asyncio.create_task(shared.encoder.probe())
+    await asyncio.sleep(0)
+    shown = view()
+    starting = asyncio.create_task(shown.start())
+    await asyncio.sleep(0)
+    if stopped:
+        await shown.stop()
+    assert await starting is not stopped
+    assert shared.encoder.active is not stopped
+    assert stopped or "(info cards) (video chip)" in notes[-1]
+    await probe
+    assert chip_log.exists()
+
+
 # Says so when it is asked for a keyframe; reads what comes as chip.py does.
 ECHO = f"""
 import sys

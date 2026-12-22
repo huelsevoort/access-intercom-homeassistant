@@ -975,6 +975,24 @@ async def test_encoder_slot_probe_gives_up_on_a_stuck_encoder(
     assert not night.hardware
 
 
+@pytest.mark.usefixtures("fake_ffmpeg")
+async def test_a_view_waits_for_the_chip_only_a_little(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(encoder_slot, "READY_S", 0.05)
+    monkeypatch.setattr(encoder_slot, "encoder_probe_args", lambda: ["-f", "rtp"])
+    both = EncoderSlot(lambda: False, always=True)
+    probe = asyncio.create_task(both.probe())
+    await asyncio.sleep(0)
+    await both.ready()
+    assert not probe.done()
+    # Nobody knows yet who would do the work, so the camera's own video it is.
+    assert both.claim("a") is Making.COPY
+    probe.cancel()
+    await asyncio.gather(probe, return_exceptions=True)
+    assert both.claim("a") is Making.CARDS
+
+
 def test_prebuffer_recent_ends_with_a_complete_picture() -> None:
     def packet(kind: bytes, *, key: bool = False, start: bool = True) -> bytes:
         flags = 0x41 if start else 0x01
