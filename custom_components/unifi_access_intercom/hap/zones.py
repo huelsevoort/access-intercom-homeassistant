@@ -35,7 +35,8 @@ RECENT: Final = 4
 RECENT_NEEDED: Final = 3
 # So many pixels of a spot must change from picture to picture for it to move,
 # times the root of its size: something that moves changes along its outline.
-# The flicker of a lamp's light changes up to 1.4 times that (measured at night).
+# The flicker of a lamp's light mostly changes up to 1.4 times that, and more
+# only now and then (measured for an hour at night).
 MOVES: Final = 2.0
 # It must do so as often within these pictures (2 s); somebody may be slow.
 MOVING: Final = 10
