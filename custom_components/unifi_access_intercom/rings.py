@@ -1,9 +1,9 @@
 """Rings: one stream of doorbell events, whichever source delivered them.
 
 The webhook (and, as a fallback, the system log) report a Ring as it
-starts and how it ended. ``RingTracker`` pairs the two by request id, drops
-repeats (a source may report the same Ring twice), and sends one
-``RingEvent`` per change to the doorbell entities.
+starts and how it ended. ``RingTracker``, a part of ``RingSource``, pairs
+the two by request id, drops repeats (a source may report the same Ring
+twice), and sends one ``RingEvent`` per change to the doorbell entities.
 """
 
 from __future__ import annotations

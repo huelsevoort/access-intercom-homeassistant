@@ -12,6 +12,7 @@ import subprocess
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pylibsrtp
@@ -229,6 +230,35 @@ async def test_stopping_the_doorbell_ends_its_live_views(
     assert proc.returncode is not None
     assert not doorbell.sessions
     assert not doorbell._tasks
+
+
+async def test_stop_right_after_a_write_ends(doorbell: IntercomDoorbell) -> None:
+    """HAP-python's own way of waiting for the write would freeze the loop."""
+    driver = doorbell.driver
+    await driver.async_start()
+    written: asyncio.Future[None] = driver.loop.create_future()
+
+    async def stop() -> None:
+        # The write is done just before the driver looks for unfinished ones.
+        driver.loop.call_soon(written.set_result, None)
+
+    gather, rounds = asyncio.gather, 0
+
+    def counted(*tasks: Any, **kwargs: Any) -> Any:
+        nonlocal rounds
+        rounds += 1
+        assert rounds < 100, "waits for a finished write forever"
+        return gather(*tasks, **kwargs)
+
+    with (
+        patch.object(driver.loop, "run_in_executor", return_value=written),
+        patch.object(doorbell, "stop", stop),
+        patch.object(asyncio, "gather", counted),
+    ):
+        driver.async_persist()
+        await driver.async_stop()
+    assert written.done()
+    assert not driver._persist_tasks
 
 
 async def test_voice_is_decrypted_on_the_event_loop() -> None:

@@ -18,7 +18,11 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class DoorbellDriver(AccessoryDriver):
-    """Tell the host when the pairing changes (show / dismiss the setup code)."""
+    """HAP-python's driver, fit for an event loop that is not its own.
+
+    It tells the host when the pairing changes (show / dismiss the setup
+    code), and stopping it cannot block the loop.
+    """
 
     def __init__(
         self,
@@ -29,6 +33,26 @@ class DoorbellDriver(AccessoryDriver):
         """Pass everything else to HAP-python."""
         super().__init__(**kwargs)
         self._on_pairing_changed = on_pairing_changed
+
+    @override
+    def async_persist(self) -> None:
+        """Save the state in the background.
+
+        HAP-python (6.0.1) takes a write off its list one turn of the event
+        loop after it is done. ``async_stop`` waits until the list is empty,
+        and waiting for finished writes gives the loop no turn: a stop at that
+        moment never ends and freezes all of Home Assistant. Here a write
+        leaves the list before it is done.
+        """
+
+        async def write() -> None:
+            try:
+                await self.loop.run_in_executor(None, self.persist)
+            finally:
+                self._persist_tasks.discard(task)
+
+        task = self.loop.create_task(write())
+        self._persist_tasks.add(task)
 
     @override
     def pair(

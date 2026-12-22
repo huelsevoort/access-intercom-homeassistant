@@ -45,7 +45,7 @@ dev = [
     { name = "pytest-homeassistant-custom-component", specifier = "==0.13.375" },
     { name = "pyturbojpeg", specifier = "==1.8.3" },
     { name = "ruff", specifier = ">=0.14" },
-    { name = "unifi-access-intercom", specifier = "==0.5.0" },
+    { name = "unifi-access-intercom", specifier = "==0.6.0" },
     { name = "unifi-discovery", specifier = "==1.5.0" },
 ]
 
@@ -3400,14 +3400,14 @@ wheels = [
 
 [[package]]
 name = "unifi-access-intercom"
-version = "0.5.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/44/44/32526602e4215e1dee634ce02fd5949ec658b5b6c6fc2cdcaedaf4283769/unifi_access_intercom-0.5.0.tar.gz", hash = "sha256:5340f970ebe79e85abde7ae4be6bbd48ee32be36e1039fd58c80e654c75bb1ef", size = 119720, upload-time = "2026-12-21T22:07:00.55Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/28/30/8198aa7e076e22c1451b324ee7472c014be11093ba1085c52fbc639fef3e/unifi_access_intercom-0.6.0.tar.gz", hash = "sha256:b06a4823c0becd5f5e090a527a826c87a150e94f28fda58b9b2f97823aea1506", size = 123191, upload-time = "2026-12-22T09:00:48.761Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ac/6e/7b4d34eaf9d35d8ed2ba1da73e5b844c4b2ecefed442c3eaf4aa33b1e834/unifi_access_intercom-0.5.0-py3-none-any.whl", hash = "sha256:123eb8123cdf337a3e02594f528b3c14143290368f4413134886e161c0ef1620", size = 30401, upload-time = "2026-12-21T22:06:59.109Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/fd/e47f45d4e4639bef7b84fa178333c63ed5aad96a1721fd552a3ca9d8f3f4/unifi_access_intercom-0.6.0-py3-none-any.whl", hash = "sha256:fddd1dc93ba3be2e2fa63ebdad0e6405cc2bfeb1aaa641d314c6c9db1629bfdf", size = 33242, upload-time = "2026-12-22T09:00:47.668Z" },
 ]
 
 [[package]]

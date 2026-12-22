@@ -18,7 +18,7 @@ dev = [
     "pyturbojpeg==1.8.3",
     "ruff>=0.14",
     # Keep in step with manifest.json.
-    "unifi-access-intercom==0.5.0",
+    "unifi-access-intercom==0.6.0",
     "unifi-discovery==1.5.0",
 ]
 

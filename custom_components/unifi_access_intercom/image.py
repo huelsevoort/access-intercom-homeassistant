@@ -90,8 +90,7 @@ class DoorThumbnail(UnifiAccessIntercomEntity, ImageEntity):
     @callback
     @override
     def _handle_coordinator_update(self) -> None:
-        doors = self.coordinator.data.doors
-        if door := next((d for d in doors if d.id == self._door_id), None):
+        if door := self.coordinator.data.door(self._door_id):
             self._take(door)
         super()._handle_coordinator_update()
 
