@@ -5,7 +5,9 @@ when the hub sees a changed supported recording configuration it drops its
 selection and recording stays off until the owner toggles it in the Home
 app (#21, live test 4). So every service is added in a fixed order, and
 the Speaker (Talkback) is always there, even before a Protect API key is
-set. Only the lock follows an option of the doorbell.
+set. Only the lock follows an option of the doorbell. What later releases add
+gets numbers of its own (``Numbers``), so nothing that a paired controller
+knows changes.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ from pyhap.camera import (
 )
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
+from pyhap.iid_manager import IIDManager
+from pyhap.service import Service
 
 from .camera_picture import CameraPicture, PictureError
 from .encoder_slot import EncoderSlot
@@ -44,6 +48,7 @@ if TYPE_CHECKING:
 
     from pyhap.accessory_driver import AccessoryDriver
     from pyhap.camera_talkback import TalkbackReceiverProtocol
+    from pyhap.characteristic import Characteristic
     from pyhap.context import CharReadContext, CharWriteContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,6 +63,12 @@ RING_REDELIVER_STEP: Final = 0.25
 REASON_EVENT: Final = 1
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
+# So many controllers can watch at the same time, as with Home Assistant's own
+# cameras in HomeKit. Only one live view is encoded here (``EncoderSlot``).
+STREAMS: Final = 3
+# The first number of what a further stream has in the accessory database, times
+# its index. All the rest together has about a hundred.
+STREAM_IID: Final = 1000
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -148,6 +159,31 @@ class _LockTarget(CharacteristicDelegate):
         await self._on_set(int(value))
 
 
+class Numbers(IIDManager):
+    """Numbers the services for the controllers, which must never change.
+
+    The first releases had one stream. So the others do not count along: with
+    their own numbers, those of all other services stay what they were, with
+    and without the lock.
+    """
+
+    def __init__(self) -> None:
+        """Start at 1, and at 1000 and 2000 for the further streams."""
+        super().__init__()
+        self._streams: Counter[int] = Counter()
+
+    @override
+    def get_iid_for_obj(self, obj: Service | Characteristic) -> int:
+        """Return the number for a service or something in it."""
+        service = obj if isinstance(obj, Service) else obj.service
+        stream = service.unique_id if service else None
+        if isinstance(stream, int) and stream:
+            number = stream * STREAM_IID + self._streams[stream]
+            self._streams[stream] += 1
+            return number
+        return super().get_iid_for_obj(obj)
+
+
 def doorbell_options(address: str, recorder: IntercomRecorder) -> dict[str, Any]:
     """Camera options for HAP-python; fixed, see the module docstring."""
     return {
@@ -174,6 +210,7 @@ def doorbell_options(address: str, recorder: IntercomRecorder) -> dict[str, Any]
         },
         "srtp": True,
         "address": address,
+        "stream_count": STREAMS,
         "talkback": True,
         "recording": {"delegate": recorder},
         "recording_audio": True,
@@ -230,7 +267,12 @@ class IntercomDoorbell(Camera):
             note=hooks.note,
         )
         self._live.buffer = self.recorder.prebuffer
-        super().__init__(doorbell_options(address, self.recorder), driver, name)
+        super().__init__(
+            doorbell_options(address, self.recorder),
+            driver,
+            name,
+            iid_manager=Numbers(),
+        )
         bell = self.add_preload_service("Doorbell")
         # Scrypted and native doorbells mark it as the primary service.
         bell.is_primary_service = True  # type: ignore[assignment]
@@ -247,6 +289,8 @@ class IntercomDoorbell(Camera):
                 value=LOCK_SECURED,
                 delegate=_LockTarget(self._set_lock),
             )
+        # In the order of their numbers, as they were before there were more.
+        self.services.sort(key=lambda s: self.iid_manager.get_iid(s) or 0)
         self._motion_timers: dict[str, asyncio.TimerHandle] = {}
         self._redeliver: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()

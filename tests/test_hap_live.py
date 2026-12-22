@@ -81,11 +81,9 @@ def running(pids: Path) -> list[int]:
     return [pid for pid, _ in runs(pids) if Path(f"/proc/{pid}").exists()]
 
 
-@pytest.fixture
-async def doorbell(
-    tmp_path: Path, notes: list[str]
-) -> AsyncGenerator[IntercomDoorbell]:
-    """A doorbell that is set up but not served."""
+def make_doorbell(
+    tmp_path: Path, notes: list[str], *, lock: bool = False
+) -> IntercomDoorbell:
     server = DoorbellServer(
         name="Test",
         sources=lambda: Sources(HIGH, MEDIUM, LOW),
@@ -93,7 +91,7 @@ async def doorbell(
         port=0,
         persist_file=str(tmp_path / "state"),
         hooks=DoorbellHooks(note=notes.append),
-        lock=False,
+        lock=lock,
         pictures=CameraPicture(lambda: Sources(HIGH, MEDIUM, LOW)),
         info=module.AccessoryInfo(),
         loop=asyncio.get_running_loop(),
@@ -101,19 +99,28 @@ async def doorbell(
         advertise=False,
     )
     server.setup()
-    yield server.accessory
-    await server.accessory.stop()
+    return server.accessory
+
+
+@pytest.fixture
+async def doorbell(
+    tmp_path: Path, notes: list[str]
+) -> AsyncGenerator[IntercomDoorbell]:
+    """A doorbell that is set up but not served."""
+    accessory = make_doorbell(tmp_path, notes)
+    yield accessory
+    await accessory.stop()
 
 
 def open_session(
-    doorbell: IntercomDoorbell, **config: Any
+    doorbell: IntercomDoorbell, stream: int = 0, **config: Any
 ) -> tuple[UUID, dict[str, Any], dict[str, Any]]:
     """What HAP-python has once the controller asked for a live view."""
     session_id = uuid4()
     receiver = doorbell.create_talkback_receiver(session_id, KEY, False, "127.0.0.1")
     session: dict[str, Any] = {
         "id": session_id,
-        "stream_idx": 0,
+        "stream_idx": stream,
         "audio_backchannel": receiver,
     }
     doorbell.sessions[session_id] = session
@@ -135,15 +142,54 @@ def open_session(
     )
 
 
+# What controllers paired with the first releases know: the type of each service,
+# its number, and how many characteristics follow it.
+KNOWN = (
+    *(("3E", 1, 6), ("112", 8, 2), ("113", 11, 1), ("110", 13, 7), ("21A", 21, 3)),
+    *(("85", 25, 2), ("204", 28, 6), ("129", 35, 3), ("121", 39, 1), ("45", 41, 2)),
+)
+STREAM = "110"
+
+
+@pytest.mark.parametrize("lock", [False, True])
+async def test_a_paired_controller_finds_everything_where_it_was(
+    tmp_path: Path, notes: list[str], *, lock: bool
+) -> None:
+    doorbell = make_doorbell(tmp_path, notes, lock=lock)
+    found = []
+    for service in doorbell.to_HAP()["services"]:
+        first, characteristics = service["iid"], service["characteristics"]
+        numbers = [c["iid"] for c in characteristics]
+        assert numbers == list(range(first + 1, first + 1 + len(numbers)))
+        found.append((service["type"], first, len(numbers)))
+    known = KNOWN if lock else KNOWN[:-1]
+    more = tuple((STREAM, 1000 * i, 7) for i in range(1, module.STREAMS))
+    assert tuple(found) == known + more
+
+
+async def test_several_controllers_watch_at_the_same_time(
+    doorbell: IntercomDoorbell, pids: Path
+) -> None:
+    sessions = [open_session(doorbell, stream) for stream in range(module.STREAMS)]
+    for _, session, config in sessions:
+        assert await doorbell.start_stream(session, config)
+    await until(lambda: len(running(pids)) == module.STREAMS)
+    _, second, _ = sessions[1]
+    await doorbell.stop_stream(second)
+    assert len(running(pids)) == module.STREAMS - 1
+    assert "live" in sessions[0][1]
+    assert "live" in sessions[2][1]
+
+
 async def test_a_live_view_that_ends_by_itself_frees_the_stream(
     doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_FFMPEG_FAIL", "rtp")
-    session_id, session, config = open_session(doorbell)
+    session_id, session, config = open_session(doorbell, 1)
     with patch.object(doorbell, "set_streaming_available") as available:
         assert await doorbell.start_stream(session, config)
         await until(lambda: session_id not in doorbell.sessions)
-    available.assert_called_once_with(0)
+    available.assert_called_once_with(1)
     assert doorbell.status.live.failed == 1
 
 
