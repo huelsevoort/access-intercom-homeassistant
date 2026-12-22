@@ -105,9 +105,9 @@ Small cards in the picture can show the time and date, the name of the camera, h
 
 In previews, the cards cost next to nothing. In the live view they need encoded video:
 
-- While the night picture is active, the cards come with it. They add little to its cost, because only the lines of the picture that have cards are touched.
+- While the night picture is active, the cards come with it. They add less than a tenth of a processor core to its cost, because only the lines of the picture that have cards are touched.
 - By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded.
-  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera (1200x1600 at 30 pictures per second).
+  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. That takes about two thirds of one core, where a live view without cards takes 0.15. Size and frame rate stay those of the camera (1200x1600 at 30 pictures per second).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
 If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`).

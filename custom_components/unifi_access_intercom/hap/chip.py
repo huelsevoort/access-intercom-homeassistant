@@ -121,8 +121,14 @@ class _Patch:
 
     def __init__(self, at: tuple[slice, slice], value: Values, alpha: Values) -> None:
         self.at = at
-        self._over = value * alpha
-        self._through = 1 - alpha
+        # Whole numbers, 256 for "all of it", take less than half the time of
+        # fractions. What rounding does to the share of the video is made up for
+        # at medium brightness, so the result is never off by a whole step.
+        through = np.rint((1 - alpha) * 256)
+        over = (value * alpha + 128 * (1 - alpha)) * 256 - 128 * through
+        self._through = through.astype(np.uint16)
+        self._over = np.rint(over + 128).astype(np.uint16)
+        self._mixed = np.zeros(value.shape, np.uint16)
         self._drawn: Plane = np.zeros(value.shape, np.uint8)
         # Only the four rounded corners need a mask, everything else is copied.
         visible = alpha > 0
@@ -142,10 +148,13 @@ class _Patch:
 
     def blend(self, plane: Plane) -> None:
         """Work out how the card looks over this picture."""
+        drawn, mixed = self._drawn, self._mixed
         # In one go: reading the chip's memory byte by byte is slow.
-        below = plane[self.at].copy()
-        mixed = below * self._through + self._over
-        np.rint(mixed, out=self._drawn, casting="unsafe")
+        np.copyto(drawn, plane[self.at])
+        np.multiply(drawn, self._through, out=mixed)
+        mixed += self._over
+        mixed >>= 8
+        np.copyto(drawn, mixed, casting="unsafe")
 
     def write(self, plane: Plane) -> None:
         """Write the card as last worked out."""

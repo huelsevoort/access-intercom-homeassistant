@@ -115,9 +115,23 @@ The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-c
 
 The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds.
 
-The third row was measured with one layer over the whole picture. Now only the lines that have cards are laid over it, which is a fraction of that work.
+The third row was measured with one layer over the whole picture. Now only the lines that have cards are laid over it. We measured that again on the same Raspberry Pi, with an artificial video and its video chip as the encoder. The other apps kept running:
 
-By day, the video chip of the Raspberry Pi takes over: it decodes and encodes the video, and the pictures never leave its memory. A small program of its own (`hap/chip.py`) hands them from one part of the chip to the other and writes only the pixels of the cards. We have not measured the last two points on the Raspberry Pi yet.
+| Night picture, 960x1280 at 15 pictures per second | Processor |
+| --- | --- |
+| Without cards | 177 % |
+| With cards on one or two lines | 185 % |
+| With one layer over the whole picture | 196 % |
+
+By day, the video chip of the Raspberry Pi takes over: it decodes and encodes the video, and the pictures never leave its memory. A small program of its own (`hap/chip.py`) hands them from one part of the chip to the other and writes only the pixels of the cards:
+
+| Live view by day | Processor |
+| --- | --- |
+| Copied, no cards, 1200x1600 at 30 pictures per second | 15 % |
+| One card, video chip, 1200x1600 at 30 pictures per second | 64 % |
+| One card, video chip, 960x1280 at 30 pictures per second | 36 % |
+
+Of the 64 %, 26 % is FFmpeg reading the video and converting the sound, 25 % is the small program and 12 % is FFmpeg sending the video. The chip delays the picture by about 50 ms, and by up to half a second in the first two seconds.
 
 ## Device page
 
