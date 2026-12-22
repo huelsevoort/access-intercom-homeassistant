@@ -210,6 +210,19 @@ def test_the_picture_gets_its_tone_before_the_cards(run: Any) -> None:
     assert abs(last[70:90, 20:60] - 16).max() < 4
 
 
+def test_the_chip_balances_white(run: Any) -> None:
+    look = Look(warmth=100)
+    code, out = run(video(grey=126), b"", "--tone", tone(warmth=100))
+    assert code == 0
+    last = frames(out)[-1][1].astype(int)
+    colours = last[128:]
+    half = (126 - 16) / 219
+    for plane, move in zip((colours[:32], colours[32:]), look.cast, strict=False):
+        # Without what moves at the right.
+        even = plane.reshape(-1, 48)[:, :36]
+        assert abs(even - (128 + move * half)).max() < 4
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [

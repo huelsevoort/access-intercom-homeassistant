@@ -133,6 +133,55 @@ def test_the_chip_comes_close_with_one_curve(look: Look) -> None:
     assert np.abs(colours - 128 - away * look.colour).max() < 3.5
 
 
+@pytest.mark.parametrize(
+    "look",
+    [
+        Look(warmth=60),
+        Look(warmth=-100),
+        Look(brightness=20, saturation=20, warmth=40, tint=-40),
+        Look(shadows=25, contrast=-20, warmth=-30, tint=100),
+    ],
+)
+def test_the_chip_balances_white_like_the_previews(look: Look) -> None:
+    tone = json.loads(look.tone_for_chip() or "")
+    at = np.minimum(np.arange(33) * 2048, 65535)
+    grey = np.arange(24, 236)
+    for (share, more), move in zip(tone["cast"], look.cast, strict=True):
+        got = np.interp((tone["middle"] + share * grey + more) * 257, at, tone["curve"])
+        wanted = [128 + move * look.tone((v - 16) / 219) for v in grey]
+        assert np.abs(got / 257 - wanted).max() < 3
+
+
+@needs_ffmpeg
+def test_white_balance_leaves_black_black() -> None:
+    look = Look(warmth=100)
+    levels = bytes([16] * 16 + [126] * 16 + [235] * 16)
+    out = subprocess.run(  # noqa: S603
+        [
+            *("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p"),
+            *("-s", "48x8", "-i", "-", "-vf", ",".join(look.filters())),
+            *("-f", "rawvideo", "-"),
+        ],
+        input=levels * 8 + b"\x80" * 192,
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert out[:48] == levels
+    blue, red = out[384:480], out[480:]
+    assert [blue[4], blue[12], blue[20]] == pytest.approx([128, 115, 102], abs=1)
+    assert [red[4], red[12], red[20]] == pytest.approx([128, 138, 148], abs=1)
+
+
+def test_the_white_balance_of_video_filters() -> None:
+    # They know only the colours, so all of the picture is moved the same way.
+    assert "u='clip(119.40+" in look_filters(Look(warmth=100))
+    assert "u='475.6+" in ffmpeg.night_look(Look(warmth=100), live=True)
+
+
+def look_filters(look: Look) -> str:
+    return ",".join(look.filters(live=True))
+
+
 def test_the_chip_leaves_out_what_it_cannot_do() -> None:
     assert Look(sharpness=50, denoise=50).tone_for_chip() is None
 
@@ -299,6 +348,19 @@ async def test_auto_follows_day_and_night(hass: HomeAssistant) -> None:
     assert look.as_diagnostics()["period"] == "night"
     # The page shows the day's last picture meanwhile.
     assert await look.async_sample(Period.DAY) == jpeg(120, 250)
+
+
+async def test_auto_keeps_the_white_balance_of_the_owner(hass: HomeAssistant) -> None:
+    take = AsyncMock(return_value=(jpeg(5, 90), False))
+    auto = Setting(Mode.AUTO, Look(brightness=90, warmth=30, tint=-10))
+    look = PictureLook(
+        hass, Settings(auto, auto), lambda: False, take, night_filter=False
+    )
+    assert look.now() == Look(warmth=30, tint=-10)
+    await look.async_look()
+    found = best(jpeg(5, 90), night=False)
+    assert look.now() == found.balance_like(auto.look)
+    assert (look.now().warmth, look.now().brightness) == (30, found.brightness)
 
 
 async def test_without_auto_there_is_hardly_a_look(hass: HomeAssistant) -> None:

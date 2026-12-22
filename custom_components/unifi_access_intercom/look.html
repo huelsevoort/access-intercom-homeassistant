@@ -81,11 +81,11 @@ const TEXTS = {
   en: { title: "Picture settings", intro: "Choose how the picture should look in Apple Home, by day and at night. Drag the line in the picture to compare.",
     day: "Day", night: "Night", before: "Before", after: "After", compare: "Compare before and after",
     same: "Same setting for day and night", auto: "Auto", manual: "Manual", off: "Off",
-    autoHint: "Looks at the picture every 5 minutes and chooses the values itself. What counts most is your preview crop, or else the middle of the picture.",
+    autoHint: "Looks at the picture every 5 minutes and chooses the values itself. What counts most is your preview crop, or else the middle of the picture. You set the colour temperature and tint yourself.",
     autoValues: "This is what it would choose for this picture:",
     manualHint: "Your values always apply.", offHint: "The picture stays as it comes from the camera.",
     offNight: "At night only the night picture's own correction applies.",
-    brightness: "Brightness", shadows: "Shadows", contrast: "Contrast", saturation: "Saturation", sharpness: "Sharpness", denoise: "Noise reduction",
+    brightness: "Brightness", shadows: "Shadows", contrast: "Contrast", saturation: "Saturation", sharpness: "Sharpness", denoise: "Noise reduction", warmth: "Colour temperature (cool to warm)", tint: "Tint (green to magenta)",
     reset: "Reset", save: "Save", reload: "New picture", loading: "Getting the current picture …",
     noNight: "There is no night picture yet. It comes by itself after dark. You can already choose a setting.",
     noDay: "There is no day picture yet. It comes by itself in daylight. You can already choose a setting.",
@@ -100,11 +100,11 @@ const TEXTS = {
   de: { title: "Bildeinstellungen", intro: "Stell ein, wie das Bild in Apple Home aussehen soll, am Tag und in der Nacht. Zieh die Linie im Bild, um zu vergleichen.",
     day: "Tag", night: "Nacht", before: "Vorher", after: "Nachher", compare: "Vorher und nachher vergleichen",
     same: "Gleiche Einstellung für Tag und Nacht", auto: "Auto", manual: "Manuell", off: "Aus",
-    autoHint: "Prüft das Bild alle 5 Minuten und wählt die Werte selbst. Am meisten zählt dein Bildausschnitt für Vorschauen, sonst die Bildmitte.",
+    autoHint: "Prüft das Bild alle 5 Minuten und wählt die Werte selbst. Am meisten zählt dein Bildausschnitt für Vorschauen, sonst die Bildmitte. Farbtemperatur und Farbton stellst du selbst ein.",
     autoValues: "Für dieses Bild würden diese Werte gewählt:",
     manualHint: "Deine Werte gelten immer.", offHint: "Das Bild bleibt so, wie es von der Kamera kommt.",
     offNight: "Nachts wirkt nur die eigene Korrektur des Nachtbilds.",
-    brightness: "Helligkeit", shadows: "Schatten", contrast: "Kontrast", saturation: "Sättigung", sharpness: "Schärfe", denoise: "Rauschminderung",
+    brightness: "Helligkeit", shadows: "Schatten", contrast: "Kontrast", saturation: "Sättigung", sharpness: "Schärfe", denoise: "Rauschminderung", warmth: "Farbtemperatur (kühl bis warm)", tint: "Farbton (grün bis magenta)",
     reset: "Zurücksetzen", save: "Speichern", reload: "Neues Bild", loading: "Das aktuelle Bild wird geholt …",
     noNight: "Es gibt noch kein Nachtbild. Es kommt von selbst, sobald es dunkel ist. Die Einstellung kannst du trotzdem schon wählen.",
     noDay: "Es gibt noch kein Tagbild. Es kommt von selbst, sobald es hell ist. Die Einstellung kannst du trotzdem schon wählen.",
@@ -121,7 +121,8 @@ const lang = navigator.language.toLowerCase().startsWith("de") ? "de" : "en";
 const t = TEXTS[lang];
 const $ = (id) => document.getElementById(id);
 const state = /*STATE*/ null;
-const SLIDERS = ["brightness", "shadows", "contrast", "saturation", "sharpness", "denoise"];
+const SLIDERS = ["brightness", "shadows", "contrast", "saturation", "warmth", "tint", "sharpness", "denoise"];
+const BALANCE = ["warmth", "tint"]; // never chosen by Auto
 const ONE_SIDED = ["sharpness", "denoise"];
 const zero = () => Object.fromEntries(SLIDERS.map((k) => [k, 0]));
 const settings = state.settings || { same: false, day: { mode: "auto", values: zero() }, night: { mode: "auto", values: zero() } };
@@ -168,7 +169,7 @@ function draw() {
   if (mode === "auto" && pictures[period]) $("modehint").textContent += ` ${t.autoValues}`;
   $("sliders").hidden = mode === "off" || (mode === "auto" && !pictures[period]);
   $("reset").hidden = mode !== "manual";
-  for (const kind of SLIDERS) $(kind).disabled = mode !== "manual";
+  for (const kind of SLIDERS) $(kind).disabled = mode === "off" || (mode === "auto" && !BALANCE.includes(kind));
   show(values);
   $("stage").hidden = $("cut").hidden = !pictures[period];
   $("where").textContent = period === "night" && state.nightPicture ? t.whereNight : state.videoChip ? t.whereChip : period === "day" ? t.whereDay : t.whereNoFilter;

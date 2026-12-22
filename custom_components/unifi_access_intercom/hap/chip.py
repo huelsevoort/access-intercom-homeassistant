@@ -931,6 +931,8 @@ class Tone(NamedTuple):
     # Before that: how much wider the colours get, and where their middle goes.
     gain: float
     middle: float
+    # What each colour gets of the brightness, and on top: the white balance.
+    cast: Sequence[Sequence[float]] = ((0, 0), (0, 0))
 
 
 # Leaves everything as it is, for pictures that only get smaller.
@@ -1005,13 +1007,15 @@ class Toner:
 
     def _matrix(self) -> bytes:
         gain, middle = self._tone.gain, self._tone.middle
+        (blue, more_blue), (red, more_red) = self._tone.cast
         out = struct.pack("=I", 1)
-        for row, factor in enumerate((1.0, gain, gain)):
-            for column in range(3):
-                share = factor / self._UNIT if row == column else 0
-                out += struct.pack("=iI", round(share * self._FRACTION), self._FRACTION)
-        shift = round((middle - 128 * gain + 0.5) * self._STEPS)
-        return out + struct.pack("=3i", self._STEPS // 2, shift, shift)
+        for share in (1, 0, 0, blue, gain, 0, red, 0, gain):
+            part = round(share / self._UNIT * self._FRACTION)
+            out += struct.pack("=iI", part, self._FRACTION)
+        shifts = (0, *(middle - 128 * gain + more for more in (more_blue, more_red)))
+        return out + struct.pack(
+            "=3i", *(round((shift + 0.5) * self._STEPS) for shift in shifts)
+        )
 
     def _curve(self) -> bytes:
         curve = self._tone.curve

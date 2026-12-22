@@ -191,11 +191,14 @@ def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False)
     first, last = "hqdn3d=2:4:15:25", f"hqdn3d={8 * more:g}:0:{8 * more:g}:0"
     if still:
         first, last = "hqdn3d=8:8:0:0", f"nlmeans=s={5 * more:g}:p=7:r=11"
-    colour = f"512+(val-512)*{_NIGHT_COLOUR * look.colour:g}"
+    u, v = (
+        f"{512 + 4 * move:g}+(val-512)*{_NIGHT_COLOUR * look.colour:g}"
+        for move in look.typical_cast
+    )
     level = f"64+876*{look.tone_expression(_NIGHT_LIFT)}"
     parts = [
         *("format=yuv420p10le", first, "gblur=sigma=4:planes=6"),
-        f"lutyuv=y='{level}':u='{colour}':v='{colour}'",
+        f"lutyuv=y='{level}':u='{u}':v='{v}'",
         *("format=yuv420p", last),
     ]
     return ",".join(parts + ([] if live else look.sharpening()))

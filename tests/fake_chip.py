@@ -330,6 +330,7 @@ class FakeKernel:
             target, _ = toned.queued.popleft()
             matrix = struct.unpack("=I18i3i", raw.controls[chip.MATRIX])
             curve = struct.unpack("=I33H33H", raw.controls[chip.CURVE])
+            luma = chip._planes(self.shared[place], raw.line, raw.height)[0]
             for row, (old, new) in enumerate(
                 zip(
                     chip._planes(self.shared[place], raw.line, raw.height),
@@ -344,11 +345,16 @@ class FakeKernel:
                         (raw.width, toned.width),
                     )
                 )
+                bright = 0
                 if row:
+                    # What the colours get of the brightness.
+                    bright = matrix[1 + row * 6] / matrix[2 + row * 6] * 8
+                    bright = bright * luma[rows[::2, None], columns[::2]]
                     rows, columns = rows[::2] // 2, columns[::2] // 2
                 old = old[rows[:, None], columns]  # noqa: PLW2901
                 share = matrix[1 + row * 8] / matrix[2 + row * 8]
-                moved = np.floor(old * share * 8 + matrix[19 + row] / 32).clip(0, 255)
+                moved = np.floor(old * share * 8 + bright + matrix[19 + row] / 32)
+                moved = moved.clip(0, 255)
                 bent = np.interp(moved * 257, curve[1:34], curve[34:]) / 257
                 new[:, : bent.shape[1]] = bent.astype(np.uint8)
             raw.done.append(source)
