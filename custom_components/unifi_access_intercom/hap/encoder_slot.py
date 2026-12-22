@@ -24,12 +24,7 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import Final
 
-from .ffmpeg import (
-    chip_probe_command,
-    encoder_probe_args,
-    night_probe_command,
-    stop_process,
-)
+from .ffmpeg import chip_probe_command, night_probe_command, stop_process
 from .look import Look
 from .redact import redact
 
@@ -87,9 +82,8 @@ class EncoderSlot:
         self._clock = clock
         self._owner: object = None
         self._paused_until: float | None = None
-        # Whether the Pi's video chip encodes for ffmpeg, and whether it does
-        # all the work for info cards; False until the probes say so.
-        self.hardware = False
+        # Whether the Pi's video chip does all the work for info cards; False
+        # until the probe says so.
         self.chip = False
         # Whether it does so for the night picture, except for the filters.
         self.chip_night = False
@@ -119,52 +113,44 @@ class EncoderSlot:
         """Let the video chip work on a few pictures of the real size."""
         self._probed.clear()
         try:
-            encoded = await self._run(self._ffmpeg, *encoder_probe_args())
-            self.hardware = bool(encoded)
-            # They write nothing themselves, and end with an error if the chip
-            # did not do its part.
-            if self._night and self.hardware:
-                probe = night_probe_command(self._ffmpeg)
-                self.chip_night = await self._succeeds(probe)
+            if self._night:
+                self.chip_night = await self._works(night_probe_command(self._ffmpeg))
             if self._look or self._always:
                 probe = chip_probe_command(self._ffmpeg, PROBE_LOOK)
-                self.chip = await self._succeeds(probe)
+                self.chip = await self._works(probe)
             self.tones = self._look and self.chip
         finally:
             self._probed.set()
         _LOGGER.debug(
-            "Video chip: encodes %s, night picture %s, cards %s, look %s",
-            *(self.hardware, self.chip_night, self.chip, self.tones),
+            "Video chip: night picture %s, cards %s, look %s",
+            *(self.chip_night, self.chip, self.tones),
         )
 
-    async def _succeeds(self, command: list[str]) -> bool:
-        return await self._run(*command) is not None
-
-    async def _run(self, *command: str) -> bytes | None:
-        """Run a probe; return what it wrote, None if it failed."""
+    async def _works(self, command: list[str]) -> bool:
+        """Run a probe; it ends with an error if the chip did not do its part."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as err:
             _LOGGER.debug("Cannot probe the video chip: %s", err)
-            return None
+            return False
         try:
             async with asyncio.timeout(PROBE_TIMEOUT):
-                output, errors = await proc.communicate()
+                _, errors = await proc.communicate()
         except TimeoutError:
-            output, errors = b"", b"no answer"
+            errors = b"no answer"
         finally:
             await stop_process(proc, grace=1)
         if proc.returncode != 0:
             _LOGGER.debug(
                 "Video chip probe: %s", redact(errors.decode(errors="replace"))
             )
-            return None
-        return output
+            return False
+        return True
 
     async def ready(self) -> None:
         """Wait a little for a probe that runs, before a view is claimed.

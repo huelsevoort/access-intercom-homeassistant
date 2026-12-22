@@ -348,8 +348,6 @@ class LiveView:
         return layer, encoded_video_args(
             self._config,
             height=height,
-            # ffmpeg gives the chip only widths in steps of 32: not 360.
-            hardware=shared.encoder.hardware and self._source != sources.low,
             night=night,
             bands=layer.bands if layer else (),
             sheet=layer.sheet if layer else None,

@@ -807,7 +807,6 @@ class HomeKitDoorbells:
                 {
                     "dark": self._is_dark(),
                     "active": self.encoder.active,
-                    "hardware_encoder": self.encoder.hardware,
                     # Tried only if cards by day or a look need it.
                     "video_chip": self.encoder.chip,
                     "video_chip_look": self.encoder.tones,

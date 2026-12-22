@@ -309,7 +309,6 @@ async def test_real_ffmpeg_turns_the_dial() -> None:
     video = ffmpeg.encoded_video_args(
         *(config,),
         height=1280,
-        hardware=False,
         night=True,
         bands=layer.bands,
         sheet=layer.sheet,
@@ -362,7 +361,7 @@ async def test_real_ffmpeg_lays_the_cards_over_the_video() -> None:
     assert len(layer.bands) == 2
     config = {**LIVE_CONFIG, "v_srtp_key": "k", "a_srtp_key": "k"}
     video = ffmpeg.encoded_video_args(
-        config, height=1280, hardware=False, night=False, bands=layer.bands
+        config, height=1280, night=False, bands=layer.bands
     )
     out = ["-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-"]
     jpeg = await _run_ffmpeg(layer, config, video, out)

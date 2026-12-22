@@ -923,13 +923,11 @@ async def test_talkback_close_cancels_an_open_in_flight() -> None:
     assert talkback.OPUS_PAYLOAD_TYPE == 111
 
 
-def test_encoded_video_args_bound_the_bitrate_and_pick_the_encoder() -> None:
-    software = encoded_video_args({"v_max_bitrate": 299}, height=1280, hardware=False)
-    assert software[software.index("-c:v") + 1] == "libx264"
-    assert software[software.index("-maxrate") + 1] == "1500k"
-    chip = encoded_video_args({"v_max_bitrate": 9000}, height=1280, hardware=True)
-    assert chip[chip.index("-c:v") + 1] == "h264_v4l2m2m"
-    assert chip[chip.index("-b:v") + 1] == "4000k"
+def test_encoded_video_args_bound_the_bitrate() -> None:
+    video = encoded_video_args({"v_max_bitrate": 299}, height=1280)
+    assert video[video.index("-maxrate") + 1] == "1500k"
+    more = encoded_video_args({"v_max_bitrate": 9000}, height=1280)
+    assert more[more.index("-maxrate") + 1] == "4000k"
     args = live_args(
         MEDIUM,
         {
@@ -940,7 +938,7 @@ def test_encoded_video_args_bound_the_bitrate_and_pick_the_encoder() -> None:
             "a_srtp_key": "a",
         },
         gain_db=0,
-        video=software,
+        video=video,
     )
     assert "copy" not in args
     assert "libx264" in args
@@ -990,32 +988,18 @@ async def test_encoder_slot_serves_one_view_and_pauses_after_a_failure() -> None
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
-async def test_encoder_slot_probes_the_video_chip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    night = EncoderSlot(lambda: True)
-    await night.probe()
-    assert not night.hardware
-    monkeypatch.setenv("FAKE_FFMPEG_V4L2", "1")
-    await night.probe()
-    assert night.hardware
-    missing = EncoderSlot(lambda: True, ffmpeg="/nonexistent/ffmpeg")
-    await missing.probe()
-    assert not missing.hardware
-
-
-@pytest.mark.usefixtures("fake_ffmpeg")
 async def test_the_chip_is_tried_only_for_cards_by_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     program = tmp_path / "chip.py"
     monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
-    program.write_text("raise SystemExit(0)")
+    # It cannot do the night picture.
+    program.write_text("import sys; raise SystemExit('--raw' in sys.argv)")
     dark = True
     night = EncoderSlot(lambda: dark)
     await night.probe()
     assert not night.chip
-    assert not night.chip_night  # it does not even encode for ffmpeg
+    assert not night.chip_night
     both = EncoderSlot(lambda: dark, always=True)
     probe = asyncio.create_task(both.probe())
     await asyncio.sleep(0)
@@ -1029,7 +1013,6 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
     dark = True
     assert both.claim("b") is Making.COPY
     both.release("a")
-    # The night look is work for the processor either way.
     assert [both.claim(name) for name in "ab"] == ["night", "copy"]
     both.release("a")
     program.write_text("raise SystemExit('no chip')")
@@ -1045,7 +1028,6 @@ async def test_the_chip_encodes_the_night_picture(
 ) -> None:
     program = tmp_path / "chip.py"
     monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
-    monkeypatch.setenv("FAKE_FFMPEG_V4L2", "1")
     program.write_text("import sys; raise SystemExit('--raw' not in sys.argv)")
     dark = True
     slot = EncoderSlot(lambda: dark, always=True)
@@ -1070,23 +1052,22 @@ async def test_the_chip_can_be_there_for_the_look_alone(
     assert slot.claim("a") is Making.CHIP
 
 
-@pytest.mark.usefixtures("fake_ffmpeg")
-async def test_encoder_slot_probe_gives_up_on_a_stuck_encoder(
+async def test_the_chip_is_not_used_if_it_cannot_be_tried(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(encoder_slot, "PROBE_TIMEOUT", 0.05)
-    monkeypatch.setattr(encoder_slot, "encoder_probe_args", lambda: ["-f", "rtp"])
-    night = EncoderSlot(lambda: True)
-    await night.probe()
-    assert not night.hardware
+    slot = EncoderSlot(lambda: True)
+    for command in (["sleep", "9"], ["/nonexistent/python"]):
+        monkeypatch.setattr(encoder_slot, "night_probe_command", lambda _, c=command: c)
+        monkeypatch.setattr(encoder_slot, "PROBE_TIMEOUT", 0.05)
+        await slot.probe()
+        assert not slot.chip_night
 
 
-@pytest.mark.usefixtures("fake_ffmpeg")
 async def test_a_view_waits_for_the_chip_only_a_little(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(encoder_slot, "READY_S", 0.05)
-    monkeypatch.setattr(encoder_slot, "encoder_probe_args", lambda: ["-f", "rtp"])
+    monkeypatch.setattr(encoder_slot, "night_probe_command", lambda _: ["sleep", "9"])
     both = EncoderSlot(lambda: False, always=True)
     probe = asyncio.create_task(both.probe())
     await asyncio.sleep(0)

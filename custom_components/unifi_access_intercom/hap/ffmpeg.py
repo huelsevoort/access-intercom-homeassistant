@@ -280,7 +280,6 @@ def encoded_video_args(  # noqa: PLR0913
     config: dict[str, object],
     *,
     height: int,
-    hardware: bool,
     night: bool = True,
     bands: Sequence[Band] = (),
     sheet: DialSheet | None = None,
@@ -291,6 +290,10 @@ def encoded_video_args(  # noqa: PLR0913
     ``night`` applies the night look, ``look`` is the owner's. The
     pictures from ``LAYER_INPUT`` hold the ``bands`` one below the other; each
     is laid over its place. The ``sheet`` under them has a dial that turns.
+
+    The processor encodes. With ffmpeg's encoder for the video chip of a
+    Raspberry Pi (``h264_v4l2m2m``) Apple Home kept asking for keyframes and
+    showed nothing (seen on 2026-12-22).
     """
     fps = NIGHT_FPS if night else DAY_FPS
     if night:
@@ -303,14 +306,11 @@ def encoded_video_args(  # noqa: PLR0913
     args = ["-vf", filters]
     if bands:
         args = ["-filter_complex", _layered(filters, bands, fps, sheet)]
-    if hardware:
-        args += ["-c:v", "h264_v4l2m2m", "-b:v", f"{kbps}k"]
-    else:
-        args += [
-            *("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"),
-            *("-crf", "23", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps}k"),
-        ]
-    return [*args, "-g", str(GOP_S * fps)]
+    return [
+        *(*args, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"),
+        *("-crf", "23", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps}k"),
+        *("-g", str(GOP_S * fps)),
+    ]
 
 
 def night_snapshot_args(
@@ -326,16 +326,6 @@ def night_snapshot_args(
         *("-hide_banner", "-loglevel", "error", *input_, "-an"),
         *("-vf", f"scale=-2:{min(height, NIGHT_HEIGHT)},{filters}"),
         *("-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "-"),
-    ]
-
-
-def encoder_probe_args() -> list[str]:
-    """Encode a few frames on the Pi's video chip, raw H.264 on stdout."""
-    return [
-        *("-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"),
-        f"testsrc2=size={NIGHT_WIDTH}x{NIGHT_HEIGHT}:rate={NIGHT_FPS}",
-        *("-frames:v", "10", "-pix_fmt", "yuv420p"),
-        *("-c:v", "h264_v4l2m2m", "-b:v", "2000k", "-f", "h264", "-"),
     ]
 
 

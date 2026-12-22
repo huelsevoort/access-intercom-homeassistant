@@ -236,9 +236,7 @@ def test_nothing_to_do_means_no_filter() -> None:
 def test_a_live_view_gets_no_slow_filter() -> None:
     look = Look(brightness=20, sharpness=50, denoise=50)
     for night in (True, False):
-        args = ffmpeg.encoded_video_args(
-            {}, height=1280, hardware=False, night=night, look=look
-        )
+        args = ffmpeg.encoded_video_args({}, height=1280, night=night, look=look)
         filters = args[args.index("-vf") + 1]
         assert "unsharp" not in filters
         assert "st(0," in filters

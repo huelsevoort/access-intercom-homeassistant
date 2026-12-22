@@ -1001,7 +1001,6 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         assert diagnostics["night_picture"] == {
             "dark": True,
             "active": True,
-            "hardware_encoder": False,
             "video_chip": False,
             "video_chip_look": False,
             "video_chip_night": False,
