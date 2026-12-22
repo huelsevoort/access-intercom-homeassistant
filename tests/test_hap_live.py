@@ -30,8 +30,13 @@ from custom_components.unifi_access_intercom.hap.camera_picture import (
     PictureError,
     Preview,
 )
-from custom_components.unifi_access_intercom.hap.ffmpeg import Sources, live_args
+from custom_components.unifi_access_intercom.hap.ffmpeg import (
+    Sources,
+    live_args,
+    read_errors,
+)
 from custom_components.unifi_access_intercom.hap.live import (
+    Reception,
     TalkbackReceiver,
     UdpListener,
 )
@@ -249,6 +254,16 @@ async def test_voice_is_decrypted_on_the_event_loop() -> None:
     receiver.stop()
 
 
+def test_reports_that_are_cut_off() -> None:
+    reception = Reception(KEY)
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+    reception.packet(phone.protect_rtcp(b"\x81\xc9\0\x07" + bytes(12)))
+    assert reception.reports == reception.unreadable == 0
+    assert Reception.of({}) is None
+
+
 async def test_listener_ignores_other_senders() -> None:
     packets: list[bytes] = []
     listener = UdpListener(asyncio.get_running_loop(), "192.0.2.5", packets.append)
@@ -267,15 +282,21 @@ async def test_previews_are_counted_per_doorbell(
     pictures.preview.return_value = Preview(b"new", stale=False)
     size = {"image-width": 640, "image-height": 360}
     assert await doorbell.async_get_snapshot(size) == b"new"
-    pictures.preview.assert_awaited_with(640, 360)
+    pictures.preview.assert_awaited_with(640, 360, tile=True)
+    assert await doorbell.async_get_snapshot({**size, "reason": 1}) == b"new"
+    pictures.preview.assert_awaited_with(640, 360, tile=False)
     pictures.preview.return_value = Preview(b"old", stale=True)
     assert await doorbell.async_get_snapshot({"image-height": 9000}) == b"old"
-    pictures.preview.assert_awaited_with(1600, 1600)
+    pictures.preview.assert_awaited_with(1600, 1600, tile=True)
     pictures.preview.side_effect = PictureError("no camera")
     with pytest.raises(PictureError):
         await doorbell.async_get_snapshot(size)
     status = doorbell.status
-    assert status.snapshot_sizes == {"640x360": 2, "Nonex9000": 1}
+    assert status.snapshot_sizes == {
+        "640x360": 2,
+        "640x360 (event)": 1,
+        "Nonex9000": 1,
+    }
     assert (status.snapshots_stale, status.snapshots_failed) == (1, 1)
     assert notes == ["No picture for the Home app: no camera"]
     assert "No picture for the Home app: no camera" in caplog.text
@@ -326,3 +347,13 @@ def test_a_restarted_stream_is_not_taken_for_a_replay(
                 while sock.recv(2048):
                     pass
             sock.settimeout(10)
+
+
+async def test_reports_of_the_chip_are_no_errors() -> None:
+    stream = asyncio.StreamReader()
+    for part in (b"first\npace 1\npa", b"ce 2\nlast"):
+        stream.feed_data(part)
+    stream.feed_eof()
+    paces: list[str] = []
+    assert await read_errors(stream, paces.append) == "first | last"
+    assert paces == ["1", "2"]

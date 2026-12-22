@@ -10,7 +10,10 @@ resizes and stops it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
+from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -31,7 +34,7 @@ from .ffmpeg import (
     stop_process,
     tlv_int,
 )
-from .live import TalkbackReceiver, UdpListener
+from .live import Reception, TalkbackReceiver, UdpListener
 from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
 from .talkback import SessionOpener, TalkbackForwarder
 
@@ -45,6 +48,8 @@ IDLE_S: Final = 30.0
 # Some networks drop RTCP; such a live view ends at the latest after this.
 UNHEARD_S: Final = 3600.0
 CHECK_S: Final = 10.0
+# Reports of ``chip.py`` that are kept, one every 5 s.
+PACES: Final = 12
 
 
 @dataclass(slots=True)
@@ -56,6 +61,8 @@ class LiveCounters:
     failed: int = 0
     abandoned: int = 0
     talkback_packets: int = 0
+    # The newest one, open or not.
+    newest: LiveView | None = None
 
 
 async def _no_talkback() -> tuple[str, int]:
@@ -107,6 +114,9 @@ class LiveView:
         )
         self._making = Making.COPY
         self._source = ""
+        self._channel = ""
+        self._reception = Reception.of(self._config)
+        self._pace: deque[object] = deque(maxlen=PACES)
         self._process: asyncio.subprocess.Process | None = None
         self._restarts = 0
         self._started = self._loop.time()
@@ -121,6 +131,7 @@ class LiveView:
 
     async def start(self) -> bool:
         """Start sending; False if that failed, then nothing is left behind."""
+        self._shared.counters.newest = self
         self._making = self._shared.encoder.claim(self)
         self._source = self._source_for(self._config)
         self._listen()
@@ -143,7 +154,8 @@ class LiveView:
         """
         if self._stopped:  # it is just ending itself
             return False
-        source = self._source_for(config)
+        self._config.update(config)
+        source = self._source_for(self._config)
         sources = self._shared.sources()
         if (
             sources.rank(source) <= sources.rank(self._source)
@@ -151,7 +163,6 @@ class LiveView:
         ):
             return True
         self._source = source
-        self._config.update(config)
         self._restarts += 1
         await self._stop_ffmpeg()
         if await self._start_ffmpeg():
@@ -172,12 +183,32 @@ class LiveView:
         if not self._stopped:
             self._forwarder.send(payload)
 
+    def facts(self) -> dict[str, object]:
+        """For the diagnostics: no address and no key."""
+        return {
+            "asked_for": self._asked_for(),
+            "asked_for_kbps": tlv_int(self._config.get("v_max_bitrate"), 0),
+            "channel": self._channel,
+            "video": str(self._making),
+            "restarts": self._restarts,
+            "received": self._reception.facts() if self._reception else None,
+            "chip": list(self._pace),
+        }
+
+    def _asked_for(self) -> str:
+        config = self._config
+        return f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
+
     # -------------------------------------------------------------- channel ---
 
     def _source_for(self, config: dict[str, Any]) -> str:
         height = int(config.get("height") or 1600)
         if self._making in (Making.NIGHT, Making.CARDS):
             height = min(height, NIGHT_HEIGHT)
+        elif self._making is Making.CHIP:
+            # iOS asks for a small picture first and for a larger one after
+            # 10 s. A new start then would stop the picture for seconds.
+            height = max(height, HEIGHTS[1])
         return self._shared.sources().for_height(height)
 
     def _copy_instead(self) -> None:
@@ -275,13 +306,13 @@ class LiveView:
 
     def _tell(self, *, cards: bool) -> None:
         """Note what is sent from which channel."""
-        config, sources = self._config, self._shared.sources()
-        size = f"{config.get('width')}x{config.get('height')}@{config.get('fps')}"
-        channel = "high"
+        sources = self._shared.sources()
+        size, channel = self._asked_for(), "high"
         if self._source == sources.low:
             channel = "low"
         elif self._source == sources.medium:
             channel = "medium"
+        self._channel = channel
         how = " (info cards)" if cards else ""
         if self._making is Making.NIGHT:
             how += " (night picture)"
@@ -302,7 +333,7 @@ class LiveView:
         """
         started = self._loop.time()
         assert process.stderr is not None  # noqa: S101 - PIPE above
-        reason = await read_errors(process.stderr)
+        reason = await read_errors(process.stderr, self._take_pace)
         code = await process.wait()
         if self._process is not process:
             return  # stopped by us
@@ -324,6 +355,11 @@ class LiveView:
                 return
         await self._end()
 
+    def _take_pace(self, report: str) -> None:
+        """Keep a report of ``chip.py``."""
+        with contextlib.suppress(ValueError):
+            self._pace.append(json.loads(report))
+
     # ----------------------------------------------------------- controller ---
 
     def _listen(self) -> None:
@@ -332,13 +368,18 @@ class LiveView:
             self._rtcp = UdpListener(
                 self._loop,
                 str(self._config["address"]),
-                lambda _data: self._heard(),
+                self._reported,
                 int(self._config["v_port"]),
             )
         except OSError as err:
             _LOGGER.debug("Live view: cannot listen for reports: %s", err)
             return
         self._rtcp.start()
+
+    def _reported(self, data: bytes) -> None:
+        self._heard()
+        if self._reception is not None:
+            self._reception.packet(data)
 
     def _heard(self) -> None:
         self._heard_at = self._loop.time()

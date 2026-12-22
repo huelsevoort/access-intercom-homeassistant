@@ -4,6 +4,7 @@ sends, and a socket plays the iPhone."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import socket
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import pylibsrtp
 import pytest
 
 from custom_components.unifi_access_intercom.hap import ffmpeg, live_view
@@ -110,6 +112,58 @@ async def test_ends_once_the_iphone_is_gone(
     # The port is free again.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("0.0.0.0", port))  # noqa: S104
+
+
+def report(*, lost: int, share: int, jitter: int) -> bytes:
+    """What a controller reports about the video, then asks for a keyframe."""
+    block = (5).to_bytes(4) + bytes([share]) + lost.to_bytes(3, signed=True)
+    block += bytes(4) + jitter.to_bytes(4) + bytes(8)
+    return (
+        b"\x81\xc9\0\x07" + bytes(4) + block + b"\x81\xce\0\x02" + bytes(4) + bytes(4)
+    )
+
+
+async def test_diagnostics_say_how_the_video_arrives(
+    view: Open, shared: LiveShared, port: int
+) -> None:
+    shown = view(
+        v_srtp_key=base64.b64encode(KEY).decode(),
+        v_max_bitrate=(2000).to_bytes(2, "little"),
+    )
+    assert await shown.start()
+    assert shared.counters.newest is shown
+    phone = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
+    )
+
+    def received() -> Any:
+        return shown.facts()["received"]
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for data in (
+            phone.protect_rtcp(report(lost=7, share=64, jitter=2700)),
+            phone.protect_rtcp(report(lost=9, share=0, jitter=900)),
+            b"\x81\xc9 nothing one could read",
+        ):
+            sock.sendto(data, ("127.0.0.1", port))
+        await until(lambda: received()["unreadable"] == 1)
+    assert shown.facts() == {
+        "asked_for": "640x360@30",
+        "asked_for_kbps": 2000,
+        "channel": "low",
+        "video": "copy",
+        "restarts": 0,
+        "received": {
+            "reports": 2,
+            "unreadable": 1,
+            "packets_lost": 9,
+            "worst_loss_percent": 25,
+            "jitter_ms": 10,
+            "worst_jitter_ms": 30,
+            "keyframe_requests": 2,
+        },
+        "chip": [],
+    }
 
 
 async def test_ends_if_nobody_ever_reports(
@@ -377,6 +431,7 @@ CHIP = """
 import json, os, sys
 with open(os.environ["CHIP_LOG"], "a") as log:
     data = sys.stdin.buffer.read1()
+    print('pace {"seconds": 5.0}\\npace nonsense', file=sys.stderr, flush=True)
     log.write(json.dumps([sys.argv[1:], len(data)]) + "\\n")
 if code := os.environ.get("CHIP_CODE"):
     sys.exit(int(code))
@@ -401,7 +456,7 @@ def chip_log(
 
 
 @pytest.mark.parametrize(
-    ("height", "source", "kbps"), [(1600, HIGH, 6000), (360, LOW, 540)]
+    ("height", "source", "kbps"), [(1600, HIGH, 6000), (360, MEDIUM, 3840)]
 )
 async def test_the_chip_draws_cards_into_the_full_picture(
     view: Open,
@@ -417,12 +472,25 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     await until(lambda: chip_log.exists() and chip_log.read_text())
     assert shared.encoder.active
     assert "(info cards) (video chip)" in notes[-1]
+    await until(lambda: shown.facts()["chip"] == [{"seconds": 5.0}])
     await shown.stop()
     assert not shared.encoder.active
     args, cards = json.loads(chip_log.read_text())
     assert args[:4] == ["--fps", "30", "--kbps", str(kbps)]
     assert source in args
     assert cards > 1000
+
+
+@pytest.mark.usefixtures("chip_log")
+async def test_a_larger_picture_does_not_interrupt_the_chip(
+    view: Open, pids: Path
+) -> None:
+    shown = view(height=360)
+    assert await shown.start()
+    assert await shown.resize({"width": 1280, "height": 720})
+    facts = shown.facts()
+    assert facts["restarts"] == 0
+    assert facts["asked_for"] == "1280x720@30"
 
 
 @pytest.mark.usefixtures("chip_log")

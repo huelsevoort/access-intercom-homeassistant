@@ -71,7 +71,7 @@ The lock of the Door appears next to the doorbell and in its notification. It un
 
 ### Preview sharpness
 
-Apple Home asks for previews of 640x360 pixels, even for tiles that are larger on the screen. By day the integration sends up to twice that width and height, as far as the camera has the pixels: a 16:9 part of the full width has 1200x675. Night pictures keep the size Apple Home asks for, because the filter would otherwise take longer than Apple Home waits.
+Apple Home shrinks a preview until it fits in 640x360 pixels and then fills the tile with it. Of a portrait picture only 270 pixels of width would be left. The tile shows just the middle anyway, so the integration sends exactly that part, in 640x360. Notifications still get the whole picture.
 
 ### Preview crop
 
@@ -116,7 +116,7 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
   - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. That takes about two thirds of one core, where a live view without cards takes 0.15. Size and frame rate stay those of the camera (1200x1600 at 30 pictures per second).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
-If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`).
+If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost.
 
 Recordings and the camera in Home Assistant never show cards.
 

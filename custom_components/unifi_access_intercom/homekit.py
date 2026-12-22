@@ -707,6 +707,9 @@ class HomeKitDoorbells:
                     "live_sessions": status.live.sessions,
                     "live_failed": status.live.failed,
                     "live_abandoned": status.live.abandoned,
+                    "last_live": (
+                        status.live.newest.facts() if status.live.newest else None
+                    ),
                     "snapshots_failed": status.snapshots_failed,
                     "snapshots_stale": status.snapshots_stale,
                     "snapshot_sizes": dict(status.snapshot_sizes),

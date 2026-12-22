@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fcntl
+import json
 import mmap
 import os
 import select
@@ -59,6 +60,16 @@ CODED_BUFFERS: Final = 6
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
+# The chip takes longer for some pictures than for others. They are held back
+# for as long as the slowest of the last seconds took, but no longer than this,
+# so that they leave as evenly as they were taken.
+MAX_HOLD_S: Final = 0.1
+# How much of that is given up again with every picture.
+HOLD_LESS_S: Final = 0.0005
+# How often this program reports on stderr how the video flows, and what such
+# a line starts with.
+PACE_S: Final = 5.0
+PACE: Final = "pace "
 
 
 # ------------------------------------------------------------------ cards ---
@@ -307,7 +318,9 @@ class FlvReader:
             size = int.from_bytes(body[at : at + 4])
             body[at : at + 4] = START_CODE
             at += 4 + size
+        # When to decode it, and how much later to show it.
         ms = int.from_bytes(tag[4:7]) | tag[7] << 24
+        ms += int.from_bytes(tag[_FLV_TAG + 2 : _FLV_TAG + 5], signed=True)
         if frame >> 4 == 1:
             return Coded(ms, key=True, data=self._headers + body)
         return Coded(ms, key=False, data=body)
@@ -897,6 +910,80 @@ def _spawn(
     )
 
 
+class Pacer:
+    """Says when a picture is to be sent."""
+
+    def __init__(self) -> None:
+        """Send the first picture at once."""
+        self._behind: float | None = None
+
+    def due(self, ms: int, now: float) -> float:
+        """Return when to send a picture that is ready now."""
+        behind = now - ms / 1000
+        if self._behind is None or behind > self._behind:
+            self._behind = behind
+        else:
+            less = self._behind - HOLD_LESS_S
+            self._behind = min(max(less, behind), behind + MAX_HOLD_S)
+        return ms / 1000 + self._behind
+
+
+class Pace:
+    """How evenly pictures come in and go out, and how long they take.
+
+    An iPhone leaves out what comes too late, so a video can jerk although no
+    picture is lost here.
+    """
+
+    def __init__(self) -> None:
+        """Start the first report."""
+        self._came: dict[int, float] = {}
+        self._last: dict[str, float] = {}
+        self._begin(time.monotonic())
+
+    def _begin(self, now: float) -> None:
+        self._start = now
+        self._times: dict[str, list[float]] = {"in": [], "out": [], "took": []}
+
+    def _next(self, way: str, now: float) -> None:
+        if way in self._last:
+            self._times[way].append(now - self._last[way])
+        self._last[way] = now
+
+    def came(self, ms: int) -> None:
+        """Note a picture of the camera."""
+        now = time.monotonic()
+        self._next("in", now)
+        self._came[ms] = now
+
+    def went(self, ms: int) -> None:
+        """Note a picture that was sent on."""
+        now = time.monotonic()
+        self._next("out", now)
+        if (came := self._came.pop(ms, None)) is not None:
+            self._times["took"].append(now - came)
+
+    def report(self) -> str | None:
+        """Return the report if it is time for one.
+
+        Each way has the number of pictures and the milliseconds between two
+        of them, ``took`` those inside: the middle, the 95th percentile and
+        the longest.
+        """
+        now = time.monotonic()
+        if (seconds := now - self._start) < PACE_S:
+            return None
+        out: dict[str, object] = {"seconds": round(seconds, 1)}
+        for way, times in self._times.items():
+            times.sort()
+            marks = (len(times) // 2, len(times) * 95 // 100, -1) if times else ()
+            out[way] = [len(times), *(round(times[at] * 1000) for at in marks)]
+        # Pictures that never came out would stay for ever.
+        self._came = {ms: at for ms, at in self._came.items() if now - at < STALL_S}
+        self._begin(now)
+        return PACE + json.dumps(out)
+
+
 class Relay:
     """Carries video from one ffmpeg through the chip to the other."""
 
@@ -909,6 +996,10 @@ class Relay:
         self._reader = FlvReader()
         self._writer = FlvWriter()
         self._message = bytearray()
+        self._pace = Pace()
+        self._pacer = Pacer()
+        # Pictures that wait for their time.
+        self._held: deque[tuple[float, int, bytes]] = deque()
         # What still comes in, and who takes it.
         self._camera, self._cards = camera.fileno(), cards.fileno()
         self._inputs = {self._camera: self._video, self._cards: self._show}
@@ -926,16 +1017,22 @@ class Relay:
             self._chip.watch(poll)
             for source in self._inputs:
                 poll.register(source, select.POLLIN)
-            ready = dict(poll.poll((DRAIN_S if ended else STALL_S) * 1000))
+            wait = DRAIN_S if ended else STALL_S
+            if self._held:
+                wait = max(0.0, self._held[0][0] - time.monotonic())
+            ready = dict(poll.poll(wait * 1000))
             for source in self._inputs.keys() & ready.keys():
                 if not self._inputs[source]():
                     del self._inputs[source]
-            self._send(ready)
+            self._take(ready)
             now = time.monotonic()
+            self._send(now)
             if self._asked is not None and now - self._asked >= STALL_S:
                 msg = "the video chip does not answer"
                 raise ChipError(msg)
-            if ended and now - self._heard >= DRAIN_S:
+            if report := self._pace.report():
+                print(report, file=sys.stderr, flush=True)  # noqa: T201
+            if ended and not self._held and now - self._heard >= DRAIN_S:
                 return
 
     def _show(self) -> int:
@@ -948,17 +1045,25 @@ class Relay:
     def _video(self) -> int:
         count = os.readinto(self._camera, self._reader.room)
         for coded in self._reader.feed(count):
+            self._pace.came(coded.ms)
             self._chip.decode(coded)
             if self._asked is None and self._chip.busy:
                 self._asked = time.monotonic()
         return count
 
-    def _send(self, ready: dict[int, int]) -> None:
+    def _take(self, ready: dict[int, int]) -> None:
         for coded in self._chip.work(ready):
-            if parts := self._writer.wrap(coded):
-                os.writev(self._sender, parts)
-            self._heard = time.monotonic()
+            now = self._heard = time.monotonic()
             self._asked = None
+            if parts := self._writer.wrap(coded):
+                due = self._pacer.due(coded.ms, now)
+                self._held.append((due, coded.ms, b"".join(parts)))
+
+    def _send(self, now: float) -> None:
+        while self._held and self._held[0][0] <= now:
+            _, ms, data = self._held.popleft()
+            os.write(self._sender, data)
+            self._pace.went(ms)
 
 
 def main(argv: Sequence[str]) -> int:

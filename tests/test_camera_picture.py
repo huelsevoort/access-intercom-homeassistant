@@ -411,6 +411,68 @@ async def test_preview_is_cut_from_a_big_enough_channel(
     )
 
 
+def striped(width: int, height: int) -> bytes:
+    """A portrait whose middle, as a 16:9 tile shows it, is green."""
+    image = Image.new("RGB", (width, height), "red")
+    lines = round(width * 9 / 16)
+    image.paste("green", (0, (height - lines) // 2, width, (height + lines) // 2))
+    out = io.BytesIO()
+    image.save(out, "JPEG")
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("dark", [False, True])
+async def test_tile_gets_the_middle_in_its_shape(
+    make: Make, buffer: TsPrebuffer, monkeypatch: pytest.MonkeyPatch, *, dark: bool
+) -> None:
+    drawn_on: list[tuple[int, int]] = []
+
+    def draw(image: bytes, _cards: Sequence[Placed]) -> bytes:
+        with Image.open(io.BytesIO(image)) as opened:
+            drawn_on.append(opened.size)
+        return image
+
+    monkeypatch.setattr(module, "draw_on_jpeg", draw)
+    pictures = make(
+        cards=lambda *_: [(Place(0, 0), CARD)],
+        dark=lambda: dark,
+        fetch=AsyncMock(return_value=PROTECT),
+    )
+    run = AsyncMock(return_value=striped(640, 853))
+    monkeypatch.setattr(pictures, "_run", run)
+    tile = (await pictures.preview(640, 360, tile=True)).image
+    assert look(run.await_args_list[0].args[0]).startswith("scale=-2:853")
+    with Image.open(io.BytesIO(tile)) as image:
+        assert image.size == (640, 360)
+        for y in (3, 180, 356):
+            red, green, _ = image.crop((320, y, 321, y + 1)).tobytes()
+            assert green > red
+    # Cards have their places in the whole picture.
+    assert drawn_on == [(640, 853)]
+    # A notification shares nothing with a tile: it shows the whole picture.
+    whole = (await pictures.preview(640, 360)).image
+    assert whole == striped(640, 853)
+    assert run.await_count == 2
+
+
+async def test_tile_gets_a_picture_that_cannot_be_cut(
+    make: Make, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert (await make().preview(640, 360, tile=True)).image == FAKE
+    assert "The tile gets the whole picture" in caplog.text
+
+
+async def test_tile_that_is_not_wide_or_has_a_crop(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pictures = make()
+    monkeypatch.setattr(pictures, "_run", AsyncMock(return_value=picture()))
+    assert (await pictures.preview(360, 480, tile=True)).image == picture()
+    pictures = make(crop=lambda: Crop.from_dict(CROP))
+    monkeypatch.setattr(pictures, "_run", AsyncMock(return_value=picture()))
+    assert (await pictures.preview(640, 360, tile=True)).image == picture()
+
+
 async def test_night_look(
     make: Make,
     clock: Clock,
