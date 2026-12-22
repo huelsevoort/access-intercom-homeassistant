@@ -19,6 +19,7 @@ Interface" and its encoder counterpart in the Linux kernel documentation.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import fcntl
 import json
@@ -87,6 +88,10 @@ class Bitmap(NamedTuple):
 
 _COUNT: Final = struct.Struct("<H")
 _PLACE: Final = struct.Struct("<4H")
+
+
+# Sent instead of cards: the next picture is to be a keyframe.
+KEYFRAME_MESSAGE: Final = _COUNT.pack(0xFFFF)
 
 
 def cards_message(cards: Sequence[Bitmap]) -> bytes:
@@ -410,6 +415,7 @@ LINE_ALIGN: Final = 64
 _CONTROL: Final = 0x990900
 BITRATE: Final = _CONTROL + 207
 REPEAT_HEADERS: Final = _CONTROL + 226
+FORCE_KEYFRAME: Final = _CONTROL + 229
 KEY_PERIOD: Final = _CONTROL + 358
 LEVEL: Final = _CONTROL + 359
 LEVEL_4: Final = 11
@@ -734,6 +740,14 @@ class Chip:
         self._cards = cards
         self._painter.load(cards, *self._size)
 
+    def refresh(self) -> None:
+        """Make the next picture a keyframe; the first one is always one."""
+        if self.made:
+            # Without it the next one comes by itself, after 2 s at most.
+            with contextlib.suppress(OSError):
+                control = Control(id=FORCE_KEYFRAME, value=1)
+                fcntl.ioctl(self._encoder, SET_CONTROL, control)
+
     def decode(self, coded: Coded) -> None:
         """Take a picture of the camera; the video starts at a keyframe."""
         self._synced = self._synced or coded.key
@@ -1038,8 +1052,14 @@ class Relay:
     def _show(self) -> int:
         block = os.read(self._cards, PIPE_SIZE)
         self._message += block
-        while (cards := read_cards(self._message)) is not None:
-            self._chip.show(cards)
+        while self._message:
+            if self._message.startswith(KEYFRAME_MESSAGE):
+                del self._message[: len(KEYFRAME_MESSAGE)]
+                self._chip.refresh()
+            elif (cards := read_cards(self._message)) is not None:
+                self._chip.show(cards)
+            else:
+                break
         return len(block)
 
     def _video(self) -> int:

@@ -13,6 +13,7 @@ import asyncio
 import base64
 import logging
 import socket
+from collections import Counter
 from collections.abc import Callable
 from typing import Any, Final, Self
 
@@ -27,8 +28,11 @@ MAX_BURST: Final = 32
 RTCP_TYPES: Final = range(192, 224)
 _REPORTS: Final = {200: 28, 201: 8}  # where their blocks start (RFC 3550)
 _REPORT_BLOCK: Final = 24
-_PICTURE_LOSS: Final = 206
-_VIDEO_CLOCK_KHZ: Final = 90
+# What else it may ask for, by kind and format (RFC 4585 and 5104).
+_FEEDBACK: Final = {205: "transport", 206: "picture"}
+_KEYFRAME_REQUESTS: Final = {(206, 1), (206, 4)}  # PLI, FIR
+_BITRATE_REQUEST: Final = (205, 3)  # TMMBR
+_BITRATE_AT: Final = 16
 
 
 class UdpListener:
@@ -148,10 +152,15 @@ class Reception:
         # Packets that never arrived, and the worst share between two reports.
         self.lost = 0
         self.worst_loss_percent = 0
-        self.jitter_ms = 0
-        self.worst_jitter_ms = 0
-        # How often it could not go on without a new keyframe.
+        # As reported. By RFC 3550 the unit is 1/90000 s, but then the Home app on
+        # a Mac reported ten times what ping measured on the same way.
+        self.jitter = 0
+        self.worst_jitter = 0
+        # How often it asked for a new keyframe, because it cannot go on.
         self.keyframe_requests = 0
+        # The bitrate it asked for last, and how often it said anything else.
+        self.wanted_kbps: int | None = None
+        self.other_feedback: Counter[str] = Counter()
 
     @classmethod
     def of(cls, config: dict[str, Any]) -> Self | None:
@@ -162,21 +171,36 @@ class Reception:
             _LOGGER.debug("Cannot read the controller's reports: %s", type(err))
             return None
 
-    def packet(self, data: bytes) -> None:
-        """Take one packet with one or more reports."""
+    def packet(self, data: bytes) -> bool:
+        """Take one packet with one or more reports.
+
+        True if the controller asks for a new keyframe.
+        """
         try:
             data = self._session.unprotect_rtcp(data)
         except pylibsrtp.Error:
             self.unreadable += 1
-            return
+            return False
+        before = self.keyframe_requests
         while len(data) >= 4:  # noqa: PLR2004 - a header
             count, kind = data[0] & 0x1F, data[1]
             size = 4 + 4 * int.from_bytes(data[2:4])
-            if kind == _PICTURE_LOSS:
-                self.keyframe_requests += 1
+            if kind in _FEEDBACK:
+                self._feedback(kind, count, data[:size])
             elif kind in _REPORTS and count:
                 self._block(data[_REPORTS[kind] : size][:_REPORT_BLOCK])
             data = data[size:]
+        return self.keyframe_requests > before
+
+    def _feedback(self, kind: int, form: int, data: bytes) -> None:
+        if (kind, form) in _KEYFRAME_REQUESTS:
+            self.keyframe_requests += 1
+        elif (kind, form) == _BITRATE_REQUEST and len(data) >= _BITRATE_AT + 4:
+            # 6 bits of exponent, 17 of mantissa, 9 of overhead per packet.
+            entry = int.from_bytes(data[_BITRATE_AT : _BITRATE_AT + 4])
+            self.wanted_kbps = ((entry >> 9 & 0x1FFFF) << (entry >> 26)) // 1000
+        else:
+            self.other_feedback[f"{_FEEDBACK[kind]} {form}"] += 1
 
     def _block(self, block: bytes) -> None:
         if len(block) < _REPORT_BLOCK:
@@ -186,17 +210,19 @@ class Reception:
         self.worst_loss_percent = max(
             self.worst_loss_percent, round(block[4] * 100 / 256)
         )
-        self.jitter_ms = round(int.from_bytes(block[12:16]) / _VIDEO_CLOCK_KHZ)
-        self.worst_jitter_ms = max(self.worst_jitter_ms, self.jitter_ms)
+        self.jitter = int.from_bytes(block[12:16])
+        self.worst_jitter = max(self.worst_jitter, self.jitter)
 
-    def facts(self) -> dict[str, int]:
+    def facts(self) -> dict[str, object]:
         """For the diagnostics."""
         return {
             "reports": self.reports,
             "unreadable": self.unreadable,
             "packets_lost": self.lost,
             "worst_loss_percent": self.worst_loss_percent,
-            "jitter_ms": self.jitter_ms,
-            "worst_jitter_ms": self.worst_jitter_ms,
+            "jitter": self.jitter,
+            "worst_jitter": self.worst_jitter,
             "keyframe_requests": self.keyframe_requests,
+            "wanted_kbps": self.wanted_kbps,
+            "other_feedback": dict(self.other_feedback),
         }
