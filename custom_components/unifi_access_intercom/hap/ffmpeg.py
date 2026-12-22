@@ -469,12 +469,13 @@ def _in_time(began: float) -> str:
 
     Each picture's time becomes its delay in milliseconds. In the variables of
     the expression: 0 is the delay that is usual, 1 how many pictures were left
-    out without getting closer to it, 2 whether this one stays, 3 the smallest
-    delay of those left out. After an outage the delay stays longer than before.
-    Then that is the usual one from now on.
+    out without getting closer to it, 2 whether this one stays, 3 the delay when
+    it last got closer: by 20 ms a picture, as from a buffer. After an outage the
+    delay stays longer than before, or gets shorter only slowly. Then that is the
+    usual one from now on.
     """
     late = f"settb=1/1000,setpts='RTCTIME/1000-{began * 1000:.0f}-PTS'"
-    closer = "if(lt(pts,ld(3)-20),st(1,0)*st(3,pts),st(1,ld(1)+1))"
+    closer = "if(lt(pts,ld(3)-20*(1+ld(1))),st(1,0)*st(3,pts),st(1,ld(1)+1))"
     parts = [
         f"st(0,if(gt(ld(1),{NIGHT_FPS}),pts,min(ld(0)+0.02,pts)))",
         f"st(2,eq(n,0)+lt(pts,ld(0)+{LATE_MS}))",

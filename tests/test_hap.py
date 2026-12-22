@@ -995,14 +995,17 @@ async def test_a_night_picture_from_the_buffer_skips_to_now() -> None:
         pictures, _ = await process.communicate()
         return len(pictures) // (96 * 128 * 3 // 2)
 
-    skipped, in_time, late = await asyncio.gather(
-        shown(5.5), shown(0), shown(9, "-re", seconds=2)
+    skipped, in_time, late, slow = await asyncio.gather(
+        *(shown(5.5), shown(0), shown(9, "-re", seconds=3)),
+        shown(9, "-readrate", "1.05", seconds=3),
     )
     # The first one, and those of the last second.
     assert 4 < skipped < 20
     assert in_time == 90
-    # What stays late after an outage is shown all the same, a second later.
-    assert 3 < late < 20
+    # What stays late after an outage is shown all the same, a second later. The
+    # same goes for a camera that catches up slowly.
+    assert 5 < late < 35
+    assert 5 < slow < 35
 
 
 def test_the_sound_of_a_night_picture_skips_to_now_as_well() -> None:
