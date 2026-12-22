@@ -121,6 +121,14 @@ async def test_equal_wishes_share_one_picture(
         "rings": 0,
         "protect_s": None,
         "protect_error": None,
+        "plain_previews": {
+            "count": 3,
+            "average_s": 0,
+            "longest_s": 0,
+            "longest_wait_s": 0,
+            "late": 0,
+        },
+        "night_previews": module.Durations().as_dict(),
     }
     for height in range(200, 210):
         await pictures.preview(640, height)
@@ -140,6 +148,7 @@ async def test_an_older_picture_is_better_than_none(
     await until(lambda: pictures.status.made == 2)
     assert await pictures.preview(640, 360) == (FAKE, False)
     clock.now += module.STALE_S
+    monkeypatch.setattr(module, "QUICK_AFTER_S", 0.05)
     with pytest.raises(PictureError, match="it takes over"):
         await pictures.preview(640, 360)
 
@@ -413,6 +422,50 @@ async def test_quick_picture_when_the_night_look_takes_too_long(
     assert "image2" in calls(fake_ffmpeg)[-1]
     if not fails:
         assert pictures.status.quick == 1
+
+
+async def test_quick_picture_when_there_is_no_older_one(
+    make: Make,
+    clock: Clock,
+    buffer: TsPrebuffer,
+    fake_ffmpeg: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nobody rang, the last picture is long ago and the Pi is busy."""
+    monkeypatch.setattr(module, "QUICK_AFTER_S", 0.2)
+    pictures = make(dark=lambda: True)
+    buffer.feed(KEY + NEXT)
+    clock.now += 3
+    buffer.feed(NEXT)
+    monkeypatch.setenv("FAKE_FFMPEG_HANG", "image2pipe")
+    assert await pictures.preview(640, 360) == (FAKE, False)
+    assert "image2" in calls(fake_ffmpeg)[-1]
+    assert pictures.status.quick == 1
+
+
+async def test_how_long_night_previews_take(
+    make: Make, clock: Clock, buffer: TsPrebuffer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pictures = make(dark=lambda: True)
+    buffer.feed(KEY + NEXT)
+    clock.now += 3
+    buffer.feed(NEXT)
+    run = pictures._run
+
+    async def slow(args: list[str], data: bytes | None) -> bytes:
+        clock.now += 5
+        return await run(args, data)
+
+    monkeypatch.setattr(pictures, "_run", slow)
+    await pictures.preview(640, 360)
+    assert pictures.status.plain_previews.count == 0
+    assert pictures.status.night_previews.as_dict() == {
+        "count": 1,
+        "average_s": 5,
+        "longest_s": 5,
+        "longest_wait_s": 0,
+        "late": 1,
+    }
 
 
 async def test_nothing_from_before_the_ring_even_if_all_fails(
