@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -84,6 +85,7 @@ class RingWebhook:
         self.error: str | None = None
         # For diagnostics.
         self.deliveries = 0
+        self.events: Counter[str] = Counter()
         self.rejected = 0
         self.last_delivery: datetime | None = None
 
@@ -255,6 +257,7 @@ class RingWebhook:
         if self._coordinator.fallback is not None:
             self._coordinator.fallback.async_webhook_delivered()
         if (delivery := parse_webhook(body)) is not None:
+            self.events[delivery.name] += 1
             self._async_dispatch(delivery, _sent_at(signature))
         return Response(status=HTTPStatus.OK)
 
@@ -281,9 +284,11 @@ class RingWebhook:
         coordinator.async_set_firmware_from(delivery.data.get("device"))
         if isinstance(delivery, DoorbellIncoming):
             coordinator.async_handle_ring_start(delivery, sent_at)
-        elif (
-            isinstance(delivery, DoorbellCompleted)
-            and delivery.request_id
-            and coordinator.rings.async_outcome(delivery.request_id, delivery.outcome)
-        ):
-            coordinator.journal.add("ring", delivery.outcome.value)
+        elif isinstance(delivery, DoorbellCompleted):
+            # The code tells apart the endings no event is fired for.
+            text = f"{delivery.outcome.value} (code {delivery.reason_code})"
+            if not coordinator.rings.async_outcome(
+                delivery.request_id or "", delivery.outcome
+            ):
+                text += ", no event"
+            coordinator.journal.add("ring", text)

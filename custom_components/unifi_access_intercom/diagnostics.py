@@ -140,6 +140,7 @@ async def async_get_config_entry_diagnostics(
             ),
             "webhook_confirmed": bool(fallback and fallback.confirmed),
             "webhook_deliveries": webhook.deliveries if webhook else 0,
+            "webhook_events": dict(sorted(webhook.events.items())) if webhook else {},
             "webhook_rejected": webhook.rejected if webhook else 0,
             "webhook_last_delivery": _plain(webhook.last_delivery if webhook else None),
             "log_fallback_polling": bool(fallback and fallback.active),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -149,6 +150,8 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
         self._stream = EventStream(
             client, self._handle_event, on_connection=self._handle_connection
         )
+        # Messages by name, to tell one that never came from one not understood.
+        self._received: Counter[str] = Counter()
         # Call targets by id. Authoritative once an Intercom sent its
         # ``extensions[]``; until then (or if it never does) the system log
         # decides which exist.
@@ -507,6 +510,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
                 "frames": stream.frames,
                 "unreadable": stream.unreadable,
                 "last_frame_at": stream.last_frame_at,
+                "events": dict(sorted(self._received.items())),
             },
         }
 
@@ -546,6 +550,7 @@ class UnifiAccessIntercomCoordinator(DataUpdateCoordinator[Topology]):
 
     @callback
     def _handle_event(self, event: AccessEvent) -> None:
+        self._received[event.name] += 1
         if isinstance(event, DeviceUpdate):
             self._handle_device_update(event)
         elif isinstance(event, LocationUpdate):
