@@ -8,6 +8,8 @@ import base64
 import json
 import socket
 from collections.abc import AsyncGenerator, Callable, Sequence
+from functools import partial
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -28,6 +30,12 @@ from custom_components.unifi_access_intercom.hap.overlay import (
     Placed,
     VideoFacts,
     View,
+)
+from custom_components.unifi_access_intercom.hap.quality import (
+    Connection,
+    LiveQuality,
+    Quality,
+    is_outside,
 )
 
 from .test_hap import HIGH, LOW, MEDIUM, calls, fake_ffmpeg, until
@@ -156,6 +164,9 @@ async def test_diagnostics_say_how_the_video_arrives(
         "asked_for": "640x360@30",
         "asked_for_kbps": 2000,
         "channel": "low",
+        "connection": "home",
+        "other_network": False,
+        "audio_packet_ms": 20,
         "video": "copy",
         "restarts": 0,
         "received": {
@@ -470,29 +481,103 @@ sys.stdin.buffer.read()
 """
 
 
-async def test_always_high_ignores_the_size_that_is_asked_for(
-    view: Open, shared: LiveShared, fake_ffmpeg: Path, chip_log: Path, notes: list[str]
+PHONE = {"width": 1280, "height": 720}
+MOBILE = {**PHONE, "a_packet_time": b"\x3c"}
+WATCH = {"width": 320, "height": 240, "a_packet_time": b"\x3c"}
+
+
+@pytest.mark.parametrize(
+    ("asked", "connection", "source"),
+    [(PHONE, "home", HIGH), (MOBILE, "away", MEDIUM), (WATCH, "watch", LOW)],
+)
+async def test_each_connection_gets_the_channel_the_owner_chose(
+    view: Open,
+    shared: LiveShared,
+    fake_ffmpeg: Path,
+    notes: list[str],
+    asked: dict[str, Any],
+    connection: str,
+    source: str,
 ) -> None:
-    shared.always_high = True
+    shared.quality = LiveQuality(Quality.HIGH, Quality.MEDIUM)
+    shown = view(**asked)
+    assert await shown.start()
+    await until(lambda: calls(fake_ffmpeg))
+    # A later request changes nothing.
+    assert await shown.resize({"width": 1920, "height": 1080})
+    assert await shown.resize({"width": 640, "height": 360})
+    (used,) = calls(fake_ffmpeg)
+    assert source in used
+    facts = shown.facts()
+    assert facts["connection"] == connection
+    assert facts["audio_packet_ms"] == (20 if asked is PHONE else 60)
+    assert (f"({connection})" in notes[-1]) is (connection != "home")
+
+
+async def test_a_view_that_stays_small_leaves_the_chip_to_others(
+    view: Open, shared: LiveShared, fake_ffmpeg: Path, chip_log: Path
+) -> None:
+    shared.quality = LiveQuality(away=Quality.LOW)
+    for small in (view(**WATCH), view(**MOBILE)):
+        assert await small.start()
+        assert not shared.encoder.active
+    await until(lambda: len(calls(fake_ffmpeg)) == 2)
+    assert all(LOW in used and "-vf" not in used for used in calls(fake_ffmpeg))
+    assert not chip_log.exists()
+    # At night such a picture is filtered like any other.
+    shared.encoder = EncoderSlot(lambda: True)
+    night = view(**WATCH)
+    assert await night.start()
+    assert shared.encoder.active
+    await night.stop()
+    # Without the Low channel nothing is small.
+    shared.encoder = EncoderSlot(lambda: False, always=True)
+    shared.encoder.chip = True
+    shared.sources = lambda: Sources(HIGH, MEDIUM)
+    assert await view(**WATCH).start()
+    assert shared.encoder.active
+
+
+async def test_high_goes_through_the_chip_but_not_at_night(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
+) -> None:
+    shared.quality = LiveQuality(Quality.HIGH)
     drawn = view(height=360)
     assert await drawn.start()
     await until(lambda: chip_log.exists() and chip_log.read_text())
     assert HIGH in json.loads(chip_log.read_text())[0]
-    # The next one is copied, as only one is encoded at a time.
-    copied = view(height=360)
-    assert await copied.start()
-    await until(lambda: calls(fake_ffmpeg))
-    assert HIGH in calls(fake_ffmpeg)[-1]
-    # A bigger request finds nothing bigger.
-    assert await copied.resize({"width": 1280, "height": 720})
-    assert copied.facts()["restarts"] == 0
-    await copied.stop()
     await drawn.stop()
     # The processor filters the night picture, and full size is too much for it.
     shared.encoder = EncoderSlot(lambda: True)
-    night = view(height=360)
-    assert await night.start()
-    assert "medium channel" in notes[-1].replace(" (info cards) (night picture)", "")
+    assert await view(height=360).start()
+    assert "from the medium" in notes[-1]
+
+
+@pytest.mark.parametrize(
+    ("address", "outside"),
+    [
+        ("192.168.10.7", False),
+        ("192.168.2.7", True),
+        ("fd00::7", False),
+        ("fd01::7", True),
+        ("fe80::7", False),
+        ("127.0.0.1", False),
+        ("nonsense", False),
+    ],
+)
+def test_other_networks_count_as_away_if_the_owner_says_so(
+    address: str, *, outside: bool
+) -> None:
+    networks = [ip_network("192.168.10.0/24"), ip_network("fd00::/64")]
+    assert is_outside(networks, address) is outside
+    assert not is_outside([], address)
+    config = {**PHONE, "address": address}
+    expected = Connection.AWAY if outside else Connection.HOME
+    quality = LiveQuality(others_away=True, is_other=partial(is_outside, networks))
+    assert quality.connection(config) is expected
+    # A home can have several networks.
+    quality = LiveQuality(is_other=partial(is_outside, networks))
+    assert quality.connection(config) is Connection.HOME
 
 
 @pytest.mark.parametrize("stopped", [False, True])

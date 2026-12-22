@@ -45,9 +45,24 @@ Home hubs connect only when they need to. If none is connected when somebody rin
 
 You see the Intercom's own video, in up to full size (1200x1600). Home Assistant passes it on without encoding it again, unless you turn on the [night picture](#night-picture) or [info cards](#info-cards). The Intercom's microphone is quiet, so the integration makes it louder. You can change the **Microphone gain** in the [options](setup.md#options).
 
-Apple Home says how large a picture it wants, and small views, for example in a notification or on the Apple Watch, get the Intercom's smaller Medium or Low channel. The Home app on a Mac asks for 1280x720 even in a large window and gets Medium (960x1280). If you want the full size there too, choose **Always High** under **Live view quality** in the [options](setup.md#options). It is sharper in a large window, but every live view then needs the bandwidth of the High channel, also on the road or through a VPN. The night picture stays at its own size.
+Small views, for example in a notification or on the Apple Watch, use the Intercom's smaller Medium or Low channel. This needs the [UniFi OS API key](#talkback), and RTSPS turned on for these channels in UniFi Protect. Otherwise every view uses the High channel.
 
-The smaller channels need the [UniFi OS API key](#talkback), and RTSPS turned on for these channels in UniFi Protect. Otherwise every view uses the High channel.
+### Live view quality
+
+Apple Home says how large a picture it wants, and the live view follows that. The Home app on a Mac asks for 1280x720 even in a large window, so it gets Medium. Under **Live view quality** in the [options](setup.md#options) you can choose the channel yourself:
+
+| Channel | Size | Video with [info cards](#info-cards) |
+| --- | --- | --- |
+| Low | 360x480 | Without cards by day |
+| Medium | 960x1280 | Up to about 4 Mbit/s |
+| High | 1200x1600 | Up to about 6 Mbit/s |
+
+- **At home** and **Away** each have their own choice. **Automatic** is what Apple Home asks for.
+- Away means a mobile connection. Apple Home does not say so, but it then asks for longer sound packets, as [Scrypted](https://github.com/koush/scrypted) found out. Someone else's Wi-Fi looks the same as yours.
+- **Other networks count as away** also covers a VPN: every device whose address is not in Home Assistant's own network then counts as away. Leave it off if your devices at home are in another network than Home Assistant, for example in a VLAN.
+- An Apple Watch always gets Low.
+
+The night picture never gets larger than 960x1280, because the processor filters it. **Download diagnostics** shows under `last_live` what the newest live view was taken for (`connection`, `other_network`, `audio_packet_ms`) and which `channel` it got.
 
 ### Recording
 
@@ -135,7 +150,7 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
 
 - While the night picture is active, the cards come with it. They add less than a tenth of a processor core to its cost, because only the lines of the picture that have cards are touched.
 - By day, the cards appear only if you turn on **Show in live view by day too**. One live view at a time is then encoded.
-  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera's channel, at 30 pictures per second. With the Medium channel (960x1280, needs the [UniFi OS API key](#talkback)) that takes about 0.4 of a core, with the High channel (1200x1600) about two thirds, where a live view without cards takes 0.15. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there. Some devices ask for more at once, for example 1080x1440, and get the High channel. With **Always High** every live view gets it.
+  - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. Size and frame rate stay those of the camera's channel, at 30 pictures per second. With the Medium channel (960x1280, needs the [UniFi OS API key](#talkback)) that takes about 0.4 of a core, with the High channel (1200x1600) about two thirds, where a live view without cards takes 0.15. Apple Home asks for a small picture first and for a larger one after about ten seconds. So that this does not interrupt the video, the live view starts with the Medium channel and stays there. Some devices ask for more at once, for example 1080x1440, and get the High channel. You can also [choose the channel](#live-view-quality).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
 If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost. After a lost packet the picture stops until the next keyframe. The chip sends one every two seconds, and at once when the iPhone asks for it. The camera's own video, without cards, cannot do that.

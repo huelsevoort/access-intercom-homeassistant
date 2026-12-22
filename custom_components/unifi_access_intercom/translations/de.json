@@ -303,7 +303,9 @@
     "live_quality": {
       "options": {
         "auto": "Automatisch",
-        "high": "Immer High"
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
       }
     },
     "lock_rule_type": {
@@ -400,7 +402,8 @@
       "init": {
         "title": "Was möchtest du ändern?",
         "menu_options": {
-          "settings": "Mikrofon, Bewegung, Live-Ansicht und Nachtbild",
+          "settings": "Mikrofon, Bewegung und Nachtbild",
+          "live": "Qualität der Live-Ansicht",
           "look": "Bildeinstellungen",
           "zones": "Bewegungszonen und Ereignisse",
           "crop": "Bildausschnitt der Vorschau",
@@ -408,20 +411,32 @@
         }
       },
       "settings": {
-        "title": "Mikrofon, Bewegung, Live-Ansicht und Nachtbild",
+        "title": "Mikrofon, Bewegung und Nachtbild",
         "data": {
           "audio_gain_db": "Mikrofon-Verstärkung",
           "motion_detection": "Bewegungserkennung",
           "motion_sensitivity": "Empfindlichkeit der Bewegungserkennung",
-          "live_quality": "Qualität der Live-Ansicht",
           "night_picture": "Nachtbild"
         },
         "data_description": {
           "audio_gain_db": "Das Mikrofon der Intercom ist leise. Die Verstärkung gilt für die HomeKit-Live-Ansicht und HKSV-Aufnahmen.",
           "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
           "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
-          "live_quality": "„Automatisch“ sendet das Bild so groß, wie Apple Home es anfragt, meist den Kanal Medium (960x1280). „Immer High“ sendet 1200x1600. Das ist in einem großen Fenster schärfer, braucht aber mehr Bandbreite: mit Infokarten etwa 6 statt 4 Mbit/s. Das Nachtbild bleibt bei 960x1280.",
           "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Die Live-Ansicht kostet auf einem Raspberry Pi 4 etwa zwei CPU-Kerne, solange sie offen ist, deshalb bekommt es nur eine Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert. Nach ein bis zwei Tagen zeigen Vorschaubilder nachts auch feine Kanten von Dächern, Zäunen und Pflaster, die tagsüber gelernt wurden, außer dort, wo etwas davor ist. Diese Kanten sind kein Beweis dafür, was nachts dort war."
+        }
+      },
+      "live": {
+        "title": "Qualität der Live-Ansicht",
+        "description": "Die Intercom sendet ihr Video in drei Größen: Low (360x480), Medium (960x1280) und High (1200x1600). Low und Medium brauchen den UniFi-OS-API-Schlüssel. Eine Apple Watch bekommt immer Low.",
+        "data": {
+          "live_quality": "Zu Hause",
+          "live_quality_away": "Unterwegs",
+          "live_other_networks_away": "Andere Netze gelten als unterwegs"
+        },
+        "data_description": {
+          "live_quality": "„Automatisch“ sendet das Bild so groß, wie Apple Home es anfragt, meist Medium. High ist in einem großen Fenster schärfer und braucht am meisten Bandbreite.",
+          "live_quality_away": "Gilt bei einer Mobilfunkverbindung. Medium oder Low spart Daten und ruckelt bei schlechtem Empfang weniger. Ein fremdes WLAN lässt sich nicht von deinem unterscheiden.",
+          "live_other_networks_away": "Einschalten, wenn du über ein VPN zusiehst. Ausgeschaltet lassen, wenn deine Geräte zu Hause in einem anderen Netz sind als Home Assistant, zum Beispiel in einem VLAN."
         }
       },
       "crop": {
