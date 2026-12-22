@@ -86,7 +86,7 @@ The camera is optional, and its video comes from UniFi Protect.
 
 The field **UniFi OS API key** on the same page is for the [HomeKit doorbell](homekit.md#talkback). You can leave it empty.
 
-Snapshots are taken from the stream, and [Preview crop](homekit.md#preview-crop) sets which part of the picture they show. If you do not add the camera, you still get the latest picture that UniFi Access took at the Door.
+Snapshots come from the video buffer of the HomeKit doorbell or from UniFi Protect, if you have set up one of them, otherwise from the stream. They always show the normal picture, without the night picture and without info cards. [Preview crop](homekit.md#preview-crop) sets which part of the picture they show. If you do not add the camera, you still get the latest picture that UniFi Access took at the Door.
 
 Some details about the address:
 

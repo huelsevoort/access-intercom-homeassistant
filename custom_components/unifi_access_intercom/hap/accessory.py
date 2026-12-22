@@ -27,33 +27,27 @@ from pyhap.camera import (
 from pyhap.const import CATEGORY_VIDEO_DOOR_BELL
 from pyhap.delegates import CharacteristicDelegate
 
-from .crop import Crop, crop_jpeg
+from .camera_picture import CameraPicture, PictureError
 from .ffmpeg import (
     CHIP_FPS,
     DAY_FPS,
     HEIGHTS,
-    JPEG_INPUT,
     NIGHT_FPS,
     NIGHT_HEIGHT,
     NIGHT_HIGH_HEIGHT,
-    TS_INPUT,
     Sources,
     chip_command,
     encoded_video_args,
-    input_args,
     live_args,
-    night_snapshot_args,
     read_errors,
-    snapshot_args,
     stop_process,
     tlv_int,
 )
 from .live import CHECK_S, LiveView, TalkbackReceiver, UdpListener
 from .night import EARLY_FAILURE_S, Making, NightView
-from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View, draw_on_jpeg
+from .overlay import ChipLayer, LiveLayer, Placed, VideoFacts, View
 from .prebuffer import TsPrebuffer
 from .recorder import IntercomRecorder
-from .scene import Scene
 from .talkback import SessionOpener, TalkbackForwarder
 
 if TYPE_CHECKING:
@@ -71,29 +65,11 @@ EVENT_MOTION_S: Final = 30.0
 # (hubs connect on demand; #21 lost a Ring right after a restart).
 RING_REDELIVER_S: Final = 20.0
 RING_REDELIVER_STEP: Final = 0.25
-# The Home app gives up on a picture after 5 s; answer before that, with the
-# last one if need be. The new one may take longer and is there next time.
-SNAPSHOT_ANSWER_S: Final = 4.5
-SNAPSHOT_TIMEOUT: Final = 15.0
-SNAPSHOT_FRESH_S: Final = 2.0
-SNAPSHOT_STALE_S: Final = 90.0
-# Picture sizes remembered (the Home app asks for two or three).
-SNAPSHOT_HEIGHTS: Final = 4
-# The Home app asks for 640x360 but shows it on tiles twice as wide, and takes
-# bigger pictures: by day they get this many times the size asked for.
-SNAPSHOT_SHARP: Final = 2
-# Width to height of the Intercom's portrait picture.
-CAMERA_ASPECT: Final = 3 / 4
-CAMERA_HEIGHT: Final = 1600
 # Requested sizes counted for diagnostics.
 SNAPSHOT_SIZES: Final = 20
-# A night snapshot averages at least this much of the prebuffer.
-NIGHT_SNAPSHOT_S: Final = 2.0
 # ffmpeg is restarted for a bigger channel at most this often per live view:
 # the RTP sequence numbers must not wrap (see ``live_args``).
 MAX_LIVE_RESTARTS: Final = 2
-# Never inside JPEG data, where 0xff is escaped.
-JPEG_START: Final = b"\xff\xd8"
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
 
@@ -131,11 +107,7 @@ class DoorbellHooks:
     open_talkback: SessionOpener | None = None
     # Gain for the Intercom's microphone, live and recorded.
     gain_db: Callable[[], float] = lambda: 12.0
-    # A current JPEG of the Intercom from Protect; faster than the stream.
-    fetch_image: Callable[[], Awaitable[bytes]] | None = None
-    # The part of the picture that previews show; None for all of it.
-    crop: Callable[[], Crop | None] = lambda: None
-    # Info cards for a picture seen at a time (Unix), with what is known of
+    # Info cards for a live view seen at a time (Unix), with what is known of
     # its video.
     cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
         lambda _view, _time, _facts: ()
@@ -143,8 +115,6 @@ class DoorbellHooks:
     # Live views that are encoded here (night picture, info cards by day);
     # None while no option needs that.
     night: NightView | None = None
-    # What the camera sees by day, to sharpen night previews with.
-    scene: Callable[[], Scene | None] = lambda: None
     # A Home hub or iPhone proved its pairing (diagnostics).
     on_controller: Callable[[str], None] | None = None
     # Something worth keeping for debugging happened (no personal data).
@@ -162,7 +132,6 @@ class DoorbellStatus:
     live_failed: int = 0
     live_abandoned: int = 0
     talkback_packets: int = 0
-    snapshots: int = 0
     snapshots_failed: int = 0
     # Answered with an older picture because the new one took too long.
     snapshots_stale: int = 0
@@ -174,10 +143,6 @@ class DoorbellStatus:
     rings_redelivered: int = 0
     rings_undelivered: int = 0
     motion_sources: set[str] = field(default_factory=set)
-
-
-class SnapshotError(Exception):
-    """No picture could be made."""
 
 
 class _LockTarget(CharacteristicDelegate):
@@ -241,17 +206,20 @@ class IntercomDoorbell(Camera):
         address: str,
         hooks: DoorbellHooks,
         lock: bool,
+        pictures: CameraPicture,
         ffmpeg: str = "ffmpeg",
         prebuffer: TsPrebuffer | None = None,
     ) -> None:
         """Build the services; ``lock`` adds a LockMechanism for the Door.
 
         ``sources`` is asked whenever a channel is picked: Protect may tell of
-        more later. ``prebuffer`` is shared by the doorbells of one Intercom.
+        more later. ``pictures`` and ``prebuffer`` are shared by the doorbells
+        of one Intercom.
         """
         self._sources = sources
         self.hooks = hooks
         self.status = DoorbellStatus()
+        self._pictures = pictures
         self._ffmpeg = ffmpeg
         self.recorder = IntercomRecorder(
             self.sources.high,
@@ -281,8 +249,6 @@ class IntercomDoorbell(Camera):
         self._talkback: dict[Any, TalkbackForwarder] = {}
         self._redeliver: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
-        self._images: dict[tuple[int, int], tuple[float, bytes]] = {}
-        self._imaging: dict[tuple[int, int], asyncio.Task[bytes]] = {}
 
     @property
     def sources(self) -> Sources:
@@ -306,9 +272,6 @@ class IntercomDoorbell(Camera):
         self.status.rings += 1
         self._bell.set_value(0)
         self.pulse_motion("ring")
-        if self._images:
-            # The notification asks for a picture right away.
-            self._start_image(next(reversed(self._images)))
         if not self._bell_listeners():
             if self._redeliver is not None:
                 self._redeliver.cancel()
@@ -702,163 +665,23 @@ class IntercomDoorbell(Camera):
     # ---------------------------------------------------------- snapshot ---
 
     async def async_get_snapshot(self, image_size: dict[str, Any]) -> bytes:
-        """Return a JPEG of now, or the last one if that takes too long.
-
-        Several controllers ask at once after a Ring: they share one picture.
-        """
+        """Return a JPEG for the tile or a notification in the Home app."""
         height = max(120, min(1600, int(image_size.get("image-height") or 480)))
         width = max(120, min(1600, int(image_size.get("image-width") or height)))
-        asked = (width, height)
         size = f"{image_size.get('image-width')}x{image_size.get('image-height')}"
         if size in self.status.snapshot_sizes or (
             len(self.status.snapshot_sizes) < SNAPSHOT_SIZES
         ):
             self.status.snapshot_sizes[size] += 1
-        now = self.driver.loop.time()
-        taken, image = self._images.get(asked, (0.0, b""))
-        if image and now - taken < SNAPSHOT_FRESH_S:
-            return image
-        task = self._start_image(asked)
-        await asyncio.wait({task}, timeout=SNAPSHOT_ANSWER_S)
-        if not task.done():
-            reason = f"it takes over {SNAPSHOT_ANSWER_S:g} s"
-        elif task.cancelled():
-            reason = "the doorbell stopped"
-        elif (error := task.exception()) is not None:
-            reason = str(error)
-        else:
-            return task.result()
-        if image and now - taken < SNAPSHOT_STALE_S:
-            self.status.snapshots_stale += 1
-            _LOGGER.debug("The Home app gets an older picture: %s", reason)
-            return image
-        self.status.snapshots_failed += 1
-        _LOGGER.warning("No picture for the Home app: %s", reason)
-        self.hooks.note(f"No picture for the Home app: {reason}")
-        raise SnapshotError(reason)
-
-    def _start_image(self, asked: tuple[int, int]) -> asyncio.Task[bytes]:
-        """Make a picture, or join the one that is being made."""
-        if (task := self._imaging.get(asked)) is None:
-            task = self._spawn(self._make_image(asked))
-            self._imaging[asked] = task
-            task.add_done_callback(lambda done: self._image_done(asked, done))
-        return task
-
-    def _image_done(self, asked: tuple[int, int], task: asyncio.Task[bytes]) -> None:
-        self._imaging.pop(asked, None)
-        if task.cancelled() or task.exception() is not None:
-            return
-        self.status.snapshots += 1
-        self._images.pop(asked, None)
-        self._images[asked] = (self.driver.loop.time(), task.result())
-        while len(self._images) > SNAPSHOT_HEIGHTS:
-            del self._images[next(iter(self._images))]
-
-    async def _make_image(self, asked: tuple[int, int]) -> bytes:
-        """Take the chosen part and draw the info cards into it.
-
-        At night the day's detail is added before that, once it is known.
-        """
-        crop = self.hooks.crop()
-        width, height = asked
-        # Home fills the tile, so the narrower side of the picture decides.
-        aspect = CAMERA_ASPECT * (crop.width / crop.height if crop else 1)
-        sharp = SNAPSHOT_SHARP * max(height, round(width / aspect))
-        image, filtered = await self.async_take_picture(height, crop, sharp=sharp)
-        if filtered:
-            image = await self._finish_night_image(image, crop)
-        rate = self.recorder.prebuffer.rate()
-        facts = VideoFacts(rate[0], kbps=rate[1]) if rate else None
         try:
-            if cards := self.hooks.cards(View.PREVIEW, time.time(), facts):
-                loop = asyncio.get_running_loop()
-                image = await loop.run_in_executor(None, draw_on_jpeg, image, cards)
-        except Exception:
-            _LOGGER.exception("The preview goes without info cards")
+            image, stale = await self._pictures.preview(width, height)
+        except PictureError as err:
+            self.status.snapshots_failed += 1
+            _LOGGER.warning("No picture for the Home app: %s", err)
+            self.hooks.note(f"No picture for the Home app: {err}")
+            raise
+        self.status.snapshots_stale += stale
         return image
-
-    async def _finish_night_image(self, image: bytes, crop: Crop | None) -> bytes:
-        loop = asyncio.get_running_loop()
-        scene = self.hooks.scene()
-        if scene is not None and scene.ready:
-            try:
-                image = await loop.run_in_executor(None, scene.enhance, image)
-            except Exception:
-                _LOGGER.exception("The night preview goes without the day's detail")
-        if crop is not None:
-            image = await loop.run_in_executor(None, crop_jpeg, image, crop)
-        return image
-
-    async def async_take_picture(
-        self, height: int, crop: Crop | None = None, *, sharp: int = 0
-    ) -> tuple[bytes, bool]:
-        """Return a JPEG and whether it is a filtered night picture.
-
-        From the prebuffer's newest keyframe, else from Protect, else live.
-
-        The stream alone needs up to 5 s until its next keyframe. In the dark
-        the night picture comes first, made from seconds instead of a keyframe.
-
-        With ``crop`` that part fills the height. Only a filtered picture is
-        still whole then, just bigger: the day's detail needs all of it.
-
-        Up to ``sharp`` lines are used if the camera has them. Not for a
-        filtered picture: the filter would take longer than the Home app waits.
-        """
-        needed = min(1600, round(height / crop.height)) if crop else height
-        night = self.hooks.night
-        dark = night is not None and night.dark
-        if dark and (data := self.recorder.prebuffer.recent(NIGHT_SNAPSHOT_S)):
-            args = night_snapshot_args(list(TS_INPUT), needed, frames=True)
-            try:
-                return await self._run_image(args, data), True
-            except SnapshotError as err:
-                _LOGGER.debug("No night picture from the video buffer: %s", err)
-        data = self.recorder.prebuffer.last_keyframe()
-        input_ = TS_INPUT
-        if data is None and self.hooks.fetch_image is not None:
-            try:
-                data = await self.hooks.fetch_image()
-                input_ = JPEG_INPUT
-            except Exception as err:  # noqa: BLE001 - the stream has one too
-                _LOGGER.debug("No picture from Protect: %s", err)
-        filtered = data is not None and dark
-        if filtered:
-            args = night_snapshot_args(list(input_), needed, frames=False)
-        elif data is not None:
-            args = snapshot_args(list(input_), height, crop, sharp=sharp)
-        else:
-            lines = max(height, sharp) / (crop.height if crop else 1)
-            source = self.sources.for_height(min(CAMERA_HEIGHT, round(lines)))
-            args = snapshot_args(input_args(source), height, crop, sharp=sharp)
-        return await self._run_image(args, data), filtered
-
-    async def _run_image(self, args: list[str], data: bytes | None) -> bytes:
-        """Run ffmpeg for a picture; of several JPEGs the last one counts."""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                self._ffmpeg,
-                *args,
-                stdin=asyncio.subprocess.PIPE if data else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-        except OSError as err:
-            msg = f"ffmpeg did not start: {err}"
-            raise SnapshotError(msg) from err
-        try:
-            async with asyncio.timeout(SNAPSHOT_TIMEOUT):
-                image, _ = await proc.communicate(data)
-        except TimeoutError as err:
-            msg = f"ffmpeg took over {SNAPSHOT_TIMEOUT:g} s"
-            raise SnapshotError(msg) from err
-        finally:
-            await stop_process(proc, grace=1)
-        if not image:
-            msg = f"ffmpeg made none ({proc.returncode})"
-            raise SnapshotError(msg)
-        return image[image.rfind(JPEG_START) :]
 
     # --------------------------------------------------------------- stop ---
 

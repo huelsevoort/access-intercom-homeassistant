@@ -44,7 +44,7 @@ def wait() -> None:
 
 
 kind = fmt()
-if kind in os.environ.get("FAKE_FFMPEG_HANG", "none"):
+if kind in os.environ.get("FAKE_FFMPEG_HANG", "none").split(","):
     wait()
 if "pipe:0" in args:
     sys.stdin.buffer.read(1)

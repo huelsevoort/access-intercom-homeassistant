@@ -21,7 +21,7 @@ from homeassistant.helpers.storage import STORAGE_DIR
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .hap.accessory import SnapshotError
+from .hap.camera_picture import PictureError
 from .hap.scene import HEIGHT, Scene
 
 _LOGGER = logging.getLogger(__name__)
@@ -159,7 +159,7 @@ class DayDetail:
                 return
             if await self._hass.async_add_executor_job(learn):
                 await self._hass.async_add_executor_job(self.scene.save, self._path)
-        except (SnapshotError, OSError) as err:
+        except (PictureError, OSError) as err:
             self._failures += 1
             _LOGGER.debug("Learned nothing from the camera this time: %s", err)
         finally:

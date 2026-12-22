@@ -11,6 +11,7 @@ from pyhap.accessory_driver import AccessoryDriver
 from pyhap.loader import Loader
 
 from .accessory import AccessoryInfo, DoorbellHooks, IntercomDoorbell
+from .camera_picture import CameraPicture
 from .ffmpeg import Sources
 from .prebuffer import TsPrebuffer
 
@@ -94,6 +95,7 @@ class DoorbellServer:
         persist_file: str,
         hooks: DoorbellHooks,
         lock: bool,
+        pictures: CameraPicture,
         info: AccessoryInfo,
         loop: asyncio.AbstractEventLoop,
         on_pairing_changed: Callable[[bool], None],
@@ -127,6 +129,7 @@ class DoorbellServer:
             address=address,
             hooks=hooks,
             lock=lock,
+            pictures=pictures,
             ffmpeg=ffmpeg,
             prebuffer=prebuffer,
         )
