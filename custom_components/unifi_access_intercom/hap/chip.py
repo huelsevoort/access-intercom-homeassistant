@@ -1,0 +1,872 @@
+"""Info cards in the live view, on the video chip of a Raspberry Pi.
+
+To show a card, the video has to be decoded and encoded again. On the
+processor that takes more than a core of a Raspberry Pi 4. Its video chip does
+both, and here the pictures never leave the chip's memory: this program tells
+the chip what to do and writes just the pixels of the cards::
+
+    ffmpeg (camera) -> decoder -> cards -> encoder -> ffmpeg (HomeKit)
+
+It runs as a process of its own (``python -I chip.py``), so it can neither
+hold up nor crash Home Assistant, and imports nothing of the integration. The
+cards come on stdin (``cards_message``). It ends with an error if the chip does
+not do its part; the live view then goes on without cards.
+
+The chip is driven through V4L2, see "Memory-to-Memory Stateful Video Decoder
+Interface" and its encoder counterpart in the Linux kernel documentation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fcntl
+import mmap
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import IO, Any, Final, NamedTuple
+
+import numpy as np
+from numpy.typing import NDArray
+
+type Plane = NDArray[np.uint8]
+
+DEVICES: Final = Path("/sys/class/video4linux")
+DECODER: Final = "bcm2835-codec-decode"
+ENCODER: Final = "bcm2835-codec-encode"
+
+# Pictures the camera may be ahead of the chip before this counts as failed.
+MAX_WAITING: Final = 60
+# The chip answers within a tenth of a second; silence for this long is a hang.
+STALL_S: Final = 3.0
+# After the last picture of a video that ends (a test), wait this long for more.
+DRAIN_S: Final = 0.5
+# What shines through a card is taken from every n-th picture. It is hardly
+# visible, and reading the chip's memory is the slow part.
+BLEND_EVERY: Final = 15
+# Compressed pictures: room for the largest keyframe, and how many at a time.
+CODED_SIZE: Final = 1 << 20
+CODED_BUFFERS: Final = 6
+# Decoded pictures on their way, on top of what the decoder itself needs.
+SPARE_PICTURES: Final = 4
+PIPE_SIZE: Final = 1 << 20
+
+
+# ------------------------------------------------------------------ cards ---
+
+
+class Card(NamedTuple):
+    """A picture to write into the video; all numbers are even."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    rgba: bytes
+
+
+_COUNT: Final = struct.Struct("<H")
+_CARD: Final = struct.Struct("<4H")
+
+
+def cards_message(cards: Sequence[Card]) -> bytes:
+    """Pack the cards that are shown from now on."""
+    parts = [_COUNT.pack(len(cards))]
+    for card in cards:
+        parts += [_CARD.pack(*card[:4]), card.rgba]
+    return b"".join(parts)
+
+
+def read_cards(data: bytearray) -> list[Card] | None:
+    """Take one message off the front of ``data``; None if it is not whole."""
+    if len(data) < _COUNT.size:
+        return None
+    (count,) = _COUNT.unpack_from(data)
+    at = _COUNT.size
+    cards = []
+    for _ in range(count):
+        if len(data) < at + _CARD.size:
+            return None
+        x, y, width, height = _CARD.unpack_from(data, at)
+        at += _CARD.size
+        end = at + width * height * 4
+        if len(data) < end:
+            return None
+        cards.append(Card(x, y, width, height, bytes(data[at:end])))
+        at = end
+    del data[:at]
+    return cards
+
+
+# BT.709 with limited range, as the Intercom's video has it: weights of R, G
+# and B, and the value of black.
+_TO_YUV: Final = (
+    ((0.1826, 0.6142, 0.0620), 16.0),
+    ((-0.1006, -0.3386, 0.4392), 128.0),
+    ((0.4392, -0.3989, -0.0403), 128.0),
+)
+
+
+class _Patch:
+    """One card in one plane (brightness or a colour) of the video."""
+
+    def __init__(self, at: tuple[slice, slice], value: NDArray, alpha: NDArray) -> None:
+        self.at = at
+        self._over = value * alpha
+        self._through = 1 - alpha
+        visible = alpha > 0
+        # Only the rounded corners need a mask; the rows between are copied.
+        full = np.flatnonzero(visible.all(axis=1))
+        first, last = (int(full[0]), int(full[-1]) + 1) if full.size else (0, 0)
+        self._middle = slice(first, last)
+        self._ends = [
+            (rows, visible[rows]) for rows in (slice(0, first), slice(last, None))
+        ]
+        self._drawn: Plane = np.zeros(value.shape, np.uint8)
+
+    def blend(self, plane: Plane) -> None:
+        """Work out how the card looks over this picture."""
+        mixed = plane[self.at] * self._through + self._over
+        self._drawn = np.rint(mixed).astype(np.uint8)
+
+    def write(self, plane: Plane) -> None:
+        """Write the card as last worked out."""
+        target = plane[self.at]
+        target[self._middle] = self._drawn[self._middle]
+        for rows, visible in self._ends:
+            np.copyto(target[rows], self._drawn[rows], where=visible)
+
+
+class Painter:
+    """Writes the cards into pictures of one size."""
+
+    def __init__(self) -> None:
+        """Start without cards."""
+        self._patches: list[tuple[int, _Patch]] = []
+        self._count = 0
+
+    def load(self, cards: Iterable[Card], width: int, height: int) -> None:
+        """Take new cards; what is outside of the picture is left out."""
+        self._patches = []
+        self._count = 0
+        for card in cards:
+            shape = (card.height, card.width, 4)
+            rgba = np.frombuffer(card.rgba, np.uint8).reshape(shape)
+            rgba = rgba[: max(0, height - card.y), : max(0, width - card.x)]
+            if rgba.size:
+                self._add(card.x, card.y, rgba.astype(np.float32))
+
+    def _add(self, x: int, y: int, rgba: NDArray) -> None:
+        colour, alpha = rgba[..., :3], rgba[..., 3] / 255
+        for plane, (weights, black) in enumerate(_TO_YUV):
+            value = colour @ np.array(weights, np.float32) + black
+            left, top, share = x, y, alpha
+            if plane:  # colours have half the size
+                left, top = x // 2, y // 2
+                share = _halved(alpha)
+                value = _halved(value * alpha) / np.maximum(share, 1e-6)
+            rows = slice(top, top + share.shape[0])
+            columns = slice(left, left + share.shape[1])
+            self._patches.append((plane, _Patch((rows, columns), value, share)))
+
+    def paint(self, planes: Sequence[Plane]) -> None:
+        """Write the cards into a picture."""
+        blend = self._count % BLEND_EVERY == 0
+        self._count += 1
+        for plane, patch in self._patches:
+            if blend:
+                patch.blend(planes[plane])
+            patch.write(planes[plane])
+
+
+def _halved(values: NDArray) -> NDArray:
+    height, width = values.shape
+    mean: NDArray = values.reshape(height // 2, 2, width // 2, 2).mean(axis=(1, 3))
+    return mean
+
+
+# -------------------------------------------------------------- ffmpeg's end ---
+#
+# FLV between ffmpeg and here: every picture comes in one piece with its size
+# and time in front. Raw H.264 would show the end of a picture only when the
+# next one starts, and has no times.
+
+START_CODE: Final = b"\0\0\0\1"
+_FLV_HEADER: Final = b"FLV\1\1\0\0\0\x09\0\0\0\0"
+_FLV_VIDEO: Final = 9
+_FLV_TAG: Final = 11
+_AVC_KEY: Final = 0x17
+_AVC_INTER: Final = 0x27
+_SPS: Final = 7
+_PPS: Final = 8
+
+
+class Coded(NamedTuple):
+    """A compressed picture (Annex B)."""
+
+    ms: int
+    key: bool
+    data: bytes
+
+
+class FlvReader:
+    """Takes the pictures out of ffmpeg's FLV."""
+
+    def __init__(self) -> None:
+        """Expect the file header first."""
+        self._data = bytearray()
+        self._at_start = True
+        self._headers = b""
+
+    def feed(self, data: bytes) -> Iterator[Coded]:
+        """Take a block and yield the pictures that are complete."""
+        self._data += data
+        if self._at_start:
+            if len(self._data) < len(_FLV_HEADER):
+                return
+            if self._data[:3] != b"FLV":
+                msg = "ffmpeg sent no FLV"
+                raise ValueError(msg)
+            del self._data[: len(_FLV_HEADER)]
+            self._at_start = False
+        while len(self._data) >= _FLV_TAG:
+            end = _FLV_TAG + int.from_bytes(self._data[1:4])
+            if len(self._data) < end + 4:
+                return
+            tag = bytes(self._data[:end])
+            del self._data[: end + 4]
+            if (coded := self._picture(tag)) is not None:
+                yield coded
+
+    def _picture(self, tag: bytes) -> Coded | None:
+        if tag[0] != _FLV_VIDEO:
+            return None
+        frame, kind = tag[_FLV_TAG], tag[_FLV_TAG + 1]
+        body = tag[_FLV_TAG + 5 :]
+        if kind == 0:
+            self._headers = _headers(body)
+        if kind != 1:
+            return None
+        key = frame >> 4 == 1
+        nals = []
+        at = 0
+        while at < len(body):
+            size = int.from_bytes(body[at : at + 4])
+            nals.append(body[at + 4 : at + 4 + size])
+            at += 4 + size
+        data = b"".join(START_CODE + nal for nal in nals)
+        ms = int.from_bytes(tag[4:7]) | tag[7] << 24
+        return Coded(ms, key, self._headers + data if key else data)
+
+
+def _headers(avcc: bytes) -> bytes:
+    """Return the SPS and PPS of an AVCDecoderConfigurationRecord as Annex B."""
+    out = b""
+    at = 5
+    for mask in (0x1F, 0xFF):
+        count = avcc[at] & mask
+        at += 1
+        for _ in range(count):
+            size = int.from_bytes(avcc[at : at + 2])
+            out += START_CODE + avcc[at + 2 : at + 2 + size]
+            at += 2 + size
+    return out
+
+
+class FlvWriter:
+    """Wraps the encoder's pictures for ffmpeg."""
+
+    def __init__(self) -> None:
+        """Start with the file header."""
+        self._started = False
+
+    def wrap(self, coded: Coded) -> bytes:
+        """Return a picture as FLV; nothing before the first keyframe."""
+        nals = [nal for nal in _split(coded.data) if nal]
+        headers = {nal[0] & 0x1F: nal for nal in nals if nal[0] & 0x1F in (_SPS, _PPS)}
+        out = b""
+        if not self._started:
+            if len(headers) < 2:  # noqa: PLR2004 - an SPS and a PPS
+                return b""
+            sps, pps = headers[_SPS], headers[_PPS]
+            config = b"\1" + sps[1:4] + b"\xff\xe1" + len(sps).to_bytes(2) + sps
+            config += b"\1" + len(pps).to_bytes(2) + pps
+            out = _FLV_HEADER + _tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)) + config)
+            self._started = True
+        body = b"".join(
+            len(nal).to_bytes(4) + nal
+            for nal in nals
+            if nal[0] & 0x1F not in (_SPS, _PPS)
+        )
+        frame = _AVC_KEY if coded.key else _AVC_INTER
+        return out + _tag(coded.ms, bytes((frame, 1, 0, 0, 0)) + body)
+
+
+def _split(data: bytes) -> list[bytes]:
+    """Split Annex B at its start codes (three or four bytes)."""
+    return [nal.removesuffix(b"\0") for nal in data.split(START_CODE[1:])]
+
+
+def _tag(ms: int, body: bytes) -> bytes:
+    head = bytes((_FLV_VIDEO,)) + len(body).to_bytes(3)
+    head += (ms & 0xFFFFFF).to_bytes(3) + bytes((ms >> 24 & 0xFF, 0, 0, 0))
+    return head + body + (len(head) + len(body)).to_bytes(4)
+
+
+# ------------------------------------------------------------------- V4L2 ---
+
+# Coded data goes into the decoder's OUTPUT queue and pictures come out of its
+# CAPTURE queue; the encoder takes and gives them the other way round.
+CAPTURE: Final = 9
+OUTPUT: Final = 10
+MMAP: Final = 1
+DMABUF: Final = 4
+H264: Final = int.from_bytes(b"H264", "little")
+YU12: Final = int.from_bytes(b"YU12", "little")
+KEYFRAME: Final = 0x8
+BROKEN: Final = 0x40
+SOURCE_CHANGE: Final = 5
+# The encoder wants lines of a multiple of this many bytes.
+LINE_ALIGN: Final = 64
+
+_CONTROL: Final = 0x990900
+BITRATE: Final = _CONTROL + 207
+REPEAT_HEADERS: Final = _CONTROL + 226
+KEY_PERIOD: Final = _CONTROL + 358
+LEVEL: Final = _CONTROL + 359
+LEVEL_4: Final = 11
+PROFILE: Final = _CONTROL + 363
+HIGH: Final = 4
+MIN_PICTURES: Final = 0x980927
+
+
+class _Struct(ctypes.Structure):
+    """A kernel structure."""
+
+
+class PlaneFormat(_Struct):
+    _fields_ = (
+        ("size", ctypes.c_uint32),
+        ("line", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint16 * 6),
+    )
+
+
+class Format(_Struct):
+    """``v4l2_format`` with ``v4l2_pix_format_mplane``."""
+
+    _fields_ = (
+        ("queue", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("fourcc", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("colorspace", ctypes.c_uint32),
+        ("planes", PlaneFormat * 8),
+        ("num_planes", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 19),
+    )
+
+
+class Request(_Struct):
+    _fields_ = (
+        ("count", ctypes.c_uint32),
+        ("queue", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+    )
+
+
+class BufferPlane(_Struct):
+    _fields_ = (
+        ("used", ctypes.c_uint32),
+        ("length", ctypes.c_uint32),
+        # An offset for mmap or a dmabuf, by the kind of memory.
+        ("place", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint32 * 12),
+    )
+
+
+class Buffer(_Struct):
+    _fields_ = (
+        ("index", ctypes.c_uint32),
+        ("queue", ctypes.c_uint32),
+        ("used", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("field", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("seconds", ctypes.c_int64),
+        ("micros", ctypes.c_int64),
+        ("timecode", ctypes.c_uint32 * 4),
+        ("sequence", ctypes.c_uint32),
+        ("memory", ctypes.c_uint32),
+        ("planes", ctypes.POINTER(BufferPlane)),
+        ("length", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    )
+
+
+class Export(_Struct):
+    _fields_ = (
+        ("queue", ctypes.c_uint32),
+        ("index", ctypes.c_uint32),
+        ("plane", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("fd", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32 * 11),
+    )
+
+
+class Rate(_Struct):
+    """``v4l2_streamparm``: the time per picture as a fraction."""
+
+    _fields_ = (
+        ("queue", ctypes.c_uint32),
+        ("capability", ctypes.c_uint32),
+        ("mode", ctypes.c_uint32),
+        ("numerator", ctypes.c_uint32),
+        ("denominator", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint8 * 184),
+    )
+
+
+class Control(_Struct):
+    _fields_ = (("id", ctypes.c_uint32), ("value", ctypes.c_int32))
+
+
+class Selection(_Struct):
+    _fields_ = (
+        ("queue", ctypes.c_uint32),
+        ("target", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("left", ctypes.c_int32),
+        ("top", ctypes.c_int32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 9),
+    )
+
+
+class Subscription(_Struct):
+    _fields_ = (
+        ("event", ctypes.c_uint32),
+        ("id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 5),
+    )
+
+
+class Event(_Struct):
+    _fields_ = (
+        ("event", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("rest", ctypes.c_uint64 * 16),
+    )
+
+
+def _iowr(number: int, kind: type[ctypes._CData], direction: int = 3) -> int:
+    return direction << 30 | ctypes.sizeof(kind) << 16 | ord("V") << 8 | number
+
+
+GET_FORMAT: Final = _iowr(4, Format)
+SET_FORMAT: Final = _iowr(5, Format)
+REQUEST_BUFFERS: Final = _iowr(8, Request)
+QUERY_BUFFER: Final = _iowr(9, Buffer)
+QUEUE_BUFFER: Final = _iowr(15, Buffer)
+EXPORT_BUFFER: Final = _iowr(16, Export)
+TAKE_BUFFER: Final = _iowr(17, Buffer)
+STREAM_ON: Final = _iowr(18, ctypes.c_int, 1)
+STREAM_OFF: Final = _iowr(19, ctypes.c_int, 1)
+SET_RATE: Final = _iowr(22, Rate)
+GET_CONTROL: Final = _iowr(27, Control)
+SET_CONTROL: Final = _iowr(28, Control)
+TAKE_EVENT: Final = _iowr(89, Event, 2)
+SUBSCRIBE: Final = _iowr(90, Subscription, 1)
+GET_SELECTION: Final = _iowr(94, Selection)
+VISIBLE: Final = 0x100  # V4L2_SEL_TGT_COMPOSE
+
+
+class Done(NamedTuple):
+    """A buffer the chip has finished with."""
+
+    index: int
+    used: int
+    ms: int
+    flags: int
+
+
+class Queue:
+    """One side of a decoder or encoder: buffers go in and come back."""
+
+    def __init__(self, fd: int, kind: int, memory: int = MMAP) -> None:
+        """``kind`` is ``CAPTURE`` or ``OUTPUT``."""
+        self._fd = fd
+        self._kind = kind
+        self._memory = memory
+        self.count = 0
+        self.queued = 0
+        self.maps: list[mmap.mmap] = []
+
+    def format(self) -> Format:
+        """Return the current format."""
+        fmt = Format(queue=self._kind)
+        fcntl.ioctl(self._fd, GET_FORMAT, fmt)
+        return fmt
+
+    def set_format(
+        self,
+        fourcc: int,
+        *,
+        width: int = 0,
+        height: int = 0,
+        line: int = 0,
+        size: int = 0,
+    ) -> Format:
+        """Ask for a format; return what the chip makes of it."""
+        fmt = Format(
+            queue=self._kind, width=width, height=height, fourcc=fourcc, num_planes=1
+        )
+        fmt.field = 1  # progressive
+        fmt.planes[0].line = line
+        fmt.planes[0].size = size
+        fcntl.ioctl(self._fd, SET_FORMAT, fmt)
+        return fmt
+
+    def allocate(self, count: int) -> None:
+        """Get buffers and map them, unless they are another queue's."""
+        request = Request(count=count, queue=self._kind, memory=self._memory)
+        fcntl.ioctl(self._fd, REQUEST_BUFFERS, request)
+        self.count = request.count
+        if self._memory != MMAP:
+            return
+        for index in range(self.count):
+            plane = BufferPlane()
+            fcntl.ioctl(self._fd, QUERY_BUFFER, self._buffer(index, plane))
+            self.maps.append(
+                mmap.mmap(self._fd, plane.length, offset=plane.place & 0xFFFFFFFF)
+            )
+
+    def export(self, index: int) -> int:
+        """Return a dmabuf of a buffer, for the other half of the chip."""
+        export = Export(queue=self._kind, index=index, flags=os.O_CLOEXEC | os.O_RDWR)
+        fcntl.ioctl(self._fd, EXPORT_BUFFER, export)
+        return int(export.fd)
+
+    def start(self) -> None:
+        """Let the chip use the queue."""
+        fcntl.ioctl(self._fd, STREAM_ON, struct.pack("i", self._kind))
+
+    def put(
+        self, index: int, used: int = 0, ms: int = 0, *, dmabuf: int = 0, size: int = 0
+    ) -> None:
+        """Hand a buffer to the chip."""
+        plane = BufferPlane(used=used, length=size, place=dmabuf)
+        buffer = self._buffer(index, plane)
+        buffer.field = 1
+        buffer.seconds, buffer.micros = ms // 1000, ms % 1000 * 1000
+        fcntl.ioctl(self._fd, QUEUE_BUFFER, buffer)
+        self.queued += 1
+
+    def take(self) -> Done | None:
+        """Take a finished buffer back, None if there is none."""
+        plane = BufferPlane()
+        buffer = self._buffer(0, plane)
+        try:
+            fcntl.ioctl(self._fd, TAKE_BUFFER, buffer)
+        except BlockingIOError:
+            return None
+        self.queued -= 1
+        ms = round(buffer.seconds * 1000 + buffer.micros / 1000)
+        return Done(buffer.index, plane.used, ms, buffer.flags)
+
+    def _buffer(self, index: int, plane: BufferPlane) -> Buffer:
+        return Buffer(
+            index=index,
+            queue=self._kind,
+            memory=self._memory,
+            planes=ctypes.pointer(plane),
+            length=1,
+        )
+
+
+def find_device(name: str, root: Path = DEVICES) -> str | None:
+    """Return the device file of a part of the chip, None without the chip."""
+    for entry in sorted(root.glob("video*/name")):
+        if entry.read_text().strip() == name:
+            return f"/dev/{entry.parent.name}"
+    return None
+
+
+class ChipError(Exception):
+    """The chip does not do what it should."""
+
+
+class Chip:
+    """Decoder and encoder, with the painter between them."""
+
+    def __init__(self, decoder: str, encoder: str, *, fps: int, kbps: int) -> None:
+        """Get ready for coded pictures; the rest waits for their size."""
+        self._fps = fps
+        self._kbps = kbps
+        self._decoder = os.open(decoder, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        self._encoder = os.open(encoder, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        self._painter = Painter()
+        self._cards: list[Card] = []
+        self._size = (0, 0)
+        self._planes: list[tuple[Plane, ...]] = []
+        self._dmabufs: list[int] = []
+        self._picture_size = 0
+        self._waiting: deque[Coded] = deque()
+        self._synced = False
+        # Pictures that went in and came out again.
+        self.taken = 0
+        self.made = 0
+
+        fcntl.ioctl(self._decoder, SUBSCRIBE, Subscription(event=SOURCE_CHANGE))
+        self._coded = Queue(self._decoder, OUTPUT)
+        self._coded.set_format(H264, size=CODED_SIZE)
+        self._coded.allocate(CODED_BUFFERS)
+        self._coded.start()
+        self._free = deque(range(self._coded.count))
+        self._pictures = Queue(self._decoder, CAPTURE)
+        self._painted = Queue(self._encoder, OUTPUT, DMABUF)
+        self._result = Queue(self._encoder, CAPTURE)
+
+    def show(self, cards: list[Card]) -> None:
+        """Show these cards from the next picture on."""
+        self._cards = cards
+        self._painter.load(cards, *self._size)
+
+    def decode(self, coded: Coded) -> None:
+        """Take a picture of the camera; the video starts at a keyframe."""
+        self._synced = self._synced or coded.key
+        if not self._synced:
+            return
+        self._waiting.append(coded)
+        if len(self._waiting) > MAX_WAITING:
+            msg = "the video chip does not keep up"
+            raise ChipError(msg)
+        self._feed()
+
+    def _feed(self) -> None:
+        while self._waiting and self._free:
+            coded, index = self._waiting.popleft(), self._free.popleft()
+            if len(coded.data) > len(self._coded.maps[index]):
+                msg = "a picture is too large for the video chip"
+                raise ChipError(msg)
+            self._coded.maps[index][: len(coded.data)] = coded.data
+            self._coded.put(index, len(coded.data), coded.ms)
+            self.taken += 1
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what the chip may have news about."""
+        # A side without any buffer reports an error for ever: leave it out.
+        if self._coded.queued or self._pictures.queued:
+            poll.register(
+                self._decoder, select.POLLIN | select.POLLOUT | select.POLLPRI
+            )
+        if self._painted.queued or self._result.queued:
+            poll.register(self._encoder, select.POLLIN | select.POLLOUT)
+
+    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
+        """Move everything on that is finished; yield the encoded pictures."""
+        if ready.get(self._decoder, 0) & select.POLLPRI:
+            event = Event()
+            fcntl.ioctl(self._decoder, TAKE_EVENT, event)
+            if event.event == SOURCE_CHANGE:
+                self._size_known()
+        if self._decoder in ready:
+            while (done := self._coded.take()) is not None:
+                self._free.append(done.index)
+            self._feed()
+        if not self._pictures.count:
+            return
+        if self._encoder in ready:
+            while (done := self._painted.take()) is not None:
+                self._pictures.put(done.index)
+        if self._decoder in ready:
+            self._paint()
+        if self._encoder in ready:
+            while (done := self._result.take()) is not None:
+                data = self._result.maps[done.index][: done.used]
+                self._result.put(done.index)
+                self.made += 1
+                yield Coded(done.ms, bool(done.flags & KEYFRAME), data)
+
+    def _paint(self) -> None:
+        while (done := self._pictures.take()) is not None:
+            if done.flags & BROKEN or not done.used:
+                self._pictures.put(done.index)
+                continue
+            self._painter.paint(self._planes[done.index])
+            self._painted.put(
+                done.index,
+                self._picture_size,
+                done.ms,
+                dmabuf=self._dmabufs[done.index],
+                size=self._picture_size,
+            )
+
+    def _size_known(self) -> None:
+        """Set up everything that depends on the size of the pictures."""
+        if self._pictures.count:
+            msg = "the camera changed the size of its pictures"
+            raise ChipError(msg)
+        coded = self._pictures.format()
+        shown = Selection(queue=CAPTURE - 8, target=VISIBLE)
+        fcntl.ioctl(self._decoder, GET_SELECTION, shown)
+        width, height = shown.width or coded.width, shown.height or coded.height
+        line = -(-coded.planes[0].line // LINE_ALIGN) * LINE_ALIGN
+        fmt = self._pictures.set_format(
+            YU12, width=coded.width, height=coded.height, line=line
+        )
+        line, size = fmt.planes[0].line, fmt.planes[0].size
+        self._set_up_encoder(width, height, line)
+        if fmt.height != height or self._picture_size > size:
+            msg = f"the video chip cannot pass on pictures of {width}x{height}"
+            raise ChipError(msg)
+
+        needed = Control(id=MIN_PICTURES)
+        fcntl.ioctl(self._decoder, GET_CONTROL, needed)
+        self._pictures.allocate(needed.value + SPARE_PICTURES)
+        self._painted.allocate(self._pictures.count)
+        self._result.allocate(CODED_BUFFERS)
+        for index, memory in enumerate(self._pictures.maps):
+            self._dmabufs.append(self._pictures.export(index))
+            self._planes.append(_planes(memory, line, height))
+            self._pictures.put(index)
+        for index in range(self._result.count):
+            self._result.put(index)
+        self._pictures.start()
+        self._painted.start()
+        self._result.start()
+        self._size = (width, height)
+        self._painter.load(self._cards, width, height)
+
+    def _set_up_encoder(self, width: int, height: int, line: int) -> None:
+        self._result.set_format(H264, width=width, height=height, size=CODED_SIZE)
+        fmt = self._painted.set_format(YU12, width=width, height=height, line=line)
+        self._picture_size = fmt.planes[0].size
+        if fmt.planes[0].line != line or fmt.width != width or fmt.height != height:
+            msg = f"the video chip does not encode {width}x{height}"
+            raise ChipError(msg)
+        rate = Rate(queue=OUTPUT, numerator=1, denominator=self._fps)
+        fcntl.ioctl(self._encoder, SET_RATE, rate)
+        for control, value in (
+            (BITRATE, self._kbps * 1000),
+            (PROFILE, HIGH),
+            (LEVEL, LEVEL_4),
+            (KEY_PERIOD, 2 * self._fps),
+            (REPEAT_HEADERS, 1),
+        ):
+            fcntl.ioctl(self._encoder, SET_CONTROL, Control(id=control, value=value))
+
+
+def _planes(memory: mmap.mmap, line: int, height: int) -> tuple[Plane, ...]:
+    """Return brightness and the two colours of a picture in the chip's memory."""
+    data = np.frombuffer(memory, np.uint8)
+    luma, chroma = line * height, line // 2 * (height // 2)
+    half = (height // 2, line // 2)
+    return (
+        data[:luma].reshape(height, line),
+        data[luma : luma + chroma].reshape(half),
+        data[luma + chroma : luma + 2 * chroma].reshape(half),
+    )
+
+
+# ---------------------------------------------------------------- program ---
+
+
+def _die_with_parent() -> None:
+    """Have Linux end ffmpeg with this program, however that ends."""
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
+
+
+def _spawn(command: Sequence[str], **pipes: Any) -> subprocess.Popen[bytes]:  # noqa: ANN401
+    return subprocess.Popen(command, preexec_fn=_die_with_parent, **pipes)  # noqa: S603, PLW1509
+
+
+def relay(chip: Chip, camera: IO[bytes], sender: IO[bytes], cards: int) -> None:
+    """Run until the camera's video ends."""
+    reader, writer = FlvReader(), FlvWriter()
+    message = bytearray()
+    camera_fd: int | None = camera.fileno()
+    cards_fd: int | None = cards
+    os.set_blocking(camera.fileno(), False)
+    heard = time.monotonic()
+    while True:
+        poll = select.poll()
+        chip.watch(poll)
+        for fd in (camera_fd, cards_fd):
+            if fd is not None:
+                poll.register(fd, select.POLLIN)
+        ready = dict(poll.poll((DRAIN_S if camera_fd is None else STALL_S) * 1000))
+        now = time.monotonic()
+        if cards_fd in ready and cards_fd is not None:
+            block = os.read(cards_fd, PIPE_SIZE)
+            message += block
+            while (shown := read_cards(message)) is not None:
+                chip.show(shown)
+            if not block:
+                cards_fd = None
+        if camera_fd in ready and camera_fd is not None:
+            block = os.read(camera_fd, PIPE_SIZE)
+            if not block:
+                camera_fd = None
+            for coded in reader.feed(block):
+                if chip.taken == chip.made:
+                    heard = now  # nothing was due until now
+                chip.decode(coded)
+        made = chip.made
+        for coded in chip.work(ready):
+            sender.write(writer.wrap(coded))
+        if chip.made > made:
+            sender.flush()
+            heard = now
+        elif camera_fd is None and now - heard >= DRAIN_S:
+            return
+        elif chip.taken > chip.made and now - heard >= STALL_S:
+            msg = "the video chip does not answer"
+            raise ChipError(msg)
+
+
+def main(argv: Sequence[str]) -> int:
+    """Run the two ffmpegs and the chip between them."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fps", type=int, required=True)
+    parser.add_argument("--kbps", type=int, required=True)
+    options, commands = parser.parse_known_args(argv)
+    middle = commands.index("--", 1)
+    decoder, encoder = find_device(DECODER), find_device(ENCODER)
+    if decoder is None or encoder is None:
+        print("no video chip", file=sys.stderr)  # noqa: T201
+        return 1
+    # ffmpeg takes a second to connect: start it before anything else.
+    camera = _spawn(
+        commands[1:middle], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+    )
+    sender = _spawn(commands[middle + 1 :], stdin=subprocess.PIPE)
+    assert camera.stdout is not None  # noqa: S101
+    assert sender.stdin is not None  # noqa: S101
+    try:
+        chip = Chip(decoder, encoder, fps=options.fps, kbps=options.kbps)
+        relay(chip, camera.stdout, sender.stdin, sys.stdin.fileno())
+        sender.stdin.close()
+        sender.wait()
+    except (ChipError, OSError, ValueError) as err:
+        print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
+        return 1
+    return 0 if chip.made else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
