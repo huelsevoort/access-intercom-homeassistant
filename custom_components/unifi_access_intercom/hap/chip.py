@@ -93,6 +93,8 @@ HOLD_LESS_S: Final = 0.0005
 # a line starts with.
 PACE_S: Final = 5.0
 PACE: Final = "pace "
+# The exit code if the camera's ffmpeg ended without any video.
+NO_CAMERA: Final = 3
 
 
 # ------------------------------------------------------------------ cards ---
@@ -1475,6 +1477,7 @@ class Relay:
         self._clock = Clock() if start else None
         # What the owner of this program wants to know the moment it happens.
         self._news = ["first", "live"]
+        self.camera_came = False
         self._sender = sender.fileno()
         self._reader = FlvReader()
         self._writer = FlvWriter()
@@ -1543,6 +1546,7 @@ class Relay:
     def _video(self) -> int:
         count = os.readinto(self._camera, self._reader.room)
         for coded in self._reader.feed(count):
+            self.camera_came = True
             if self._splice is None:
                 self._decode(coded)
                 continue
@@ -1630,12 +1634,17 @@ def main(argv: Sequence[str]) -> int:
             height=options.height,
             catch_up=bool(options.start),
         )
-        Relay(chip, camera.stdout, sender.stdin, sys.stdin.buffer, options.start).run()
+        relay = Relay(
+            chip, camera.stdout, sender.stdin, sys.stdin.buffer, options.start
+        )
+        relay.run()
         sender.stdin.close()
         sender.wait()
     except (ChipError, OSError, ValueError) as err:
         print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
         return 1
+    if options.start and not relay.camera_came:
+        return NO_CAMERA
     if not chip.made:
         print("no video came out", file=sys.stderr)  # noqa: T201
         return 1

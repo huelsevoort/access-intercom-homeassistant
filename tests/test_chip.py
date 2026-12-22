@@ -440,6 +440,13 @@ def test_a_buffer_that_ends_leaves_the_rest_to_the_camera(
     assert [abs(level - 200) < 4 for level in shown[-13:]] == [False, *[True] * 12]
 
 
+def test_says_so_if_the_camera_never_came(run: Any) -> None:
+    source, target = os.pipe()
+    os.write(target, stored(video()))
+    os.close(target)
+    assert run(b"", b"", "--start", str(source))[0] == chip.NO_CAMERA
+
+
 # ------------------------------------------------------------------- chip ---
 
 

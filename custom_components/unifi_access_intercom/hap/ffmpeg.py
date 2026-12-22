@@ -34,6 +34,10 @@ RTSP_INPUT: Final = (
     "-timeout",
     str(RTSP_TIMEOUT_US),
 )
+# ffmpeg looks at a stream until it has seen a keyframe, but for 5 s at most. This
+# makes it half a second. It then knows the size only from what the camera says
+# about the stream beforehand.
+HASTY_INPUT: Final = ("-analyzeduration", "500000")
 # What a snapshot is made of when it does not come from the stream itself.
 TS_INPUT: Final = ("-f", "mpegts", "-i", "pipe:0")
 JPEG_INPUT: Final = ("-f", "mjpeg", "-i", "pipe:0")
@@ -333,17 +337,21 @@ def chip_command(  # noqa: PLR0913
     look: Look = NEUTRAL,
     height: int = 0,
     start: int | None = None,
+    hasty: bool = True,
 ) -> list[str]:
     """Return the live view with cards and look made on the Pi's video chip.
 
     ``chip.py`` runs two ffmpegs: the first gets video and sound from the
     camera and sends the sound, the second sends the chip's video. The cards
     come on stdin. It makes larger pictures ``height`` lines high. ``start`` is
-    a pipe with what the video buffer has of ``source``.
+    a pipe with what the video buffer has of ``source``; then ffmpeg need not wait
+    for a keyframe, and if it is ``hasty`` it does not.
     """
     quiet = ("-hide_banner", "-loglevel", "error")
     camera = [
-        *(ffmpeg, *quiet, *input_args(source)),
+        *(ffmpeg, *quiet),
+        *(HASTY_INPUT if start is not None and hasty else ()),
+        *input_args(source),
         *("-map", "0:v:0", "-c:v", "copy"),
         # Not only from the next keyframe on: the buffer has the one before.
         *(("-copyinkf:v",) if start is not None else ()),

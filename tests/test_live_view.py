@@ -776,6 +776,43 @@ async def test_a_view_starts_with_the_video_buffer(
 
 
 @pytest.mark.usefixtures("chip_log")
+async def test_a_stream_that_cannot_be_read_in_haste_gets_more_time(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    ended: MagicMock,
+    notes: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chip_log.with_name("chip.py").write_text(ARGS + "sys.exit(3)")
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shared.buffer.feed(bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff"))
+    # The program ends by itself.
+    real = asyncio.create_subprocess_exec
+
+    async def started(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await real(*args, **kwargs)
+        assert process.stdin is not None
+        process.stdin.close()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", started)
+    monkeypatch.setattr(shared, "cards", lambda *_: [])
+    shared.look = lambda: Look(brightness=30)
+    shared.encoder.tones = True
+    assert await view(height=1600).start()
+    # Without haste there is nothing else to try: the camera is not there.
+    await until(lambda: ended.called)
+    hasty, patient = chip_log.read_text().split("]][[")
+    assert "500000" in hasty
+    assert "500000" not in patient
+    assert "--start" in patient
+    assert sum("needs more time" in note for note in notes) == 1
+    assert not shared.hasty
+    assert not shared.encoder.paused
+
+
+@pytest.mark.usefixtures("chip_log")
 async def test_nothing_is_left_behind_if_the_chip_cannot_start(
     view: Open, shared: LiveShared, monkeypatch: pytest.MonkeyPatch
 ) -> None:

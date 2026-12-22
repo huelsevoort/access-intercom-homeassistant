@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import IO, Any, Final, NamedTuple
 
 from .bandwidth import Bandwidth
-from .chip import KEYFRAME_MESSAGE, bitrate_message
+from .chip import KEYFRAME_MESSAGE, NO_CAMERA, bitrate_message
 from .encoder_slot import EARLY_FAILURE_S, EncoderSlot, Making
 from .ffmpeg import (
     CHIP_FIRST_KBPS,
@@ -93,6 +93,8 @@ class LiveShared:
     encoder: EncoderSlot = field(default_factory=lambda: EncoderSlot(lambda: False))
     # The last seconds of the high channel, while recording is on.
     buffer: TsPrebuffer | None = None
+    # Whether ffmpeg can read the camera's stream without waiting for a keyframe.
+    hasty: bool = True
     gain_db: Callable[[], float] = lambda: 12.0
     cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
         lambda _view, _time, _facts: ()
@@ -357,6 +359,7 @@ class LiveView:
             look=look,
             height=smaller,
             start=pipe[0] if pipe else None,
+            hasty=shared.hasty,
         )
         return Launch(command, layer, pipe)
 
@@ -457,6 +460,7 @@ class LiveView:
         """End the view when ffmpeg ends by itself, and say why it did.
 
         An encoded video that fails right away is replaced by the copied one.
+        If the camera's stream could not be read in haste, it gets more time.
         """
         started = self._loop.time()
         assert process.stderr is not None  # noqa: S101 - PIPE above
@@ -467,20 +471,31 @@ class LiveView:
         self._shared.counters.failed += 1
         _LOGGER.warning("Live view ffmpeg ended (%s): %s", code, reason or "no reason")
         self._shared.note(f"Live view ffmpeg ended ({code}): {reason}")
-        early = self._loop.time() - started < EARLY_FAILURE_S
-        if (
-            self._making is not Making.COPY
-            and self._restarts < MAX_RESTARTS
-            # The chip's program tells its own failures from the camera's.
-            and (code != 0 if self._making is Making.CHIP else early)
+        if self._restarts < MAX_RESTARTS and self._try_otherwise(
+            code, early=self._loop.time() - started < EARLY_FAILURE_S
         ):
-            self._shared.encoder.failed(self)
-            self._shared.note("Encoding failed, going on with the normal picture")
-            self._copy_instead()
             self._restarts += 1
             if await self._start_ffmpeg():
                 return
         await self._end()
+
+    def _try_otherwise(self, code: int, *, early: bool) -> bool:
+        """Say whether another way may work after a failure, and choose it."""
+        shared = self._shared
+        if self._making is Making.COPY:
+            return False
+        if self._making is Making.CHIP:
+            if code == NO_CAMERA and shared.hasty:
+                shared.hasty = False
+                shared.note("The camera's stream needs more time, trying again")
+                return True
+            # The chip's program tells its own failures from the camera's.
+            early = code not in (0, NO_CAMERA)
+        if early:
+            shared.encoder.failed(self)
+            shared.note("Encoding failed, going on with the normal picture")
+            self._copy_instead()
+        return early
 
     def _take_pace(self, report: str) -> None:
         """Keep a report of ``chip.py``."""
