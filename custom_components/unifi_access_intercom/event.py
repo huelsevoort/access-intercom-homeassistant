@@ -8,9 +8,10 @@ from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from unifi_access_intercom import AccessLogEntry, AccessMethod
+from unifi_access_intercom import AccessLogEntry, AccessMethod, Topology
 
 from .call_targets import call_targets_signal
+from .const import CONF_MOTION_DETECTION
 from .coordinator import (
     UnifiAccessIntercomConfigEntry,
     access_signal,
@@ -19,11 +20,19 @@ from .entity import (
     UnifiAccessIntercomEntity,
     access_chain_doors,
     async_add_tracked_entities,
+    site_intercom,
 )
+from .hap.zones import Alert, Mode
+from .homekit import alert_signal
+from .motion_zones import entry_motion_setup
 from .rings import EVENT_TYPES, RingEvent, ring_signal
 
 PARALLEL_UPDATES = 0
 
+MOTION: Final = "motion"
+ZONE_MOTION: Final = "zone_motion"
+TRESPASS: Final = "trespass"
+MOTION_EVENT_TYPES: Final = [MOTION, ZONE_MOTION, TRESPASS]
 ACCESS_EVENT_TYPES: Final = [m.value for m in AccessMethod]
 
 
@@ -42,6 +51,15 @@ async def async_setup_entry(
             *(DoorAccess(coordinator, door) for door in access_chain_doors(topology)),
         ],
     )
+    if entry.options.get(CONF_MOTION_DETECTION) and (
+        entry_motion_setup(entry).fires_events
+    ):
+
+        def build_motion(_: Topology) -> list[UnifiAccessIntercomEntity]:
+            intercom = site_intercom(coordinator)
+            return [MotionEvents(coordinator, intercom.id)] if intercom else []
+
+        async_add_tracked_entities(entry, async_add_entities, build_motion)
     added: set[str] = set()
 
     @callback
@@ -98,6 +116,39 @@ class CallTargetDoorbell(Doorbell):
     """Rings of one Call target; named after it."""
 
     _attr_name = None
+
+
+class MotionEvents(UnifiAccessIntercomEntity, EventEntity):
+    """Fires when motion begins, if the owner wants events (options).
+
+    ``motion`` is motion anywhere it counts, ``zone_motion`` and ``trespass``
+    name their zone.
+    """
+
+    _attr_device_class = EventDeviceClass.MOTION
+    _attr_event_types = MOTION_EVENT_TYPES
+    _attr_translation_key = "motion"
+    key = "motion_event"
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                alert_signal(self.coordinator.config_entry),
+                self._async_alert,
+            )
+        )
+
+    @callback
+    def _async_alert(self, alert: Alert) -> None:
+        if (zone := alert.zone) is None:
+            self._trigger_event(MOTION)
+        else:
+            kind = TRESPASS if zone.mode is Mode.TRESPASS else ZONE_MOTION
+            self._trigger_event(kind, {"zone": zone.name})
+        self.async_write_ha_state()
 
 
 class DoorAccess(UnifiAccessIntercomEntity, EventEntity):

@@ -73,6 +73,7 @@ from .discovery import (
     async_identify,
     async_scan,
 )
+from .motion_zones import ZONES_PAGE
 from .overlay import OVERLAY_PAGE
 from .pages import PageSession, async_close_session, async_open_session
 from .protect import ProtectAuthError, ProtectError
@@ -611,7 +612,7 @@ class OptionsFlow(BaseOptionsFlow):
         if not self.config_entry.data.get(CONF_RTSPS_URL):
             return await self.async_step_settings()
         return self.async_show_menu(
-            step_id="init", menu_options=["settings", "crop", "overlay"]
+            step_id="init", menu_options=["settings", "zones", "crop", "overlay"]
         )
 
     async def async_step_crop(
@@ -654,6 +655,24 @@ class OptionsFlow(BaseOptionsFlow):
     ) -> ConfigFlowResult:
         """Wait for the page with the info cards."""
         return self._wait_for_page("overlay_page")
+
+    async def async_step_zones(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Open the page where the zones of the motion detection are drawn."""
+        if self.config_entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
+        # Zones without motion detection would do nothing.
+        self._open_page(ZONES_PAGE, {CONF_MOTION_DETECTION: True})
+        return await self.async_step_zones_page()
+
+    async def async_step_zones_page(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        """Wait for the page with the zones."""
+        return self._wait_for_page("zones_page")
 
     def _open_page(self, page: str, options: dict[str, Any]) -> None:
         """Let a page work; what the dialog asked is saved with its choice."""

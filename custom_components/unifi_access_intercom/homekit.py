@@ -70,6 +70,8 @@ from .hap.prebuffer import TsPrebuffer
 from .hap.pull import Pull
 from .hap.recorder import KEEP_S
 from .hap.server import DoorbellServer
+from .hap.zones import Alert
+from .motion_zones import entry_motion_setup
 from .overlay import InfoCards
 from .protect_camera import ProtectCamera
 from .rings import RingEvent, RingEventType, ring_signal
@@ -91,12 +93,19 @@ EMPTY_AFTER_S: Final = 45.0
 # A doorbell whose port is taken is started again, with growing pauses.
 RETRY_MIN_S: Final = 30.0
 RETRY_MAX_S: Final = 1800.0
+# Motion rings no more often than this.
+MOTION_RING_S: Final = 60.0
 _FIRMWARE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 
 def motion_signal(entry: UnifiAccessIntercomConfigEntry) -> str:
     """Dispatcher signal sent when the own motion detection changes."""
     return f"{DOMAIN}_{entry.entry_id}_motion"
+
+
+def alert_signal(entry: UnifiAccessIntercomConfigEntry) -> str:
+    """Dispatcher signal sent when motion begins that shall fire an event."""
+    return f"{DOMAIN}_{entry.entry_id}_motion_alert"
 
 
 def controller_signal(entry: UnifiAccessIntercomConfigEntry) -> str:
@@ -208,6 +217,7 @@ class HomeKitDoorbells:
         # Every still picture; there as soon as the owner gave a stream URL.
         self.pictures: CameraPicture | None = None
         self.motion: MotionDetector | None = None
+        self._motion_rang: float | None = None
         self.night: NightView | None = None
         self.day_detail: DayDetail | None = None
         self.info_cards = InfoCards(hass, entry)
@@ -305,6 +315,8 @@ class HomeKitDoorbells:
                         CONF_MOTION_SENSITIVITY, DEFAULT_MOTION_SENSITIVITY
                     )
                 ),
+                setup=entry_motion_setup(self.entry),
+                on_alert=self._handle_alert,
                 note=self._note,
                 on_outage=partial(self._handle_outage, "motion"),
             )
@@ -608,6 +620,27 @@ class HomeKitDoorbells:
         async_dispatcher_send(self.hass, motion_signal(self.entry), motion)
         if not motion:
             self._look_afterwards(0)
+
+    @callback
+    def _handle_alert(self, alert: Alert) -> None:
+        """Motion began: fire an event and ring, where the owner wants it.
+
+        A visitor's Ring is something else: only the HomeKit doorbells ring,
+        all of them, and no doorbell event is fired.
+        """
+        if alert.event:
+            async_dispatcher_send(self.hass, alert_signal(self.entry), alert)
+        now = self.hass.loop.time()
+        if not alert.ring or (
+            self._motion_rang is not None and now - self._motion_rang < MOTION_RING_S
+        ):
+            return
+        self._motion_rang = now
+        self._note("Motion rings the HomeKit doorbells")
+        if self.pictures is not None:
+            self.pictures.ring()
+        for doorbell in self.doorbells.values():
+            doorbell.server.accessory.ring()
 
     @callback
     def _look_afterwards(self, delay: float) -> None:

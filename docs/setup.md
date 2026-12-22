@@ -96,18 +96,36 @@ Some details about the address:
 
 ## Options
 
-On the page of the integration, select the gear (**Configure**). If you have added the camera, you first choose between **Microphone, motion and night picture**, **Preview crop** and **Info cards in the picture**.
+On the page of the integration, select the gear (**Configure**). If you have added the camera, you first choose between **Microphone, motion and night picture**, **Motion zones and events**, **Preview crop** and **Info cards in the picture**.
 
 | Option | Default | What it does |
 | --- | --- | --- |
 | Microphone gain | 12 dB | Makes the Intercom louder in Apple Home, live and in recordings (0 to 24 dB) |
 | Motion detection | Off | Looks for motion in the camera picture. Adds a motion sensor to Home Assistant and lets HomeKit doorbells record without a Ring. Takes some processor time, least with a UniFi OS API key, because it can then use the small Low channel. |
 | Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller things in the picture. At 50, a person at the other end of a yard is large enough. |
+| Motion zones and events | Whole picture, no events | Where motion counts and what it sets off, see [Motion zones and events](#motion-zones-and-events). Saving there turns motion detection on. |
 | Night picture | Off | Makes the picture in Apple Home brighter in the dark. Takes a lot of processor time, see [Night picture](homekit.md#night-picture). |
 | Preview crop | Whole picture | The part of the picture that previews and snapshots show, see [Preview crop](homekit.md#preview-crop) |
 | Info cards | None | Time, camera name, video data and the progress of the night picture in the pictures of Apple Home, see [Info cards](homekit.md#info-cards) |
 
 Motion detection and the preview crop also work without Apple Home. Saving an option restarts the integration.
+
+### Motion zones and events
+
+Motion always switches the motion sensor and starts recordings in Apple Home. On a page with the current camera picture you draw up to 12 zones and choose what else happens:
+
+| Zone | What it does |
+| --- | --- |
+| Include | As soon as there is one, only motion in include and trespass zones counts |
+| Exclude | Motion in it is ignored, also where another zone lies on top. Good for a street or a tree. |
+| Trespass | Reports when somebody steps in. The feet count, so draw it on the ground. |
+
+For each include and trespass zone, and for all motion that counts, you can turn on two actions:
+
+- **Fire an event in Home Assistant** adds a **Motion** event to the Intercom. Its type is `motion`, `zone_motion` or `trespass`, and the attribute `zone` names the zone. An [example](automations.md#somebody-steps-into-a-zone) shows how to use it.
+- **Ring the HomeKit doorbells** lets all of them ring, at most once a minute. The doorbell entities in Home Assistant and the Call targets stay silent, because nobody pressed the button.
+
+An action happens when motion begins. It can happen again once nothing has moved there for 20 seconds.
 
 ## HomeKit doorbell
 

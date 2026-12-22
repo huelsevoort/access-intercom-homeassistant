@@ -8,6 +8,9 @@
     "event": {
       "access": {
         "default": "mdi:door-open"
+      },
+      "motion": {
+        "default": "mdi:motion-sensor"
       }
     },
     "select": {

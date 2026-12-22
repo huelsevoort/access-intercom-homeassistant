@@ -11,6 +11,7 @@ Replace the entity names with your own, which you find on the device pages under
 | `event.front_door_doorbell` | Doorbell of the Intercom, fires for every Ring |
 | `event.flat_2` | Doorbell of the Call target "Flat 2" |
 | `event.front_door_access` | Access event of the Door |
+| `event.front_door_motion` | Motion event of the Intercom |
 | `image.front_door_front_door_thumbnail` | Latest picture taken at the Door |
 | `lock.front_door` | Lock of the Door |
 | `select.front_door_lock_rule` | Lock rule of the Door |
@@ -167,6 +168,28 @@ actions:
       name: Front door
       message: "opened by {{ trigger.to_state.attributes.event_type }}"
       entity_id: lock.front_door
+```
+
+## Somebody steps into a zone
+
+Turns on a light when somebody steps into the zone "Stairs". Draw the zone and turn on its event in the options first, see [Motion zones and events](setup.md#motion-zones-and-events).
+
+```yaml
+alias: Light on the stairs
+triggers:
+  - trigger: event.received
+    target:
+      entity_id: event.front_door_motion
+    options:
+      event_type:
+        - trespass
+conditions:
+  - condition: template
+    value_template: "{{ trigger.to_state.attributes.zone == 'Stairs' }}"
+actions:
+  - action: light.turn_on
+    target:
+      entity_id: light.stairs
 ```
 
 ## Why `doorbell.rang` and not a state trigger
