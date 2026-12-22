@@ -18,7 +18,6 @@ from .conftest import DOOR_ID, StreamList
 
 
 def log_frame(
-    log_id: str,
     provider: str,
     actor_type: str,
     *,
@@ -27,7 +26,10 @@ def log_frame(
     result: str = "ACCESS",
 ) -> AccessEvent:
     data: dict[str, Any] = {
-        "_id": log_id,
+        # The controller leaves both empty in these frames.
+        "_id": "",
+        "@timestamp": "",
+        "tag": "access",
         "_source": {
             "event": {
                 "type": "access.door.unlock",
@@ -68,27 +70,25 @@ async def test_access_events(
     assert (await _state(hass, entity_registry)).state == STATE_UNKNOWN
     (stream,) = mock_stream
 
-    stream.push(log_frame("l1", "PIN_CODE", "visitor"))
+    stream.push(log_frame("PIN_CODE", "visitor"))
     await hass.async_block_till_done()
     state = await _state(hass, entity_registry)
     assert state.attributes["event_type"] == "pin"
     assert state.attributes["result"] == "granted"
     assert state.attributes["actor_type"] == "visitor"
     assert state.attributes["capture_id"] == "capture-1"
-    assert state.attributes["log_id"] == "l1"
     # No resident names anywhere in the state.
     assert "Resident One" not in json.dumps(dict(state.attributes))
 
-    stream.push(log_frame("l2", "REMOTE_THROUGH_UAH", "intercom"))
+    stream.push(log_frame("REMOTE_THROUGH_UAH", "intercom"))
     await hass.async_block_till_done()
     assert (await _state(hass, entity_registry)).attributes["event_type"] == "viewer"
 
     # Other Doors, missed Rings and non-access logs fire nothing here.
     before = (await _state(hass, entity_registry)).state
-    stream.push(log_frame("l3", "PIN_CODE", "visitor", door="other-door"))
+    stream.push(log_frame("PIN_CODE", "visitor", door="other-door"))
     stream.push(
         log_frame(
-            "l4",
             "",
             "device",
             message="Call Missed",
