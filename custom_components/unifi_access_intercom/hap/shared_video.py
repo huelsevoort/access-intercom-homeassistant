@@ -1,9 +1,10 @@
 """A video made on the Pi's chip, for every live view that shows it.
 
-Drawing cards into a video and giving it a look means to decode and encode it.
-That is done once for each of the camera's channels, however many devices watch
-it: the program that does it (``chip.py``) sends the finished video to each. The
-first live view starts it, the last one ends it.
+Drawing cards into a video and giving it a look means to decode and encode it,
+and the night picture has to be filtered as well. That is done once for each of
+the camera's channels, however many devices watch it: the program that does it
+(``chip.py``) sends the finished video to each. The first live view starts it,
+the last one ends it.
 
 What all of them see is the same, so the bitrate is what the weakest connection
 carries, and the cards speak of everyone.
@@ -35,9 +36,13 @@ from .ffmpeg import (
     CHIP_FIRST_KBPS,
     CHIP_FPS,
     HEIGHTS,
+    NIGHT_FPS,
+    NIGHT_HIGH_HEIGHT,
+    NIGHT_MIN_KBPS,
     Sources,
     chip_command,
     chip_kbps,
+    night_command,
     read_errors,
     stop_process,
 )
@@ -99,8 +104,9 @@ class LiveShared:
     note: Callable[[str], None] = lambda _text: None
     ffmpeg: str = "ffmpeg"
     counters: LiveCounters = field(default_factory=LiveCounters)
-    # What the chip makes now, by the channel it is made of.
-    videos: dict[str, SharedVideo] = field(default_factory=dict)
+    # What the chip makes now, by the channel it is made of and whether it is
+    # the night picture.
+    videos: dict[tuple[str, bool], SharedVideo] = field(default_factory=dict)
 
     def channel(self, source: str) -> str:
         """Return the name of a channel."""
@@ -152,10 +158,11 @@ class Watcher(Protocol):
 class SharedVideo:
     """One of the camera's channels with cards and look."""
 
-    def __init__(self, shared: LiveShared, source: str) -> None:
-        """Do nothing until somebody joins."""
+    def __init__(self, shared: LiveShared, source: str, *, night: bool = False) -> None:
+        """Do nothing until somebody joins. ``night`` is the night picture."""
         self._shared = shared
         self.source = source
+        self._night = night
         self._loop = asyncio.get_running_loop()
         self._watchers: dict[int, tuple[Watcher, bytes]] = {}
         self._numbers = itertools.count(1)
@@ -183,12 +190,15 @@ class SharedVideo:
     @property
     def height(self) -> int:
         """How high the pictures are."""
-        return HEIGHTS[self._shared.sources().rank(self.source)]
+        sources = self._shared.sources()
+        if self._night and self.source == sources.high:
+            return NIGHT_HIGH_HEIGHT
+        return HEIGHTS[sources.rank(self.source)]
 
     @property
     def full_kbps(self) -> int:
-        """What such pictures are worth."""
-        return chip_kbps(self.height)
+        """What such pictures are worth. In the dark there is always grain."""
+        return max(chip_kbps(self.height), NIGHT_MIN_KBPS if self._night else 0)
 
     @property
     def viewers(self) -> int:
@@ -238,21 +248,37 @@ class SharedVideo:
         """Start the program; False if there is nothing for it to do."""
         try:
             shared = self._shared
-            look = shared.look() if shared.encoder.tones else NEUTRAL
+            tones = shared.encoder.tones or self._night
+            look = shared.look() if tones else NEUTRAL
             size = self.height * 3 // 4, self.height  # all are portrait 3:4
             layer = await shared.draw(lambda: self.facts(size), size, ChipLayer)
-            if layer is None and look.tone_for_chip() is None:
+            if not (self._night or layer or look.tone_for_chip()):
                 self._discard()
                 return False
             self.cards = layer is not None
             self.kbps = self._carried()
-            await self._run(look, layer)
+            if self._night:
+                await self._run(self._night_command(look), layer)
+            else:
+                await self._run_from_buffer(look, layer)
         except BaseException:
             self._discard()
             raise
         return True
 
-    async def _run(self, look: Look, layer: LiveLayer | None) -> None:
+    def _night_command(self, look: Look) -> list[str]:
+        shared = self._shared
+        return night_command(
+            self.source,
+            height=self.height,
+            kbps=self.kbps,
+            gain_db=shared.gain_db(),
+            ffmpeg=shared.ffmpeg,
+            look=look,
+            hasty=shared.hasty,
+        )
+
+    async def _run_from_buffer(self, look: Look, layer: LiveLayer | None) -> None:
         """Start with what the video buffer has, if it runs.
 
         It has the high channel. For a smaller one the chip makes that smaller.
@@ -280,13 +306,7 @@ class SharedVideo:
             hasty=shared.hasty,
         )
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                pass_fds=() if reader is None else (reader,),
-            )
+            await self._run(command, layer, () if reader is None else (reader,))
         except BaseException:
             if writer is not None:
                 writer.close()
@@ -294,11 +314,21 @@ class SharedVideo:
         finally:
             if reader is not None:
                 os.close(reader)
-        self._process = process
-        for _, message in self._watchers.values():
-            self._write(message)
         if writer is not None and shared.buffer is not None:
             self._spawn(shared.buffer.pour(writer))
+
+    async def _run(
+        self, command: list[str], layer: LiveLayer | None, files: tuple[int, ...] = ()
+    ) -> None:
+        self._process = process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            pass_fds=files,
+        )
+        for _, message in self._watchers.values():
+            self._write(message)
         if layer is not None and process.stdin is not None:
             self._spawn(layer.async_feed(process.stdin))
         self._spawn(self._watch(process))
@@ -356,8 +386,9 @@ class SharedVideo:
     def _discard(self) -> None:
         """Let the next live view start a new one."""
         self.closing = True
-        if self._shared.videos.get(self.source) is self:
-            del self._shared.videos[self.source]
+        key = self.source, self._night
+        if self._shared.videos.get(key) is self:
+            del self._shared.videos[key]
         self._shared.encoder.release(self)
         self.closed.set()
 
@@ -405,15 +436,17 @@ class SharedVideo:
         watching = [watcher.watching() for watcher, _ in self._watchers.values()]
         lost = [each.lost for each in watching if each.lost is not None]
         one = watching[0] if len(watching) == 1 else None
+        fps = NIGHT_FPS if self._night else CHIP_FPS
         return VideoFacts(
-            CHIP_FPS if self.fps is None else round(self.fps),
+            fps if self.fps is None else round(self.fps),
             size,
             kbps=self.kbps,
             channel=self._shared.channel(self.source),
             asked=one.asked if one else None,
             connection=one.connection if one else None,
             quality=one.quality if one else None,
-            missing=self.missed,
+            # The night's filters fill gaps, so nobody knows of any.
+            missing=None if self._night else self.missed,
             # They all see the same pictures, but each loses its own packets.
             lost=max(lost) if lost else None,
             viewers=max(1, len(watching)),

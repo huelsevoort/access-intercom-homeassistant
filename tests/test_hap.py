@@ -1016,6 +1016,7 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
     night = EncoderSlot(lambda: dark)
     await night.probe()
     assert not night.chip
+    assert not night.chip_night  # it does not even encode for ffmpeg
     both = EncoderSlot(lambda: dark, always=True)
     monkeypatch.setattr(video_chip, "toners", lambda: [("in", "out")] * 5)
     await both.probe()
@@ -1046,6 +1047,31 @@ async def test_the_chip_is_tried_only_for_cards_by_day(
     assert not both.chip
     dark = False
     assert both.claim("a") is Making.CARDS
+
+
+@pytest.mark.usefixtures("fake_ffmpeg")
+async def test_the_chip_makes_room_for_the_night_picture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = tmp_path / "chip.py"
+    monkeypatch.setattr(ffmpeg, "CHIP_PROGRAM", program)
+    monkeypatch.setenv("FAKE_FFMPEG_V4L2", "1")
+    program.write_text("import sys; raise SystemExit('--raw' not in sys.argv)")
+    dark = True
+    slot = EncoderSlot(lambda: dark, always=True)
+    await slot.probe()
+    assert (slot.chip_night, slot.chip) == (True, False)
+    assert [slot.claim(name) for name in "abc"] == ["chip_night"] * 2 + ["copy"]
+    slot.release("a")
+    # What the processor does all by itself has to be alone.
+    dark = False
+    assert slot.claim("c") is Making.COPY
+    # At dusk both are open.
+    slot.chip = True
+    assert slot.claim("c") is Making.CHIP
+    slot.failed("c")
+    slot.release("b")
+    assert not slot.active
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")

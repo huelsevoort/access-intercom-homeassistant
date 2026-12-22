@@ -192,6 +192,40 @@ def test_failures_end_the_program(
     assert reason in capfd.readouterr().err
 
 
+@pytest.mark.parametrize("width", [96, 64])
+def test_finished_pictures_only_get_cards(
+    run: Any, kernel: FakeKernel, width: int
+) -> None:
+    """The night picture: ffmpeg filters it, so nothing has to be decoded."""
+    height = 128
+    grey = bytes([90]) * (width * height) + bytes([128]) * (width * height // 2)
+    message = chip.cards_message([bitmap(at=(0, 64))])
+    code, out = run(grey * FRAMES, message, "--raw", f"{width}x{height}")
+    assert code == 0
+    pictures = frames(out)
+    # Nobody says when they were taken, only that they are 30 a second.
+    assert [ms for ms, _ in pictures] == [i * 1000 // 30 for i in range(FRAMES)]
+    last = pictures[-1][1]
+    assert last.shape == (height * 3 // 2, width)
+    assert abs(int(last[20, width - 1]) - 90) < 4
+    assert abs(int(last[80, 20]) - 16) < 4
+    assert not kernel.decoder.controls
+
+
+def test_a_finished_picture_is_left_out_if_the_encoder_does_not_keep_up(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(kernel.encoder, "work", lambda: None)
+    size = chip.Shape(96, 128, 128)
+    unit = chip.Finished("/dev/encoder", fps=15, kbps=1000, size=size)
+    reader = chip.RawReader(96, 128, 15)
+    for _ in range(chip.TONED_BUFFERS + 2):
+        for coded in reader.feed(len(reader.room)):
+            unit.decode(coded)
+    assert unit.busy
+    assert unit.left_out == 2
+
+
 def tone(**values: int) -> str:
     text = Look(**values).tone_for_chip()
     assert text
@@ -263,7 +297,7 @@ def test_without_a_picture_processor(
 
 
 def test_no_video_is_a_failure(run: Any, capfd: pytest.CaptureFixture[str]) -> None:
-    assert run(b"")[0] == 1
+    assert run(b"")[0] == chip.NO_CAMERA
     assert "no video came" in capfd.readouterr().err
 
 

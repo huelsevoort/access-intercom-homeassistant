@@ -38,6 +38,9 @@ RTSP_INPUT: Final = (
 # makes it half a second. It then knows the size only from what the camera says
 # about the stream beforehand.
 HASTY_INPUT: Final = ("-analyzeduration", "500000")
+# On four cores ffmpeg decodes several pictures side by side, so each of them comes
+# out four later. At 15 a second that is a quarter of a second.
+ONE_BY_ONE: Final = ("-thread_type", "slice")
 # What a snapshot is made of when it does not come from the stream itself.
 TS_INPUT: Final = ("-f", "mpegts", "-i", "pipe:0")
 JPEG_INPUT: Final = ("-f", "mjpeg", "-i", "pipe:0")
@@ -195,6 +198,8 @@ _LAUNCH: Final = (
 # keyframe that was read for probing.
 QUIET: Final = ("-hide_banner", "-loglevel", "error")
 CHIP_OUTPUT: Final = ("-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1")
+# Finished pictures, for the night picture: the chip has no such filters.
+NIGHT_OUTPUT: Final = ("-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
 CHIP_INPUT: Final = (
     *("-probesize", "32", "-analyzeduration", "0"),
     *("-f", "flv", "-i", "pipe:0"),
@@ -395,25 +400,58 @@ def chip_command(  # noqa: PLR0913
     ``chip.py`` runs an ffmpeg that gets video and sound from the camera. The
     cards come on stdin, and so does who watches (``chip_viewer``). It makes
     larger pictures ``height`` lines high. ``start`` is a pipe with what the
-    video buffer has of ``source``; then ffmpeg need not wait for a keyframe, and
-    if it is ``hasty`` it does not.
+    video buffer has of ``source``. If it is ``hasty``, ffmpeg does not look at
+    the stream until a keyframe comes.
     """
     camera = [
         *(ffmpeg, *QUIET),
-        *(HASTY_INPUT if start is not None and hasty else ()),
+        *(HASTY_INPUT if hasty else ()),
         *input_args(source),
         *("-map", "0:v:0", "-c:v", "copy"),
         # Not only from the next keyframe on: the buffer has the one before.
         *(("-copyinkf:v",) if start is not None else ()),
         *CHIP_OUTPUT,
-        # Silence where some is missing, or later sound would come too early.
-        *("-map", "0:a:0", "-af", f"{audio_filter(gain_db)},aresample=async=1"),
-        *(*SOUND_FORMAT, "-flush_packets", "1", SOUND),
+        *_chip_sound(gain_db),
     ]
     more = ["--height", str(height)] if height else []
     if start is not None:
         more += ["--start", str(start)]
     return _chip(camera, kbps, look, more)
+
+
+def night_command(  # noqa: PLR0913
+    source: str,
+    *,
+    height: int,
+    kbps: int,
+    gain_db: float,
+    ffmpeg: str = "ffmpeg",
+    look: Look = NEUTRAL,
+    hasty: bool = True,
+) -> list[str]:
+    """Return a night picture that ``chip.py`` encodes, with cards on it.
+
+    The rest is as in ``chip_command``, but ffmpeg makes the picture, with the
+    owner's look, and hands it over finished.
+    """
+    size = height * 3 // 4, height  # all channels are portrait 3:4
+    filters = f"fps={NIGHT_FPS},scale={size[0]}:{size[1]},{night_look(look, live=True)}"
+    camera = [
+        *(ffmpeg, *QUIET, *(HASTY_INPUT if hasty else ()), *ONE_BY_ONE),
+        *input_args(source),
+        *("-map", "0:v:0", "-vf", filters),
+        *(*NIGHT_OUTPUT, *_chip_sound(gain_db)),
+    ]
+    return _night(camera, size, kbps)
+
+
+def _chip_sound(gain_db: float) -> list[str]:
+    """Return the sound for ``chip.py``."""
+    return [
+        # Silence where some is missing, or later sound would come too early.
+        *("-map", "0:a:0", "-af", f"{audio_filter(gain_db)},aresample=async=1"),
+        *(*SOUND_FORMAT, "-flush_packets", "1", SOUND),
+    ]
 
 
 def chip_viewer(
@@ -452,20 +490,39 @@ def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str
     return _chip(camera, CHIP_KBPS, look)
 
 
+def night_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
+    """Return a run of the chip on finished pictures of the night's size."""
+    size = NIGHT_WIDTH, NIGHT_HEIGHT
+    camera = [
+        *(ffmpeg, *QUIET, "-f", "lavfi", "-i"),
+        f"testsrc2=size={size[0]}x{size[1]}:rate={NIGHT_FPS}",
+        *("-frames:v", "10", *NIGHT_OUTPUT),
+    ]
+    return _night(camera, size, NIGHT_MAX_KBPS)
+
+
 def _chip(
     camera: list[str],
     kbps: int,
     look: Look,
     more: Sequence[str] = (),
 ) -> list[str]:
-    tone = look.tone_for_chip()
+    if tone := look.tone_for_chip():
+        more = [*more, "--tone", tone]
+    return _launched("--fps", str(CHIP_FPS), "--kbps", str(kbps), *more, "--", *camera)
+
+
+def _night(camera: list[str], size: tuple[int, int], kbps: int) -> list[str]:
+    raw = "x".join(map(str, size))
+    return _launched(
+        *("--fps", str(NIGHT_FPS), "--kbps", str(kbps), "--raw", raw, "--", *camera)
+    )
+
+
+def _launched(*args: str) -> list[str]:
+    """Return a run of ``chip.py``."""
     # Isolated: neither the environment nor files next to it are imported.
-    return [
-        *(sys.executable, "-I", "-c", _LAUNCH, str(CHIP_PROGRAM)),
-        *("--fps", str(CHIP_FPS), "--kbps", str(kbps), *more),
-        *(("--tone", tone) if tone else ()),
-        *("--", *camera),
-    ]
+    return [sys.executable, "-I", "-c", _LAUNCH, str(CHIP_PROGRAM), *args]
 
 
 def _srtp(config: dict[str, object], kind: str, restarts: int, size: int) -> list[str]:

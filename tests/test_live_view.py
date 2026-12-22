@@ -1068,3 +1068,64 @@ def joined(who):
     assert not shared.encoder.paused
     video._report('{"gone": 9, "why": "it left before"}')
     assert shared.counters.failed == 3
+
+
+async def test_devices_share_the_night_picture(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
+) -> None:
+    dark = False
+    slot = shared.encoder = EncoderSlot(lambda: dark, always=True)
+    slot.chip = slot.chip_night = True
+    shared.look = lambda: Look(denoise=50)
+
+    async def args(**config: Any) -> tuple[LiveView, list[str]]:
+        chip_log.unlink(missing_ok=True)
+        shown = view(**config)
+        assert await shown.start()
+        await until(lambda: chip_log.exists() and chip_log.read_text())
+        return shown, json.loads(chip_log.read_text())[0]
+
+    by_day, used = await args(height=720)
+    assert "--raw" not in used
+    # Who watches since before dusk still sees the day's picture, nobody else.
+    dark = True
+    first, used = await args(height=360)
+    assert used[:6] == ["--fps", "15", "--kbps", "2000", "--raw", "960x1280"]
+    assert MEDIUM in used
+    assert "fps=15,scale=960:1280," in (filters := used[used.index("-vf") + 1])
+    assert "hqdn3d=12:0:12:0" in filters
+    assert "--tone" not in used
+    assert "(info cards) (night picture) (video chip)" in notes[-1]
+    second = view(height=1600)
+    assert await second.start()
+    assert "(night picture) (video chip) (2 viewers)" in notes[-1]
+    for shown in (first, second):
+        facts = shown.facts()
+        assert (facts["video"], facts["channel"]) == ("chip_night", "medium")
+        assert (facts["viewers"], facts["pictures_missed"]) == (2, None)
+    for each in (by_day, first, second):
+        await each.stop()
+
+    # From High the processor can only make a smaller one.
+    shared.sources = lambda: Sources(HIGH, None, LOW)
+    _, used = await args(height=1600)
+    assert "768x1024" in used
+    # And a small one is worth more than by day: there is always grain.
+    watch, used = await args(**WATCH)
+    assert "360x480" in used
+    assert LOW in used
+    assert watch.facts()["kbps"] == 1500
+
+
+async def test_the_night_picture_needs_no_cards(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
+) -> None:
+    chip_log.with_name("chip.py").write_text(ARGS)
+    shared.encoder = EncoderSlot(lambda: True)
+    shared.encoder.chip_night = True
+    shared.cards = lambda _view, _at, _facts: []
+    shown = view()
+    assert await shown.start()
+    assert "(night picture) (video chip)" in notes[-1]
+    assert "(info cards)" not in notes[-1]
+    assert shared.encoder.active

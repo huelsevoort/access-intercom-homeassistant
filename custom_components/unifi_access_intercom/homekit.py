@@ -810,6 +810,7 @@ class HomeKitDoorbells:
                     # Tried only if cards by day or a look need it.
                     "video_chip": self.encoder.chip,
                     "video_chip_look": self.encoder.tones,
+                    "video_chip_night": self.encoder.chip_night,
                     "views": self.encoder.views,
                     "failures": self.encoder.failures,
                     "day_detail": self._scene_state(),

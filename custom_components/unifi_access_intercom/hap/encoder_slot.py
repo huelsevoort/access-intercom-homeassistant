@@ -1,16 +1,17 @@
 """What is encoded here: videos for the night picture or for info cards.
 
 The Intercom offers no exposure or night mode, so in the dark the picture is
-filtered here. That costs more than a CPU core of a Pi 4, so only one live
-view at a time gets it, and only while the chip makes none of the videos below;
-recordings and further views stay copied. Snapshots are filtered too: they are
-small and rare.
+filtered here. That costs more than a CPU core of a Pi 4. Recordings stay
+copied. Snapshots are filtered too: they are small and rare.
 
 Info cards by day (option) need new video as well. The video chip of a
-Raspberry Pi makes it (``chip.py``), where there is one: it has room for
-``CHIP_VIDEOS``, each for any number of live views (``SharedVideo``). The chip
-also gives the video the owner's look (``look.py``), which alone is reason
-enough to use it.
+Raspberry Pi makes it (``chip.py``), where there is one. It also gives the video
+the owner's look (``look.py``), which alone is reason enough to use it, and it
+encodes the night picture. It has room for ``CHIP_VIDEOS``, each for any number
+of live views (``SharedVideo``).
+
+Without the chip, only one live view at a time is encoded, and any others are
+copied.
 """
 
 from __future__ import annotations
@@ -24,7 +25,12 @@ from enum import StrEnum
 from typing import Final
 
 from . import chip
-from .ffmpeg import chip_probe_command, encoder_probe_args, stop_process
+from .ffmpeg import (
+    chip_probe_command,
+    encoder_probe_args,
+    night_probe_command,
+    stop_process,
+)
 from .look import NEUTRAL, Look
 from .redact import redact
 
@@ -51,6 +57,12 @@ class Making(StrEnum):
     NIGHT = "night"  # filtered by ffmpeg, with info cards if there are any
     CARDS = "cards"  # info cards drawn by ffmpeg
     CHIP = "chip"  # info cards and look made on the Pi's video chip
+    CHIP_NIGHT = "chip_night"  # filtered by ffmpeg, the rest on the chip
+
+    @property
+    def on_chip(self) -> bool:
+        """Whether ``chip.py`` makes it, for any number of live views."""
+        return self in (Making.CHIP, Making.CHIP_NIGHT)
 
 
 class EncoderSlot:
@@ -83,6 +95,8 @@ class EncoderSlot:
         # all the work for info cards; False until the probes say so.
         self.hardware = False
         self.chip = False
+        # Whether it does so for the night picture, except for the filters.
+        self.chip_night = False
         # Whether its picture processor works, which makes pictures smaller. And
         # whether that also gives the video a look, as the owner wants it.
         self.scales = False
@@ -117,6 +131,9 @@ class EncoderSlot:
             self.hardware = bool(encoded)
             # They write nothing themselves, and end with an error if the chip
             # did not do its part.
+            if self._night and self.hardware:
+                probe = night_probe_command(self._ffmpeg)
+                self.chip_night = await self._succeeds(probe)
             if self._look or self._always:
                 self.scales = await self._chip_does(PROBE_LOOK)
             self.tones = self._look and self.scales
@@ -127,12 +144,14 @@ class EncoderSlot:
         finally:
             self._probed.set()
         _LOGGER.debug(
-            "Video chip: encodes %s, cards %s, look %s",
-            *(self.hardware, self.chip, self.tones),
+            "Video chip: encodes %s, night picture %s, cards %s, look %s",
+            *(self.hardware, self.chip_night, self.chip, self.tones),
         )
 
     async def _chip_does(self, look: Look) -> bool:
-        command = chip_probe_command(self._ffmpeg, look)
+        return await self._succeeds(chip_probe_command(self._ffmpeg, look))
+
+    async def _succeeds(self, command: list[str]) -> bool:
         return await self._run(*command) is not None
 
     async def _run(self, *command: str) -> bytes | None:
@@ -176,18 +195,17 @@ class EncoderSlot:
         if self.paused:
             return Making.COPY
         if self.dark:
-            making = Making.NIGHT
+            making = Making.CHIP_NIGHT if self.chip_night else Making.NIGHT
         elif self._always and self._probed.is_set():
             making = Making.CHIP if self.chip else Making.CARDS
         elif self.tones and self._probed.is_set():
             making = Making.CHIP
         else:
             return Making.COPY
-        # The processor has room for one. The chip has for more, but not next to
-        # one of the processor: that uses the chip as well.
-        others = list(self._owners.values())
-        room = self._room if making is Making.CHIP else 1
-        if len(others) >= room or any(other is not making for other in others):
+        # The processor has room for one, and for nothing next to it.
+        room = self._room if making.on_chip else 1
+        full = len(self._owners) >= room
+        if full or not all(other.on_chip for other in self._owners.values()):
             return Making.COPY
         self._owners[owner] = making
         self.views += 1

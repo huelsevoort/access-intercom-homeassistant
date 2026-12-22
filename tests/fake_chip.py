@@ -19,6 +19,7 @@ from typing import Any
 import av
 import numpy as np
 import pytest
+from av.video.frame import PictureType
 
 from custom_components.unifi_access_intercom.hap import chip
 
@@ -50,6 +51,7 @@ class Device:
         self.controls: dict[int, int] = {}
         self.events: deque[int] = deque()
         self.rate = 0
+        self.forced = False
         self.codec: Any = None
         self.frames: deque[Any] = deque()
 
@@ -130,6 +132,7 @@ class Device:
 
     def set_control(self, control: chip.Control) -> None:
         self.controls[control.id] = control.value
+        self.forced |= control.id == chip.FORCE_KEYFRAME
 
     def take_event(self, event: chip.Event) -> None:
         event.event = self.events.popleft()
@@ -185,7 +188,10 @@ class Device:
         while pictures.on and coded.on and pictures.queued and coded.queued:
             index, _, ms = pictures.queued.popleft()
             fmt = pictures.format
-            memory = self.kernel.shared[pictures.dmabufs[index]]
+            if pictures.memories:
+                memory = pictures.memories[index]
+            else:
+                memory = self.kernel.shared[pictures.dmabufs[index]]
             frame = av.VideoFrame(fmt.width, fmt.height, "yuv420p")
             planes = chip._planes(memory, fmt.planes[0].line, fmt.height)
             for source, plane in zip(planes, frame.planes, strict=True):
@@ -193,6 +199,9 @@ class Device:
                 rows[:, : plane.width] = source[:, : plane.width]
                 plane.update(rows.tobytes())
             frame.pts = ms
+            if self.forced:
+                frame.pict_type = PictureType.I
+                self.forced = False
             pictures.done.append((index, 0, ms, 0))
             for packet in self._encoder(fmt).encode(frame):
                 target, _, _ = coded.queued.popleft()
@@ -207,7 +216,11 @@ class Device:
             self.codec.width, self.codec.height = fmt.width, fmt.height
             self.codec.pix_fmt = "yuv420p"
             self.codec.time_base = Fraction(1, 1000)
-            self.codec.options = {"preset": "ultrafast", "tune": "zerolatency"}
+            self.codec.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "forced-idr": "1",
+            }
         return self.codec
 
     def ready(self) -> int:

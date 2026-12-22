@@ -163,7 +163,7 @@ class LiveView:
     def facts(self) -> dict[str, object]:
         """For the diagnostics: no address and no key."""
         # Of the camera's own video nobody knows how it flows.
-        video = self._video if self._making is Making.CHIP else None
+        video = self._video if self._making.on_chip else None
         return {
             "asked_for": self._asked_for(),
             "asked_for_kbps": tlv_int(self._config.get("v_max_bitrate"), 0),
@@ -182,7 +182,7 @@ class LiveView:
             "seconds_until": self._moments,
             "kbps": video.kbps if video else None,
             "fps": video.fps if video else None,
-            "pictures_missed": video.missed if video else None,
+            "pictures_missed": video.facts().missing if video else None,
             "chip": list(video.pace) if video else [],
         }
 
@@ -196,12 +196,12 @@ class LiveView:
         quality = self._shared.quality
         asked = int(self._config.get("height") or HEIGHTS[-1])
         height = quality.height(self._connection, asked)
-        if making in (Making.NIGHT, Making.CARDS):
-            height = min(height, NIGHT_HEIGHT)
-        elif making is Making.CHIP and not quality.low(self._connection):
+        if making.on_chip and not quality.low(self._connection):
             # iOS asks for a small picture first and for a larger one after
             # 10 s. A new start then would stop the picture for seconds.
             height = max(height, HEIGHTS[1])
+        if making not in (Making.COPY, Making.CHIP):
+            height = min(height, NIGHT_HEIGHT)
         return self._shared.sources().for_height(height)
 
     async def _begin(self) -> bool:
@@ -224,18 +224,20 @@ class LiveView:
     async def _join(self) -> bool:
         """Watch what the chip makes of the channel; False if it makes nothing."""
         shared = self._shared
-        source = self._source_for(Making.CHIP)
-        while (video := shared.videos.get(source)) and video.closing:
+        night = shared.encoder.dark
+        making = Making.CHIP_NIGHT if night else Making.CHIP
+        source = self._source_for(making)
+        while (video := shared.videos.get((source, night))) and video.closing:
             # The chip is not free before that.
             await video.closed.wait()
         if video is None:
-            video = SharedVideo(shared, source)
+            video = SharedVideo(shared, source, night=night)
             self._making = shared.encoder.claim(video)
-            if self._making is not Making.CHIP:
+            if self._making is not making:
                 self._place = video
                 return False
-            shared.videos[source] = video
-        self._making = Making.CHIP
+            shared.videos[source, night] = video
+        self._making = making
         self._source, self._video = source, video
         self._limit_bitrate(video)
         senders = chip_viewer(
@@ -367,9 +369,9 @@ class LiveView:
             size += f" ({self._connection})"
         self._channel = channel = self._shared.channel(self._source)
         how = " (info cards)" if self._cards else ""
-        if self._making is Making.NIGHT:
+        if self._making in (Making.NIGHT, Making.CHIP_NIGHT):
             how += " (night picture)"
-        elif self._making is Making.CHIP and self._video:
+        if self._making.on_chip and self._video:
             how += " (video chip)"
             if (viewers := self._video.viewers) > 1:
                 how += f" ({viewers} viewers)"
