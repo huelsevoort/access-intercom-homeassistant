@@ -845,6 +845,7 @@ class HomeKitDoorbells:
             if self.pictures
             else None,
             "motion_frames": self.motion.frames if self.motion else 0,
+            "motion_times": self.motion.times() if self.motion else [],
             "motion_stream": _pull_state(self.motion.pull if self.motion else None),
             "video_buffer": {
                 **_pull_state(self._prebuffer.pull if self._prebuffer else None),

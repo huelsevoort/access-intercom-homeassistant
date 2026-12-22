@@ -14,15 +14,18 @@ chose, so a needless start costs little and a missed one is a lost clip.
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable
-from typing import Final, NamedTuple
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Final, NamedTuple, Self
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .ffmpeg import motion_args
 from .pull import Pull
-from .zones import Alert, Mask, MotionSetup, ZoneWatcher
+from .zones import Alert, Mask, MotionSetup, ZoneWatcher, foot
 
 type Grey = NDArray[np.uint8]
 type Plane = NDArray[np.float32]
@@ -67,6 +70,8 @@ WARM_UP: Final = 2 * FPS
 # choose another time).
 HOLD_S: Final = 20.0
 MAX_RESTART_DELAY: Final = 60.0
+# So many of the last times are kept, to tell what set the detection off.
+KEPT_TIMES: Final = 60
 
 
 def spot_for_sensitivity(sensitivity: int) -> float:
@@ -116,6 +121,46 @@ def _mask_of(spot: Spot, changed: Mask) -> Mask:
     return mask
 
 
+@dataclass(frozen=True, slots=True)
+class Sight:
+    """The largest spot of a picture, in numbers (diagnostics)."""
+
+    size: int
+    # Where it stands, as fractions of the picture.
+    x: float
+    y: float
+    # Of the picture, 0 to 255.
+    brightness: int
+    # How much of the empty scene still shows in it: near 1 for a headlight or
+    # a lamp, which only light the scene up, near 0 for somebody in front of it.
+    scene_shows: float
+
+    @classmethod
+    def of(cls, spot: Mask, now: Plane, scene: Plane) -> Self:
+        """Measure a spot."""
+        row, column = foot(spot)
+        # Light differs across the picture, so compare only the fine structure.
+        a, b = _fine(now, spot), _fine(scene, spot)
+        norm = float(np.sqrt((a * a).sum() * (b * b).sum()))
+        return cls(
+            int(spot.sum()),
+            round((column + 0.5) / WIDTH, 2),
+            round((row + 0.5) / HEIGHT, 2),
+            round(float(now.mean())),
+            round(float((a * b).sum()) / norm, 2) if norm else 0.0,
+        )
+
+
+def _fine(picture: Plane, spot: Mask) -> Plane:
+    """Return the pixels of a spot, less the mean of each cell."""
+    shape = (HEIGHT // CELL, CELL, WIDTH // CELL, CELL)
+    inside = (picture * spot).reshape(shape)
+    count = np.maximum(spot.reshape(shape).sum(axis=(1, 3), keepdims=True), 1)
+    mean = inside.sum(axis=(1, 3), keepdims=True) / count
+    fine: Plane = (inside - mean).reshape(HEIGHT, WIDTH) * spot
+    return fine
+
+
 class SceneWatcher:
     """Find what does not belong to the scene, picture by picture."""
 
@@ -128,6 +173,7 @@ class SceneWatcher:
         self._still = np.zeros((HEIGHT, WIDTH), np.uint8)
         self._seen = 0
         self.largest = 0
+        self.sight: Sight | None = None
 
     def look(self, picture: Grey, needed: float) -> list[Mask]:
         """Return the spots of at least this size; none while still learning."""
@@ -145,6 +191,10 @@ class SceneWatcher:
         changed: Mask = difference > limit
         seen = changed if self._looked_at is None else changed & self._looked_at
         found = spots(seen) if warm else []
+        masks = [_mask_of(s, seen) for s in found if s.size >= needed]
+        # Before the scene learns from this picture.
+        largest = max(masks, key=np.count_nonzero, default=None)
+        self.sight = None if largest is None else Sight.of(largest, now, self._scene)
 
         step = np.abs(now - self._before)
         self._still[~changed] = 0
@@ -161,7 +211,7 @@ class SceneWatcher:
         )
         self._before = now
         self.largest = max((spot.size for spot in found), default=0)
-        return [_mask_of(s, seen) for s in found if s.size >= needed]
+        return masks
 
     def _keep_moving(self, found: list[Spot], moved: Mask) -> None:
         """Nothing in a spot is still while a part of it moves."""
@@ -217,6 +267,8 @@ class MotionDetector:
         self._watcher = SceneWatcher(self._zones.looked_at)
         self.motion = False
         self.frames = 0
+        self._times: deque[dict[str, object]] = deque(maxlen=KEPT_TIMES)
+        self._began = 0.0
         self.pull = Pull(
             "Motion detection",
             lambda: motion_args(source(), width=WIDTH, height=HEIGHT, fps=FPS),
@@ -266,7 +318,22 @@ class MotionDetector:
         self._zones.judge(found, self._clock())
         self._set(self._zones.motion)
 
+    def times(self) -> list[dict[str, object]]:
+        """Return the last times of motion, in numbers (diagnostics)."""
+        return list(self._times)
+
     def _set(self, motion: bool) -> None:  # noqa: FBT001
         if motion is not self.motion:
             self.motion = motion
+            if motion:
+                self._began = self._clock()
+                sight = self._watcher.sight
+                self._times.append(
+                    {
+                        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                        **(asdict(sight) if sight else {}),
+                    }
+                )
+            else:
+                self._times[-1]["seconds"] = round(self._clock() - self._began)
             self._on_change(motion)

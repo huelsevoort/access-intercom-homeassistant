@@ -1122,3 +1122,25 @@ def test_prebuffer_recent_ends_with_a_complete_picture() -> None:
     assert b"I1" not in recent
     clock.now += 60
     assert ring.recent(2) is None  # the stream hangs
+
+
+def test_motion_times_tell_light_from_somebody() -> None:
+    yard = Yard(20)
+    yard.empty = yard.empty + np.indices(yard.empty.shape).sum(axis=0) % 3 * 6
+    yard.watch(60, lambda _second: yard.empty)
+    yard.seen.clear()
+    somebody = yard.empty.copy()
+    somebody[50:80, 40:50] = 90
+    yard.watch(2, lambda _second: somebody)
+    person = yard.detector.times()[-1]
+    assert person["scene_shows"] < 0.5  # type: ignore[operator]
+    assert (person["x"], person["y"]) == (0.49, 0.66)
+    yard.watch(motion.HOLD_S + 1, lambda _second: yard.empty)
+    lit = yard.empty.copy()
+    lit[40:90, 20:70] *= 2
+    yard.watch(2, lambda _second: lit)
+    assert yard.seen == [True, False, True]
+    light = yard.detector.times()[-1]
+    assert "seconds" not in light
+    assert light["scene_shows"] > 0.8  # type: ignore[operator]
+    assert light["size"] > 1000  # type: ignore[operator]
