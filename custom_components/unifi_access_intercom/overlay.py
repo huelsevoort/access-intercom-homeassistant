@@ -229,7 +229,11 @@ class InfoCards:
         if facts.kbps:
             rate = f"{facts.kbps / 1000:.1f}".replace(".", self._texts["point"])
             parts.append(f"{rate} Mbit/s")
-        return Card("video", self._texts["video"], ", ".join(parts))
+        title = self._texts["video"]
+        if facts.channel:
+            # Called the same in every language, as in UniFi Protect.
+            title += f": {facts.channel.capitalize()}"
+        return Card("video", title, ", ".join(parts))
 
 
 async def _async_has_chip(
@@ -290,7 +294,7 @@ class OverlayCardView(PageView):
         hass = request.app[KEY_HASS]
         entry = self.session(request, token).entry
         example = (
-            VideoFacts(DAY_FPS, (NIGHT_WIDTH, NIGHT_HEIGHT))
+            VideoFacts(DAY_FPS, (NIGHT_WIDTH, NIGHT_HEIGHT), channel="medium")
             if view == View.LIVE
             else VideoFacts(DAY_FPS, kbps=6000)
         )

@@ -465,7 +465,7 @@ class IntercomDoorbell(Camera):
             if live.source == self.sources.high:
                 height = NIGHT_HIGH_HEIGHT
         size = (height * 3 // 4, height)  # all channels are portrait 3:4
-        facts = VideoFacts(fps, size)
+        facts = VideoFacts(fps, size, channel=self._channel_name(live.source))
         layer = kind(lambda at: self.hooks.cards(View.LIVE, at, facts), size)
         try:
             return height, layer if await layer.async_prepare() else None
