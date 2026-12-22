@@ -68,6 +68,7 @@ from .day_detail import DayDetail, scene_file
 from .entity import access_chain_doors, serial_number, site_intercom
 from .hap.accessory import AccessoryInfo, DoorbellHooks
 from .hap.camera_picture import CameraPicture
+from .hap.chip import free_mb
 from .hap.encoder_slot import EncoderSlot
 from .hap.look import NEUTRAL, Look
 from .hap.motion import MotionDetector
@@ -811,6 +812,7 @@ class HomeKitDoorbells:
                     "video_chip": self.encoder.chip,
                     "video_chip_look": self.encoder.tones,
                     "video_chip_night": self.encoder.chip_night,
+                    "video_chip_free_mb": free_mb(),
                     "views": self.encoder.views,
                     "failures": self.encoder.failures,
                     "day_detail": self._scene_state(),
