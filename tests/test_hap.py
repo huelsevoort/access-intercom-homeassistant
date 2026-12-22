@@ -317,13 +317,15 @@ def test_motion_finds_a_person_far_away(brightness: int, contrast: int) -> None:
 
 def test_motion_goes_on_while_someone_stands_at_the_door() -> None:
     yard = Yard(110)
-    yard.watch(60, lambda second: yard.person(40 + int(second) % 2, 40, -50))
+    yard.watch(2, lambda second: yard.person(int(40 - 5 * second), 40, -50))
+    yard.watch(60, lambda second: yard.person(30 + int(second) % 2, 40, -50))
     assert yard.seen == [True]
 
 
 def test_motion_ends_for_a_parked_car() -> None:
     yard = Yard(110)
     still = motion.STILL_FRAMES / motion.FPS
+    yard.watch(2, lambda second: yard.person(int(40 - 10 * second), 60, -50))
     yard.watch(still + motion.HOLD_S + 2, lambda _second: yard.person(20, 60, -50))
     assert yard.seen == [True, False]
 
@@ -1124,23 +1126,28 @@ def test_prebuffer_recent_ends_with_a_complete_picture() -> None:
     assert ring.recent(2) is None  # the stream hangs
 
 
-def test_motion_times_tell_light_from_somebody() -> None:
-    yard = Yard(20)
-    yard.empty = yard.empty + np.indices(yard.empty.shape).sum(axis=0) % 3 * 6
-    yard.watch(60, lambda _second: yard.empty)
-    yard.seen.clear()
-    somebody = yard.empty.copy()
-    somebody[50:80, 40:50] = 90
-    yard.watch(2, lambda _second: somebody)
-    person = yard.detector.times()[-1]
-    assert person["scene_shows"] < 0.5  # type: ignore[operator]
-    assert (person["x"], person["y"]) == (0.49, 0.66)
-    yard.watch(motion.HOLD_S + 1, lambda _second: yard.empty)
+def test_motion_ignores_a_lamp() -> None:
+    """It lights up at once, stays for a minute and goes out (seen at night)."""
+    yard = Yard(9)
     lit = yard.empty.copy()
-    lit[40:90, 20:70] *= 2
-    yard.watch(2, lambda _second: lit)
-    assert yard.seen == [True, False, True]
-    light = yard.detector.times()[-1]
-    assert "seconds" not in light
-    assert light["scene_shows"] > 0.8  # type: ignore[operator]
-    assert light["size"] > 1000  # type: ignore[operator]
+    lit[50:75, 0:12] += 11
+    for _ in range(2):
+        yard.watch(63, lambda _second: lit)
+        yard.watch(60, lambda _second: yard.empty)
+    assert yard.seen == []
+    # Somebody who comes in its light is seen.
+    somebody = lit.copy()
+    somebody[45:75, 5:12] = 40
+    yard.watch(3, lambda second: np.roll(somebody, int(second * 5), axis=1))
+    assert yard.seen == [True]
+
+
+def test_motion_times_say_what_was_seen() -> None:
+    yard = Yard(110)
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, -50))
+    yard.watch(motion.HOLD_S + 1, lambda _second: yard.empty)
+    (time,) = yard.detector.times()
+    assert time["brightness"] == 120
+    assert time["y"] == 0.66
+    assert time["size"] > 40  # type: ignore[operator]
+    assert time["seconds"] == 23

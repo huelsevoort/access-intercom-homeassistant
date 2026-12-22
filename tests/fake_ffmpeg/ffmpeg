@@ -71,7 +71,7 @@ elif kind == "rawvideo":
     moving = bytes([90]) * (90 * 120)
     out.write(still * 11 + moving[:100])  # frames may come in pieces
     out.flush()
-    out.write(moving[100:] + moving * 3 + still)
+    out.write(moving[100:] + (bytes([180]) * len(moving) + moving) * 2 + still)
     out.flush()
 elif kind == "mpegts":
     # PAT pointing at PMT PID 0x1000, then a PMT, then video and audio.

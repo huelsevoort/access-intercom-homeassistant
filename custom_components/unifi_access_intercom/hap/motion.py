@@ -25,7 +25,7 @@ from numpy.typing import NDArray
 
 from .ffmpeg import motion_args
 from .pull import Pull
-from .zones import Alert, Mask, MotionSetup, ZoneWatcher, foot
+from .zones import Alert, Mask, MotionSetup, Seen, ZoneWatcher, foot
 
 type Grey = NDArray[np.uint8]
 type Plane = NDArray[np.float32]
@@ -131,34 +131,20 @@ class Sight:
     y: float
     # Of the picture, 0 to 255.
     brightness: int
-    # How much of the empty scene still shows in it: near 1 for a headlight or
-    # a lamp, which only light the scene up, near 0 for somebody in front of it.
-    scene_shows: float
+    # Pixels of it that changed since the picture before.
+    moved: int
 
     @classmethod
-    def of(cls, spot: Mask, now: Plane, scene: Plane) -> Self:
+    def of(cls, seen: Seen, now: Plane) -> Self:
         """Measure a spot."""
-        row, column = foot(spot)
-        # Light differs across the picture, so compare only the fine structure.
-        a, b = _fine(now, spot), _fine(scene, spot)
-        norm = float(np.sqrt((a * a).sum() * (b * b).sum()))
+        row, column = foot(seen.mask)
         return cls(
-            int(spot.sum()),
+            int(seen.mask.sum()),
             round((column + 0.5) / WIDTH, 2),
             round((row + 0.5) / HEIGHT, 2),
             round(float(now.mean())),
-            round(float((a * b).sum()) / norm, 2) if norm else 0.0,
+            seen.moved,
         )
-
-
-def _fine(picture: Plane, spot: Mask) -> Plane:
-    """Return the pixels of a spot, less the mean of each cell."""
-    shape = (HEIGHT // CELL, CELL, WIDTH // CELL, CELL)
-    inside = (picture * spot).reshape(shape)
-    count = np.maximum(spot.reshape(shape).sum(axis=(1, 3), keepdims=True), 1)
-    mean = inside.sum(axis=(1, 3), keepdims=True) / count
-    fine: Plane = (inside - mean).reshape(HEIGHT, WIDTH) * spot
-    return fine
 
 
 class SceneWatcher:
@@ -175,7 +161,7 @@ class SceneWatcher:
         self.largest = 0
         self.sight: Sight | None = None
 
-    def look(self, picture: Grey, needed: float) -> list[Mask]:
+    def look(self, picture: Grey, needed: float) -> list[Seen]:
         """Return the spots of at least this size; none while still learning."""
         now = picture.astype(np.float32)
         if self._scene is None:
@@ -191,14 +177,18 @@ class SceneWatcher:
         changed: Mask = difference > limit
         seen = changed if self._looked_at is None else changed & self._looked_at
         found = spots(seen) if warm else []
-        masks = [_mask_of(s, seen) for s in found if s.size >= needed]
-        # Before the scene learns from this picture.
-        largest = max(masks, key=np.count_nonzero, default=None)
-        self.sight = None if largest is None else Sight.of(largest, now, self._scene)
 
         step = np.abs(now - self._before)
+        moved: Mask = step > limit
+        large = [
+            Seen(mask := _mask_of(s, seen), int((moved & mask).sum()))
+            for s in found
+            if s.size >= needed
+        ]
+        largest = max(large, key=lambda s: np.count_nonzero(s.mask), default=None)
+        self.sight = Sight.of(largest, now) if largest else None
         self._still[~changed] = 0
-        self._keep_moving(found, step > limit)
+        self._keep_moving(found, moved)
         self._still[changed] += 1
         settled = self._still >= STILL_FRAMES
         self._still[settled] = 0
@@ -211,7 +201,7 @@ class SceneWatcher:
         )
         self._before = now
         self.largest = max((spot.size for spot in found), default=0)
-        return masks
+        return large
 
     def _keep_moving(self, found: list[Spot], moved: Mask) -> None:
         """Nothing in a spot is still while a part of it moves."""
