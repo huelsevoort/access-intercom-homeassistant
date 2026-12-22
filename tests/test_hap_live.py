@@ -323,15 +323,21 @@ async def test_previews_are_counted_per_doorbell(
     pictures.preview.return_value = Preview(b"new", stale=False)
     size = {"image-width": 640, "image-height": 360}
     assert await doorbell.async_get_snapshot(size) == b"new"
-    pictures.preview.assert_awaited_with(640, 360)
+    pictures.preview.assert_awaited_with(640, 360, tile=True)
+    assert await doorbell.async_get_snapshot({**size, "reason": 1}) == b"new"
+    pictures.preview.assert_awaited_with(640, 360, tile=False)
     pictures.preview.return_value = Preview(b"old", stale=True)
     assert await doorbell.async_get_snapshot({"image-height": 9000}) == b"old"
-    pictures.preview.assert_awaited_with(1600, 1600)
+    pictures.preview.assert_awaited_with(1600, 1600, tile=True)
     pictures.preview.side_effect = PictureError("no camera")
     with pytest.raises(PictureError):
         await doorbell.async_get_snapshot(size)
     status = doorbell.status
-    assert status.snapshot_sizes == {"640x360": 2, "Nonex9000": 1}
+    assert status.snapshot_sizes == {
+        "640x360": 2,
+        "640x360 (event)": 1,
+        "Nonex9000": 1,
+    }
     assert (status.snapshots_stale, status.snapshots_failed) == (1, 1)
     assert notes == ["No picture for the Home app: no camera"]
     assert "No picture for the Home app: no camera" in caplog.text

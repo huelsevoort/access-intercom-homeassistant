@@ -68,6 +68,20 @@ class Crop:
         )
 
 
+def cut_middle(image: bytes, width: int, height: int) -> bytes:
+    """Cut a JPEG to the shape of ``width`` x ``height`` (in an executor).
+
+    The middle over the full width stays, as when a tile is filled with it.
+    """
+    with Image.open(io.BytesIO(image)) as picture:
+        lines = min(picture.height, round(picture.width * height / width))
+        top = (picture.height - lines) // 2
+        out = io.BytesIO()
+        cut = picture.crop((0, top, picture.width, top + lines))
+        cut.save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
 def crop_jpeg(image: bytes, crop: Crop) -> bytes:
     """Cut a JPEG (in an executor)."""
     with Image.open(io.BytesIO(image)) as picture:
