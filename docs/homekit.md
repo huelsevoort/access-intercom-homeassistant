@@ -116,7 +116,7 @@ In previews, the cards cost next to nothing. In the live view they need encoded 
   - On a Raspberry Pi 4, its video chip decodes and encodes the video, and the processor only writes the cards into it. That takes about two thirds of one core, where a live view without cards takes 0.15. Size and frame rate stay those of the camera (1200x1600 at 30 pictures per second).
   - On other machines, or if the chip does not work, the processor does everything, with 960x1280 pixels at 15 pictures per second. That would take about 1.3 cores of a Raspberry Pi 4.
 
-If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`).
+If encoding fails, the live view goes on without cards. **Download diagnostics** shows in `night_picture` whether the video chip is used (`video_chip`). If the live view jerks, look at `last_live` there: how evenly pictures get into and out of the chip, and how many packets the iPhone reports as lost.
 
 Recordings and the camera in Home Assistant never show cards.
 

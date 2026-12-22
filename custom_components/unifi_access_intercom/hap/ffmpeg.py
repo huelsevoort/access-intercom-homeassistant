@@ -12,11 +12,12 @@ import asyncio
 import contextlib
 import ipaddress
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, NamedTuple
 
+from .chip import PACE
 from .crop import Crop
 from .redact import redact
 
@@ -526,14 +527,25 @@ def prebuffer_args(source: str) -> list[str]:
     ]
 
 
-async def read_errors(stream: asyncio.StreamReader) -> str:
+async def read_errors(
+    stream: asyncio.StreamReader, on_pace: Callable[[str], None] | None = None
+) -> str:
     """Read ffmpeg's stderr to its end; return the redacted last line or two.
 
-    Always read it: a full pipe would block ffmpeg.
+    Always read it: a full pipe would block ffmpeg. ``on_pace`` gets the
+    reports of ``chip.py``, which are no errors.
     """
     tail = b""
+    start = PACE.encode()
     while data := await stream.read(4096):
-        tail = (tail + data)[-ERROR_TAIL * 4 :]
+        *lines, rest = (tail + data).split(b"\n")
+        errors = []
+        for line in lines:
+            if on_pace and line.startswith(start):
+                on_pace(line.removeprefix(start).decode(errors="replace"))
+            else:
+                errors.append(line)
+        tail = b"\n".join((*errors, rest))[-ERROR_TAIL * 4 :]
     text = redact(tail.decode(errors="replace"))
     return " | ".join(text.split("\n")[-3:]).strip(" |")[-ERROR_TAIL:]
 
