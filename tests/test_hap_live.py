@@ -12,7 +12,7 @@ import subprocess
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import pylibsrtp
@@ -23,7 +23,11 @@ from custom_components.unifi_access_intercom.hap import live
 from custom_components.unifi_access_intercom.hap.accessory import (
     DoorbellHooks,
     IntercomDoorbell,
-    SnapshotError,
+)
+from custom_components.unifi_access_intercom.hap.camera_picture import (
+    CameraPicture,
+    PictureError,
+    Preview,
 )
 from custom_components.unifi_access_intercom.hap.ffmpeg import (
     Sources,
@@ -78,6 +82,7 @@ async def doorbell(
         persist_file=str(tmp_path / "state"),
         hooks=DoorbellHooks(note=notes.append),
         lock=False,
+        pictures=CameraPicture(lambda: Sources(HIGH, MEDIUM, LOW)),
         info=module.AccessoryInfo(),
         loop=asyncio.get_running_loop(),
         on_pairing_changed=lambda _paired: None,
@@ -380,93 +385,25 @@ async def test_listener_ignores_other_senders() -> None:
     listener.close()
 
 
-async def test_pictures_are_shared_and_kept(
-    doorbell: IntercomDoorbell, fake_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch
+async def test_previews_are_counted_per_doorbell(
+    doorbell: IntercomDoorbell, notes: list[str], caplog: pytest.LogCaptureFixture
 ) -> None:
+    pictures = doorbell._pictures = MagicMock(spec=CameraPicture)
+    pictures.preview.return_value = Preview(b"new", stale=False)
     size = {"image-width": 640, "image-height": 360}
-    # After a Ring every iPhone asks at the same moment: one ffmpeg.
-    images = await asyncio.gather(*(doorbell.async_get_snapshot(size) for _ in "1234"))
-    assert set(images) == {images[0]}
-    assert await doorbell.async_get_snapshot(size) == images[0]
-    assert len(calls(fake_ffmpeg)) == 1
-    assert doorbell.status.snapshots == 1
-    # A Ring makes a new one right away, before anybody asks.
-    doorbell.ring()
-    await until(lambda: doorbell.status.snapshots == 2)
-    # The next one takes too long: the last one is better than none.
-    monkeypatch.setattr(module, "SNAPSHOT_FRESH_S", 0.0)
-    monkeypatch.setattr(module, "SNAPSHOT_ANSWER_S", 0.1)
-    monkeypatch.setenv("FAKE_FFMPEG_IMAGE_S", "0.5")
-    assert await doorbell.async_get_snapshot(size) == images[0]
-    assert doorbell.status.snapshots_stale == 1
-    # It is still made, and there next time.
-    await until(lambda: doorbell.status.snapshots == 3)
-    monkeypatch.delenv("FAKE_FFMPEG_IMAGE_S")
-    monkeypatch.setattr(module, "SNAPSHOT_ANSWER_S", 5.0)
-    for height in range(200, 206):
-        await doorbell.async_get_snapshot({"image-height": height})
-    assert len(doorbell._images) == module.SNAPSHOT_HEIGHTS
-
-
-async def test_no_picture_says_why(
-    doorbell: IntercomDoorbell,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    size = {"image-width": 640, "image-height": 360}
-    monkeypatch.setenv("FAKE_FFMPEG_FAIL", "image2")
-    with pytest.raises(SnapshotError, match="ffmpeg made none"):
+    assert await doorbell.async_get_snapshot(size) == b"new"
+    pictures.preview.assert_awaited_with(640, 360)
+    pictures.preview.return_value = Preview(b"old", stale=True)
+    assert await doorbell.async_get_snapshot({"image-height": 9000}) == b"old"
+    pictures.preview.assert_awaited_with(1600, 1600)
+    pictures.preview.side_effect = PictureError("no camera")
+    with pytest.raises(PictureError):
         await doorbell.async_get_snapshot(size)
-    monkeypatch.setenv("FAKE_FFMPEG_HANG", "image2")
-    monkeypatch.setattr(module, "SNAPSHOT_TIMEOUT", 0.2)
-    with pytest.raises(SnapshotError, match="took over"):
-        await doorbell.async_get_snapshot(size)
-    monkeypatch.setattr(module, "SNAPSHOT_ANSWER_S", 0.05)
-    with pytest.raises(SnapshotError, match="it takes over"):
-        await doorbell.async_get_snapshot(size)
-    doorbell._ffmpeg = "/nonexistent/ffmpeg"
-    monkeypatch.setattr(module, "SNAPSHOT_ANSWER_S", 5.0)
-    await until(lambda: not doorbell._imaging)
-    with pytest.raises(SnapshotError, match="did not start"):
-        await doorbell.async_get_snapshot(size)
-    assert doorbell.status.snapshots_failed == 4
-    assert caplog.text.count("No picture for the Home app") == 4
-
-
-async def test_picture_request_of_a_stopping_doorbell(
-    doorbell: IntercomDoorbell, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_FFMPEG_HANG", "image2")
-    request = asyncio.create_task(doorbell.async_get_snapshot({}))
-    await until(lambda: doorbell._imaging)
-    await doorbell.stop()
-    with pytest.raises(SnapshotError, match="the doorbell stopped"):
-        await request
-
-
-async def test_picture_from_protect_before_the_stream(
-    doorbell: IntercomDoorbell, fake_ffmpeg: Path
-) -> None:
-    async def fetch() -> bytes:
-        return b"\xff\xd8protect"
-
-    doorbell.hooks.fetch_image = fetch
-    assert await doorbell.async_get_snapshot({"image-height": 360})
-    args = calls(fake_ffmpeg)[0]
-    assert args[args.index("-i") - 1 : args.index("-i") + 2] == [
-        "mjpeg",
-        "-i",
-        "pipe:0",
-    ]
-
-    async def refuse() -> bytes:
-        msg = "offline"
-        raise RuntimeError(msg)
-
-    doorbell.hooks.fetch_image = refuse
-    assert await doorbell.async_get_snapshot({"image-height": 480})
-    # The low channel has the 480 lines, but previews get twice as many.
-    assert MEDIUM in calls(fake_ffmpeg)[1]
+    status = doorbell.status
+    assert status.snapshot_sizes == {"640x360": 2, "Nonex9000": 1}
+    assert (status.snapshots_stale, status.snapshots_failed) == (1, 1)
+    assert notes == ["No picture for the Home app: no camera"]
+    assert "No picture for the Home app: no camera" in caplog.text
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")

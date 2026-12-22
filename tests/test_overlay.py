@@ -446,29 +446,6 @@ async def test_by_day_only_if_wanted() -> None:
     assert view.claim("a") is Making.COPY
 
 
-async def test_previews_get_cards_last(
-    doorbell: IntercomDoorbell,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(doorbell, "_run_image", AsyncMock(return_value=picture()))
-    monkeypatch.setattr(doorbell.recorder.prebuffer, "rate", lambda: (30, 6000.0))
-    seen: list[Any] = []
-
-    def cards(view: View, at: float, facts: VideoFacts | None) -> Sequence[Placed]:
-        seen.append((view, facts))
-        return [(Place(0, 0), CARD)]
-
-    doorbell.hooks.cards = cards
-    size = {"image-width": 640, "image-height": 360}
-    assert await doorbell.async_get_snapshot(size) != picture()
-    assert seen == [(View.PREVIEW, VideoFacts(30, kbps=6000.0))]
-    # The scene learns from pictures without cards.
-    assert (await doorbell.async_take_picture(960))[0] == picture()
-    doorbell._images.clear()
-    doorbell.hooks.cards = MagicMock(side_effect=RuntimeError)
-    assert await doorbell.async_get_snapshot(size) == picture()
-
-
 # ------------------------------------------------------------------ texts ---
 
 

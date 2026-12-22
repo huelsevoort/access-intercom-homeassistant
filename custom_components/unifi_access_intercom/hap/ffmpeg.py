@@ -434,15 +434,26 @@ def recording_args(
 
 
 def snapshot_args(
-    input_: list[str], height: int, crop: Crop | None = None, *, sharp: int = 0
+    input_: list[str],
+    height: int,
+    crop: Crop | None = None,
+    *,
+    sharp: int = 0,
+    skip: int = 0,
 ) -> list[str]:
     """One JPEG frame or a part of it, scaled to the requested height.
 
     With ``sharp`` it gets up to that high, as far as the camera has the pixels.
+    Of a video, the first ``skip`` pictures are passed over.
     """
     scale = f"scale=-2:{height}"
     if sharp > height:
         scale = f"scale=-2:'max({height},min(ih,{sharp}))'"
+    filters = [scale]
+    if crop:
+        filters.insert(0, crop.ffmpeg_filter())
+    if skip:
+        filters.insert(0, f"select='gte(n,{skip})'")
     return [
         "-hide_banner",
         "-loglevel",
@@ -451,7 +462,7 @@ def snapshot_args(
         "-frames:v",
         "1",
         "-vf",
-        f"{crop.ffmpeg_filter()},{scale}" if crop else scale,
+        ",".join(filters),
         "-f",
         "image2",
         "-c:v",
