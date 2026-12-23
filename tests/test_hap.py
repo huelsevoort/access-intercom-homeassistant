@@ -27,6 +27,7 @@ from custom_components.unifi_access_intercom.hap import (
     prebuffer,
     pull,
     talkback,
+    zones,
 )
 from custom_components.unifi_access_intercom.hap import recorder as recorder_module
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
@@ -1203,6 +1204,29 @@ def test_motion_ignores_a_lamp() -> None:
     somebody[45:75, 5:12] = 40
     yard.watch(3, lambda second: np.roll(somebody, int(second * 5), axis=1))
     assert yard.seen == [True]
+
+
+def test_motion_ends_when_a_change_of_the_scene_only_flickers() -> None:
+    """Sunlight someone walked through kept it on for 40 minutes."""
+    yard = Yard(100)
+    sunny = yard.empty.copy()
+    sunny[60:85, 40:65] += 45
+    random = np.random.default_rng(3)
+
+    def light(_second: float) -> Any:
+        picture = sunny.copy()
+        # Enough to never be learned as still, too little to be a person.
+        picture[60:85, 40:65] -= 30 * (random.random((25, 25)) < 0.008)
+        return picture
+
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, -50))
+    assert yard.seen == [True]
+    yard.watch(zones.STANDING_S - 5, light)
+    assert yard.seen == [True]
+    yard.watch(motion.HOLD_S + 10, light)
+    assert yard.seen == [True, False]
+    yard.watch(120, light)
+    assert yard.seen == [True, False]
 
 
 def test_motion_times_say_what_was_seen() -> None:

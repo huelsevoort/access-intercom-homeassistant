@@ -40,6 +40,10 @@ RECENT_NEEDED: Final = 3
 MOVES: Final = 2.0
 # It must do so as often within these pictures (2 s); somebody may be slow.
 MOVING: Final = 10
+# Who is there may stand still for so long. After that it is a change of the
+# scene, such as sunlight: some of its pixels flicker, so that it never counts
+# as learned, and one kept motion on for 40 minutes.
+STANDING_S: Final = 60.0
 
 
 class Mode(StrEnum):
@@ -190,19 +194,22 @@ class Presence:
         self._recent = 0
         self._moving = 0
         self._last = 0.0
+        self._moved = 0.0
         self.there = False
 
     def update(self, seen: bool, moves: bool, now: float) -> bool:  # noqa: FBT001
         """Take the next picture; return whether something just arrived.
 
         It must move to arrive: a lamp lights up its surroundings at once, and
-        then nothing changes. Who is there already may stand still.
+        then nothing changes. Who is there already may stand still for a while.
         """
         self._recent = (self._recent << 1 | seen) & ((1 << RECENT) - 1)
         self._moving = (self._moving << 1 | moves) & ((1 << MOVING) - 1)
-        if self._recent.bit_count() >= RECENT_NEEDED and (
-            self.there or self._moving.bit_count() >= RECENT_NEEDED
-        ):
+        if self._moving.bit_count() >= RECENT_NEEDED:
+            self._moved = now
+        elif not self.there:
+            return False
+        if self._recent.bit_count() >= RECENT_NEEDED and now - self._moved < STANDING_S:
             self._last = now
             arrived = not self.there
             self.there = True
