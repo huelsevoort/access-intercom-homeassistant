@@ -97,14 +97,18 @@ class Bandwidth:
         self._all = self._all + 1 if self.kbps >= self.most else 0
         return self._all >= self._patience
 
-    def resize(self, most: int) -> None:
-        """Go on with a picture that is worth ``most`` kbit/s."""
+    def resize(self, most: int, others: int = 0) -> None:
+        """Go on with a picture that is worth ``most`` kbit/s.
+
+        ``others`` get that many now, and keep them unless this one loses some.
+        """
         self._little = self._all = 0
         if most < self.most:
             self._patience = min(2 * self._patience, LONGEST_S)
         else:
             # What got lost then may arrive now. If not, that shows soon.
             self._safe = None
+            self.kbps = max(self.kbps, others)
         self.most = most
         self.kbps = min(self.kbps, most)
 

@@ -153,10 +153,13 @@ PORT: Final = "{port}"
 HERE: Final = "127.0.0.1"
 # The packets of a picture are spread over so many seconds, which is less than
 # until the next one. So long is between two lots of them, and at least so many
-# go at a time: most pictures are small and should not wait.
+# go at a time: most pictures are that small and should not wait.
 SPREAD_S: Final = 0.025
-LOT_S: Final = 0.002
-LEAST_PACKETS: Final = 4
+LOT_S: Final = 0.003
+LEAST_PACKETS: Final = 8
+# Who sends them gets its turn after this long while the rest of the program is
+# busy. Python's usual 5 ms made a keyframe take 66 ms instead of 25 on a Pi 4.
+TURN_S: Final = 0.001
 # No packet is larger, and there is room for those of the largest picture. The
 # system's limit for that is low, but not for root (SO_RCVBUFFORCE).
 PACKET_SIZE: Final = 2048
@@ -2982,6 +2985,7 @@ def main(argv: Sequence[str]) -> int:
     if not present():
         print("no video chip", file=sys.stderr)  # noqa: T201
         return 1
+    sys.setswitchinterval(TURN_S)
     options.buffered = bool(options.raw and options.start)
     # ffmpeg takes a second to connect: start it before anything else.
     if options.buffered:

@@ -684,8 +684,8 @@ def test_a_sender_that_had_to_wait_does_not_hurry(
     began = time.monotonic()
     for _ in range(100):
         controller.recv(2048)
-    # Not more than 8 at a time.
-    assert time.monotonic() - began > 11 * 0.01
+    # Not more than 12 at a time.
+    assert time.monotonic() - began > 7 * 0.01
 
 
 def test_a_controller_that_is_gone_does_not_end_the_way() -> None:

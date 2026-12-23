@@ -316,7 +316,7 @@ class LiveView:
             return False
         if "first" not in self._moments or old.find(number) is not self:
             return False  # it just starts, or ends
-        bandwidth.resize(level.full_kbps)
+        bandwidth.resize(level.full_kbps, level.kbps if level.viewers else 0)
         self._level, self._rank = level, level.rank
         level.take(number, old)
         self._tell()

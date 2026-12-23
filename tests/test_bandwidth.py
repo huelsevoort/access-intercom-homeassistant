@@ -66,6 +66,16 @@ def test_a_smaller_picture_is_better_than_a_large_one_with_few_bits() -> None:
     assert [view.adapt(100) for _ in range(20)][-1] == 180
 
 
+def test_who_comes_back_to_the_others_takes_nothing_from_them() -> None:
+    view = Bandwidth(6000, 6000)
+    view.adapt(50)
+    view.resize(2160, 1500)
+    assert view.kbps == 2160
+    view.resize(6000, 5000)
+    assert view.kbps == 5000
+    assert view.adapt(0) == 6000
+
+
 def test_a_larger_picture_is_tried_less_often_each_time() -> None:
     view = Bandwidth(540, 540)
 
