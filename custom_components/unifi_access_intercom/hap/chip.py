@@ -2133,20 +2133,20 @@ class Way:
         self._thread.join()
 
     def _run(self) -> None:
-        waiting = self._waiting
-        until = 0.0
+        lot = 0
         with self._in, self._out:
             while True:
-                if waiting:
+                if self._waiting:
                     time.sleep(LOT_S)
                 else:
-                    waiting.append(self._in.recv(PACKET_SIZE))
-                    until = time.monotonic() + SPREAD_S
+                    self._waiting.append(self._in.recv(PACKET_SIZE))
+                    lot = LEAST_PACKETS
                 if self._take():
-                    until = time.monotonic() + SPREAD_S
-                lots = max(1.0, (until - time.monotonic()) / LOT_S)
-                count = max(LEAST_PACKETS, math.ceil(len(waiting) / lots))
-                if not self._send(count):
+                    # It stays at that, also if this thread had to wait: to make up
+                    # for the time would be a rush again.
+                    share = math.ceil(len(self._waiting) * LOT_S / SPREAD_S)
+                    lot = max(LEAST_PACKETS, share)
+                if not self._send(lot):
                     return
 
     def _take(self) -> bool:
@@ -2158,9 +2158,9 @@ class Way:
                 self._waiting.append(packet)
         return len(self._waiting) > before
 
-    def _send(self, count: int) -> bool:
+    def _send(self, lot: int) -> bool:
         """Send so many; False after the last one."""
-        for _ in range(min(count, len(self._waiting))):
+        for _ in range(min(lot, len(self._waiting))):
             if not (packet := self._waiting.popleft()):
                 return False
             # A viewer who is gone ends the live view by saying nothing more.

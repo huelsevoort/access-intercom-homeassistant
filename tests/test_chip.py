@@ -671,6 +671,23 @@ def test_the_packets_of_a_keyframe_do_not_come_all_at_once(
     way.end()
 
 
+def test_a_sender_that_had_to_wait_does_not_hurry(
+    controller: socket.socket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a busy Pi it gets its turn late. The rest in one go would be a rush."""
+    slow = MagicMock(sleep=lambda _seconds: time.sleep(0.01))
+    monkeypatch.setattr(chip, "time", slow)
+    way = chip.Way(*controller.getsockname())
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ffmpeg:
+        for _ in range(100):
+            ffmpeg.sendto(b"packet", ("127.0.0.1", way.port))
+    began = time.monotonic()
+    for _ in range(100):
+        controller.recv(2048)
+    # Not more than 8 at a time.
+    assert time.monotonic() - began > 11 * 0.01
+
+
 def test_a_controller_that_is_gone_does_not_end_the_way() -> None:
     # Port 0 is refused by the system.
     way = chip.Way("127.0.0.1", 0)
