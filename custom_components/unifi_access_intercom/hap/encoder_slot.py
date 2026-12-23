@@ -81,6 +81,8 @@ class EncoderSlot:
         ``look`` does if the video chip can give the video a look.
         """
         self._night = night
+        # Turned off for now in Apple Home; what it learned stays.
+        self.night_off = False
         self._always = always
         self._look = look
         self._is_dark = is_dark
@@ -112,7 +114,7 @@ class EncoderSlot:
     @property
     def dark(self) -> bool:
         """Whether pictures need the night look now (snapshots need no claim)."""
-        return self._night and self._is_dark()
+        return self._night and not self.night_off and self._is_dark()
 
     @property
     def paused(self) -> bool:

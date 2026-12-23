@@ -19,6 +19,8 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 from custom_components.unifi_access_intercom.const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
+    CONF_HOMEKIT_CONTACT,
+    CONF_HOMEKIT_HOLD,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
     CONF_LIVE_OTHERS_AWAY,
@@ -124,11 +126,18 @@ async def test_reconfigure_doorbell_lock(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.subentries.async_configure(
         result["flow_id"],
-        {CONF_CALL_TARGET: CALL_TARGET_IDS[0], CONF_HOMEKIT_LOCK: False},
+        {
+            CONF_CALL_TARGET: CALL_TARGET_IDS[0],
+            CONF_HOMEKIT_LOCK: False,
+            CONF_HOMEKIT_HOLD: True,
+        },
     )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
-    assert entry.subentries[subentry_id].data[CONF_HOMEKIT_LOCK] is False
+    data = entry.subentries[subentry_id].data
+    assert data[CONF_HOMEKIT_LOCK] is False
+    assert data[CONF_HOMEKIT_HOLD] is True
+    assert data[CONF_HOMEKIT_CONTACT] is False
 
 
 @pytest.mark.usefixtures("targets")

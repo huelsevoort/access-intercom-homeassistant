@@ -84,7 +84,7 @@ def running(pids: Path) -> list[int]:
 
 
 def make_doorbell(
-    tmp_path: Path, notes: list[str], *, lock: bool = False
+    tmp_path: Path, notes: list[str], *, lock: bool = False, **hooks: Any
 ) -> IntercomDoorbell:
     server = DoorbellServer(
         name="Test",
@@ -92,7 +92,7 @@ def make_doorbell(
         address="127.0.0.1",
         port=0,
         persist_file=str(tmp_path / "state"),
-        hooks=DoorbellHooks(note=notes.append),
+        hooks=DoorbellHooks(note=notes.append, **hooks),
         lock=lock,
         pictures=CameraPicture(lambda: Sources(HIGH, MEDIUM, LOW)),
         info=module.AccessoryInfo(),
@@ -167,6 +167,27 @@ async def test_a_paired_controller_finds_everything_where_it_was(
     known = KNOWN if lock else KNOWN[:-1]
     more = tuple((STREAM, 1000 * i, 7) for i in range(1, module.STREAMS))
     assert tuple(found) == known + more
+
+
+async def test_what_came_later_leaves_the_known_numbers_alone(
+    tmp_path: Path, notes: list[str]
+) -> None:
+    doorbell = make_doorbell(
+        tmp_path,
+        notes,
+        lock=True,
+        hold=AsyncMock(),
+        contact_name="Contact",
+        night_vision=lambda _on: None,
+    )
+    services = {s["iid"]: s for s in doorbell.to_HAP()["services"]}
+    for kind, first, length in KNOWN:
+        numbers = [c["iid"] for c in services[first]["characteristics"]]
+        assert services[first]["type"] == kind
+        assert numbers[:length] == list(range(first + 1, first + 1 + length))
+        assert numbers[length:] == ([900] if kind == "21A" else [])
+    assert services[10000]["type"] == "45"
+    assert services[11000]["type"] == "80"
 
 
 async def test_several_controllers_watch_at_the_same_time(

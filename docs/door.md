@@ -6,7 +6,7 @@ A **Door** in Home Assistant is a door in UniFi Access that an Intercom releases
 
 ## Unlock and door position
 
-The **lock** shows whether the Door is locked, and the **door position** whether it is open. The console pushes both as they change.
+The **lock** shows whether the Door is locked, and the **door position** whether it is open. The console pushes both as they change. Without a door position sensor at the Door, UniFi Access may always report it as open.
 
 *Unlock* opens the Door once, and the console locks it again. The system log of UniFi Access names "Home Assistant" as who unlocked it, or "HomeKit" if it was unlocked in Apple Home.
 

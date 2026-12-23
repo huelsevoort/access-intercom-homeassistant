@@ -111,6 +111,21 @@ The Intercom turns its microphone off while it plays your voice, so you and the 
 
 The lock of the Door appears next to the doorbell and in its notification. It unlocks the Door once, and the console locks it again. The system log of UniFi Access names "HomeKit" as who unlocked it.
 
+If somebody opens the Door in another way, for example with Touch Pass or at an Intercom Viewer, the console releases it for a few seconds only. Apple Home does not show that, as it would send two notifications each time. If the Door stays unlocked for more than 30 seconds, or a [lock rule](door.md#lock-rules) keeps it unlocked, Apple Home shows the lock as open.
+
+### Keep the Door unlocked
+
+A second lock, **Keep unlocked**, can keep the Door unlocked, for example while guests arrive. Unlock it and the Door stays unlocked. Lock it and the Door returns to its schedule in UniFi Access. It also shows if somebody chose *Keep unlocked* or a timed unlock elsewhere. It is off at first; you turn it on with **Second lock to keep the Door unlocked** when you add or [change](#change-or-remove-a-doorbell) a doorbell.
+
+It is a lock and not a switch, so that a command for all switches does not leave the Door open.
+
+> [!WARNING]
+> Everyone who can control your home in Apple Home can keep the Door unlocked with it.
+
+### Door contact
+
+If a door position sensor is wired to UniFi Access, Apple Home can show whether the Door is open and use that in automations. Turn on **Door contact** in the same place. Without such a sensor, the Door may always count as open. You see what UniFi Access reports at the **door position** in Home Assistant.
+
 ### Preview sharpness
 
 Apple Home shrinks a preview until it fits in 640x360 pixels and then fills the tile with it. Of a portrait picture only 270 pixels of width would be left. The tile shows just the middle anyway, so the integration sends exactly that part, in 640x360. Notifications still get the whole picture.
@@ -129,6 +144,8 @@ The crop applies to the tile and the notification in Apple Home. Live video and 
 ### Night picture
 
 At night, the Intercom's picture is almost black. The option **Night picture** makes the live view and the previews brighter and removes noise. Recordings stay as they are. You turn it on in the [options](setup.md#options). It then works while the sun is more than 6 degrees below the horizon.
+
+With the option on, the camera also offers the setting **Night Vision** to Apple Home. It turns the night picture off and on without deleting what the integration has learned, for all HomeKit doorbells. A live view that is already open stays as it is.
 
 The video has to be encoded again for this. While a live view is open, that takes about one and a half processor cores of a Raspberry Pi 4 if the Pi's video chip can be used, and about two if not. On a Raspberry Pi 4 it takes hardly more for [several devices](#several-viewers) at once. The live view has 960x1280 pixels at 15 pictures per second. The video chip makes it of the High channel, which has much more detail in the dark than Medium. Without the chip it is made of Medium if you added a UniFi OS API key, and otherwise has 768x1024 pixels.
 
@@ -219,7 +236,7 @@ You can use the Bridge instead of a HomeKit doorbell, but then you have no Talkb
 
 ## Change or remove a doorbell
 
-To add or remove the lock, open the menu of the doorbell on the page of the integration and select **Reconfigure**. This changes the accessory in Apple Home, so turn recording off and on again in the Home app afterwards.
+To add or remove the locks or the door contact, open the menu of the doorbell on the page of the integration and select **Reconfigure**. This changes the accessory in Apple Home, so turn recording off and on again in the Home app afterwards.
 
 To remove a doorbell, delete it on the page of the integration, which also deletes its pairing, and then remove it in the Home app.
 
