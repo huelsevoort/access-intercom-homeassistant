@@ -231,6 +231,40 @@ NIGHT_MAX_KBPS: Final = 4000
 # Values tuned on a real night recording of the Intercom.
 _NIGHT_LIFT: Final = "pow(max((val-64)/876-0.015,0)/0.985,0.4)"
 _NIGHT_COLOUR: Final = 1.5
+# How strongly that filter denoises: within a picture (brightness, colour) and
+# over time (the same). It leans on what it has seen, which is nothing when a live
+# view starts: the first picture stayed visible for seconds, and the camera
+# compresses the dark into blocks of 16x16. So it learns fast at first and smooths
+# more within the picture, from the picture with this number on. That is free.
+# Values tuned on three minutes of a real night, at three starts.
+_DENOISE: Final = (2, 4, 15, 25)
+_STARTING: Final[dict[int, tuple[float, float, float, float]]] = {
+    0: (12, 4, 1, 1.7),
+    2: (8, 4, 2, 3.3),
+    4: (5, 4, 4, 6.7),
+    6: (3, 4, 4, 6.7),
+    8: (2, 4, 8, 13),
+    16: _DENOISE,
+}
+
+
+def _denoise_from_start() -> str:
+    """Return the filter that denoises over time, for a video that starts now."""
+    names = "luma_spatial", "chroma_spatial", "luma_tmp", "chroma_tmp"
+    changes: list[str] = []
+    last: tuple[float, ...] = _DENOISE
+    for number, values in _STARTING.items():
+        orders = ",".join(
+            f"hqdn3d@time {name} {value}"
+            for name, value, old in zip(names, values, last, strict=True)
+            if value != old
+        )
+        # Half a picture early, so that rounding does not matter.
+        changes.append(f"{max(0, number - 0.5) / NIGHT_FPS:.3f} {orders}")
+        last = values
+    # An FFmpeg that cannot change the filter goes on with the usual values.
+    usual = ":".join(map(str, _DENOISE))
+    return f"sendcmd=c='{';'.join(changes)}',hqdn3d@time={usual}"
 
 
 def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False) -> str:
@@ -242,8 +276,11 @@ def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False)
     with and is smoothed in itself.
     """
     more = 1 + look.denoise / LIMIT
-    first, last = "hqdn3d=2:4:15:25", f"hqdn3d={8 * more:g}:0:{8 * more:g}:0"
-    if still:
+    first = f"hqdn3d={':'.join(map(str, _DENOISE))}"
+    last = f"hqdn3d={8 * more:g}:0:{8 * more:g}:0"
+    if live:
+        first = _denoise_from_start()
+    elif still:
         first, last = "hqdn3d=8:8:0:0", f"nlmeans=s={5 * more:g}:p=7:r=11"
     u, v = (
         f"{512 + 4 * move:g}+(val-512)*{_NIGHT_COLOUR * look.colour:g}"

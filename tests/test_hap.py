@@ -988,6 +988,37 @@ def test_night_look_brightens_shadows_and_keeps_black() -> None:
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+def test_the_first_picture_of_a_live_night_picture_is_soon_forgotten() -> None:
+    """The real filter: the camera's blocks are in the first picture only."""
+
+    def blocks(filters: str) -> list[int]:
+        # Every other block of the first picture is two levels brighter.
+        block = "22+2*eq(N,0)*mod(floor(X/16)+floor(Y/16),2)"
+        out = subprocess.run(  # noqa: S603
+            [
+                *("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"),
+                (
+                    f"color=black:s=96x128:r=15:d=2,format=yuv420p,"
+                    f"geq=lum='{block}':cb=128:cr=128,{filters}"
+                ),
+                *("-f", "rawvideo", "-"),
+            ],
+            check=True,
+            capture_output=True,
+        ).stdout
+        size = 96 * 128 * 3 // 2
+        pictures = [out[at : at + size] for at in range(0, len(out), size)]
+        assert len(pictures) == 30
+        middle = 96 * 72
+        return [abs(p[middle + 40] - p[middle + 56]) for p in pictures]
+
+    before, now = blocks(night_look()), blocks(night_look(live=True))
+    assert min(before[:6]) > 3
+    assert max(now) <= 2
+    assert now[-1] == 0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
 async def test_a_night_picture_from_the_buffer_skips_to_now() -> None:
     """The real filter: 6 s of video at once, or as fast as a camera sends it."""
 
