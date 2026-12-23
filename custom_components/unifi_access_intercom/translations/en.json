@@ -426,7 +426,7 @@
           "motion_sensitivity": "Higher reacts to smaller changes in the picture.",
           "motion_hold_s": "After the last movement. A longer time makes recordings in Apple Home longer and gives fewer, but longer ones.",
           "recording_lead_s": "At least this long. The video can only begin at certain points, so it is up to 5 seconds more.",
-          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. Live view costs about two CPU cores of a Raspberry Pi 4 while a live view is open, so only one view at a time gets it. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
+          "night_picture": "In the dark, denoise and brighten the HomeKit live view and preview pictures. While someone is watching, the live view costs about two CPU cores of a Raspberry Pi 4. There, every device that is watching gets it. On other machines, only one live view at a time does. HKSV recordings stay unchanged. After a day or two, night previews also show fine edges of roofs, fences and paving learned by day, except where something is in the way. Those edges are not proof of what was there at night."
         }
       },
       "live": {
