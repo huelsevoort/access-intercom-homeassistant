@@ -22,7 +22,7 @@ from functools import partial
 from http import HTTPStatus
 from ipaddress import ip_interface
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import pyqrcode
 from aiohttp import web
@@ -38,15 +38,23 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_send,
 )
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
-from homeassistant.helpers.storage import STORAGE_DIR
+from homeassistant.helpers.storage import STORAGE_DIR, Store
 from homeassistant.util import dt as dt_util
 from pyhap.loader import get_loader
-from unifi_access_intercom import AccessLogEntry, Device, Door, UnifiAccessError
+from unifi_access_intercom import (
+    AccessLogEntry,
+    Device,
+    Door,
+    LockRuleType,
+    UnifiAccessError,
+)
 
 from .call_targets import call_targets_signal
 from .const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
+    CONF_HOMEKIT_CONTACT,
+    CONF_HOMEKIT_HOLD,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
     CONF_LIVE_OTHERS_AWAY,
@@ -111,6 +119,11 @@ RETRY_MIN_S: Final = 30.0
 RETRY_MAX_S: Final = 1800.0
 # Motion rings no more often than this.
 MOTION_RING_S: Final = 60.0
+# Names in Apple Home; there the owner can change them.
+DOOR_NAMES: Final = {
+    "en": ("Keep unlocked", "Door contact"),
+    "de": ("Tür offen halten", "Türkontakt"),
+}
 _FIRMWARE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 
@@ -139,6 +152,11 @@ def persist_file(hass: HomeAssistant, entry_id: str, subentry_id: str) -> str:
     return hass.config.path(
         STORAGE_DIR, f"{DOMAIN}.{entry_id}.homekit.{subentry_id}.state"
     )
+
+
+def settings_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+    """Where it is kept what was set in the camera's settings in Apple Home."""
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.homekit.settings")
 
 
 def homekit_firmware(raw: str | None) -> str | None:
@@ -240,6 +258,9 @@ class HomeKitDoorbells:
         self.info_cards = InfoCards(hass, entry)
         self._unsubs: list[Callable[[], None]] = []
         self._door_open: bool | None = None
+        self._settings = settings_store(hass, entry.entry_id)
+        self._night_off = False
+        self._muted: set[str] = set()
         self._prebuffer: TsPrebuffer | None = None
         self._night_buffer: TsPrebuffer | None = None
         self._note = coordinator.journal.note("homekit")
@@ -313,6 +334,11 @@ class HomeKitDoorbells:
                         self.hass, self._async_follow_night, NIGHT_CHECK
                     )
                 )
+        stored = await self._settings.async_load() or {}
+        self._night_off = bool(stored.get("night_off"))
+        self._muted = set(stored.get("muted", ())) & {
+            subentry.subentry_id for subentry in subentries
+        }
         self.pictures = self._camera_picture()
         self.look = PictureLook(
             self.hass,
@@ -382,7 +408,7 @@ class HomeKitDoorbells:
             fetch_small=self.protect.small_snapshot
             if self.protect.configured
             else None,
-            dark=lambda: self.encoder is not None and self.encoder.dark,
+            dark=self._night_now,
             night_live=self._night_live,
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             crop=partial(entry_crop, self.entry),
@@ -419,7 +445,8 @@ class HomeKitDoorbells:
             self.entry.async_create_background_task(
                 self.hass, self.encoder.probe(), "homekit video encoder probe"
             )
-        if night:
+        if night and self.encoder is not None:
+            self.encoder.night_off = self._night_off
             self.day_detail = DayDetail(
                 self.hass,
                 self.entry.entry_id,
@@ -438,6 +465,37 @@ class HomeKitDoorbells:
     def _is_dark(self) -> bool:
         return self._sun_elevation() < DARK_SUN_ELEVATION
 
+    def _night_now(self) -> bool:
+        """Whether pictures get the night look now."""
+        return self.encoder is not None and self.encoder.dark
+
+    @callback
+    def _set_night_vision(self, on: bool) -> None:  # noqa: FBT001
+        """Follow the night vision setting of one doorbell, for all of them.
+
+        A live view that runs stays as it is.
+        """
+        self._night_off = not on
+        if self.encoder is not None:
+            self.encoder.night_off = self._night_off
+        self._save_settings()
+        for doorbell in self.doorbells.values():
+            doorbell.server.accessory.set_night_vision(on)
+
+    @callback
+    def _set_muted(self, subentry_id: str, muted: bool) -> None:  # noqa: FBT001
+        """Remember whether a doorbell is silenced; it obeys by itself."""
+        if muted:
+            self._muted.add(subentry_id)
+        else:
+            self._muted.discard(subentry_id)
+        self._save_settings()
+
+    def _save_settings(self) -> None:
+        self._settings.async_delay_save(
+            lambda: {"night_off": self._night_off, "muted": sorted(self._muted)}, 1
+        )
+
     def _night_live(self) -> bool:
         """Whether somebody watches the night picture, which takes most of the CPU."""
         return self.encoder is not None and self.encoder.active and self.encoder.dark
@@ -451,7 +509,7 @@ class HomeKitDoorbells:
         buffer, day = self._night_buffer, self._prebuffer
         if buffer is None or day is None:
             return
-        if day.running and self.protect.sources.medium and self._is_dark():
+        if day.running and self.protect.sources.medium and self._night_now():
             buffer.start()
         elif not buffer.pull.watched:  # a live view goes on until it ends
             await buffer.stop()
@@ -528,8 +586,19 @@ class HomeKitDoorbells:
         subentry_id = subentry.subentry_id
         port = int(subentry.data[CONF_HOMEKIT_PORT])
         has_lock = bool(subentry.data.get(CONF_HOMEKIT_LOCK, True))
+        hold_name, contact_name = DOOR_NAMES.get(
+            self.hass.config.language, DOOR_NAMES["en"]
+        )
         hooks = DoorbellHooks(
             unlock=self._unlock if has_lock else None,
+            hold=self._hold if subentry.data.get(CONF_HOMEKIT_HOLD) else None,
+            hold_name=hold_name,
+            contact_name=contact_name
+            if subentry.data.get(CONF_HOMEKIT_CONTACT)
+            else None,
+            night_vision=self._set_night_vision
+            if self.entry.options.get(CONF_NIGHT_PICTURE, False)
+            else None,
             open_talkback=self.protect.talkback if self.protect.configured else None,
             gain_db=self._gain,
             recording_lead_s=self._lead_s,
@@ -538,6 +607,7 @@ class HomeKitDoorbells:
             look=self._look_now,
             night_buffer=self._night_buffer,
             quality=await self._async_live_quality(),
+            on_mute=partial(self._set_muted, subentry_id),
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -566,6 +636,8 @@ class HomeKitDoorbells:
             loader=await self.hass.async_add_executor_job(get_loader),
         )
         await self.hass.async_add_executor_job(server.setup)
+        server.accessory.set_night_vision(not self._night_off)
+        server.accessory.set_muted(subentry_id in self._muted)
         try:
             await server.async_start()
         except OSError as err:
@@ -713,9 +785,12 @@ class HomeKitDoorbells:
         opened = door.is_open is True and self._door_open is False
         self._door_open = door.is_open
         for doorbell in self.doorbells.values():
-            doorbell.server.accessory.set_door_locked(door.is_locked)
+            acc = doorbell.server.accessory
+            acc.set_door_locked(door.is_locked, held=self._held)
+            acc.set_held(self._held)
+            acc.set_door_open(door.is_open)
             if opened:
-                doorbell.server.accessory.pulse_motion("door")
+                acc.pulse_motion("door")
 
     @callback
     def _handle_motion(self, motion: bool) -> None:  # noqa: FBT001
@@ -805,6 +880,32 @@ class HomeKitDoorbells:
             _LOGGER.warning("HomeKit could not unlock the Door", exc_info=True)
             raise
 
+    @property
+    def _held(self) -> bool:
+        """Whether a lock rule keeps the Door unlocked."""
+        door = self.door
+        rule = self.coordinator.lock_rules.get(door.id) if door else None
+        return rule is not None and rule.type in {
+            LockRuleType.KEEP_UNLOCK,
+            LockRuleType.CUSTOM,
+        }
+
+    async def _hold(self, on: bool) -> None:  # noqa: FBT001
+        """Keep the Door unlocked, or return it to its schedule."""
+        door = self.door
+        if door is None:
+            msg = "no Door at this Intercom"
+            raise RuntimeError(msg)
+        if on is self._held:  # nor end a rule that keeps it locked
+            return
+        rule = LockRuleType.KEEP_UNLOCK if on else LockRuleType.RESET
+        try:
+            await self.coordinator.client.set_lock_rule(door.id, rule, interval=None)
+        except UnifiAccessError:
+            _LOGGER.warning("HomeKit could not set the lock rule", exc_info=True)
+            raise
+        await self.coordinator.async_refresh_lock_rule(door.id)
+
     # ------------------------------------------------------- diagnostics ---
 
     def _scene_state(self) -> dict[str, object] | None:
@@ -825,7 +926,7 @@ class HomeKitDoorbells:
         """State of the doorbells, without codes, keys or addresses."""
         now = dt_util.utcnow().timestamp()
         doorbells = []
-        for doorbell in self.doorbells.values():
+        for subentry_id, doorbell in self.doorbells.items():
             acc = doorbell.server.accessory
             status = acc.status
             lives = (view.facts() for view in status.live.recent)
@@ -834,11 +935,18 @@ class HomeKitDoorbells:
                     "paired": doorbell.server.paired,
                     "port": doorbell.subentry.data[CONF_HOMEKIT_PORT],
                     "lock": bool(doorbell.subentry.data.get(CONF_HOMEKIT_LOCK, True)),
+                    "keep_unlocked": bool(
+                        doorbell.subentry.data.get(CONF_HOMEKIT_HOLD)
+                    ),
+                    "door_contact": bool(
+                        doorbell.subentry.data.get(CONF_HOMEKIT_CONTACT)
+                    ),
                     "last_controller_seconds_ago": (
                         round(now - status.last_controller_at)
                         if status.last_controller_at
                         else None
                     ),
+                    "silenced": subentry_id in self._muted,
                     "rings": status.rings,
                     "rings_redelivered": status.rings_redelivered,
                     "rings_undelivered": status.rings_undelivered,
@@ -863,6 +971,7 @@ class HomeKitDoorbells:
             "night_picture": (
                 {
                     "dark": self._is_dark(),
+                    "off_in_apple_home": self._night_off,
                     "active": self.encoder.active,
                     # Tried only if cards by day or a look need it.
                     "video_chip": self.encoder.chip,

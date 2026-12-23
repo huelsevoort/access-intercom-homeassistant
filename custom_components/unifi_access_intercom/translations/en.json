@@ -476,18 +476,28 @@
           "description": "The Call target becomes its own HomeKit video doorbell: Rings, live video, HKSV and Talkback. After adding it, a notification shows the setup code. If you also use the HomeKit Bridge, exclude this integration's entities there so the door does not show up twice.",
           "data": {
             "call_target_id": "Call target",
-            "lock": "Door lock on the doorbell"
+            "lock": "Door lock on the doorbell",
+            "keep_unlocked": "Second lock to keep the Door unlocked",
+            "door_contact": "Door contact"
           },
           "data_description": {
-            "lock": "Shows the Door as a lock tile next to the doorbell, so you can open it from the notification."
+            "lock": "Shows the Door as a lock tile next to the doorbell, so you can open it from the notification.",
+            "keep_unlocked": "Unlocking this lock in Apple Home keeps the Door unlocked until you lock it again. Everyone who can control your home can do that.",
+            "door_contact": "Shows whether the Door is open. Only useful if a door position sensor is wired to UniFi Access."
           }
         },
         "reconfigure": {
           "title": "Change the HomeKit doorbell",
-          "description": "Pick the Call target whose Rings this doorbell passes on; the pairing with Apple Home stays. Changing the lock changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
+          "description": "Pick the Call target whose Rings this doorbell passes on; the pairing with Apple Home stays. Changing the locks or the door contact changes the accessory in Apple Home: afterwards turn recording off and on again in the Home app.",
           "data": {
             "call_target_id": "Call target",
-            "lock": "Door lock on the doorbell"
+            "lock": "Door lock on the doorbell",
+            "keep_unlocked": "Second lock to keep the Door unlocked",
+            "door_contact": "Door contact"
+          },
+          "data_description": {
+            "keep_unlocked": "Unlocking this lock in Apple Home keeps the Door unlocked until you lock it again. Everyone who can control your home can do that.",
+            "door_contact": "Shows whether the Door is open. Only useful if a door position sensor is wired to UniFi Access."
           }
         }
       },

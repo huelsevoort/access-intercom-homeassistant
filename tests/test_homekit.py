@@ -42,12 +42,14 @@ from pytest_homeassistant_custom_component.common import (
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
 )
-from unifi_access_intercom import UnifiAccessError
+from unifi_access_intercom import LockRule, LockRuleType, Topology, UnifiAccessError
 
 from custom_components.unifi_access_intercom import protect_camera
 from custom_components.unifi_access_intercom.const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
+    CONF_HOMEKIT_CONTACT,
+    CONF_HOMEKIT_HOLD,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
     CONF_LIVE_OTHERS_AWAY,
@@ -156,6 +158,7 @@ def homekit_entry(
     *,
     port: int,
     lock: bool = True,
+    shows: dict[str, bool] | None = None,
     options: dict[str, Any] | None = None,
     protect: bool = False,
     camera: bool = True,
@@ -180,6 +183,7 @@ def homekit_entry(
                 data={
                     CONF_CALL_TARGET: CALL_TARGET_IDS[0],
                     CONF_HOMEKIT_LOCK: lock,
+                    **(shows or {}),
                     CONF_HOMEKIT_PORT: port,
                 },
             )
@@ -439,7 +443,7 @@ async def test_door_follows_the_topology_and_counts_as_motion(
     )
     await hass.async_block_till_done()
     assert acc._lock_current is not None
-    assert acc._lock_current.value == 0
+    assert acc._lock_current.value == 1  # it may be over in some seconds
     assert not acc.status.motion_sources
     coordinator.async_set_updated_data(
         coordinator.data.with_door_state(DOOR_ID, is_locked=True, is_open=True)
@@ -455,6 +459,182 @@ async def test_door_follows_the_topology_and_counts_as_motion(
     mock_stream[0].push(log_frame("NFC", "user", door="door-elsewhere"))
     await hass.async_block_till_done()
     assert not acc.status.motion_sources
+
+
+def door_state(homekit: HomeKitDoorbells, *, locked: bool, opened: bool) -> None:
+    coordinator = homekit.coordinator
+    coordinator.async_set_updated_data(
+        coordinator.data.with_door_state(DOOR_ID, is_locked=locked, is_open=opened)
+    )
+
+
+async def test_a_release_from_elsewhere_shows_only_if_it_lasts(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(module, "LASTING_S", 0.2)
+    homekit, client, iids = paired
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc._lock_current is not None
+
+    def shown() -> int:
+        assert acc._lock_current is not None
+        return int(acc._lock_current.value)
+
+    door_state(homekit, locked=False, opened=False)
+    door_state(homekit, locked=True, opened=False)
+    await asyncio.sleep(0.3)
+    assert shown() == 1
+    door_state(homekit, locked=False, opened=False)
+    await asyncio.sleep(0.3)
+    assert shown() == 0
+    door_state(homekit, locked=True, opened=False)
+    assert shown() == 1
+    # Who opens it in Apple Home sees it at once, even if it was just released.
+    door_state(homekit, locked=False, opened=False)
+    assert shown() == 1
+    await client.write_characteristic(1, iids[LOCK_TARGET], 0)
+    assert shown() == 0
+    door_state(homekit, locked=True, opened=False)
+    assert shown() == 1
+    await client.write_characteristic(1, iids[LOCK_TARGET], 0)
+    door_state(homekit, locked=False, opened=False)
+    assert shown() == 0
+
+
+def lock_rule(kind: LockRuleType) -> LockRule:
+    return LockRule(kind, None, None)
+
+
+async def test_second_lock_keeps_the_door_unlocked(
+    hass: HomeAssistant, named_targets: MagicMock
+) -> None:
+    hass.config.language = "de"
+    named_targets.set_lock_rule = AsyncMock()
+    schedule = lock_rule(LockRuleType.RESET)
+    named_targets.get_lock_rule = AsyncMock(return_value=schedule)
+    entry = homekit_entry(port=free_port(), shows={CONF_HOMEKIT_HOLD: True})
+    homekit = await setup(hass, entry)
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc._hold_target is not None
+    assert acc._hold_target.service is not None
+    name = acc._hold_target.service.get_characteristic("Name")
+    assert name.value == "Tür offen halten"
+
+    def shown() -> tuple[int, int]:
+        assert acc._hold_current is not None
+        assert acc._hold_target is not None
+        return acc._hold_current.value, acc._hold_target.value
+
+    assert shown() == (1, 1)
+    # Already so: a rule that keeps the Door locked is not ended.
+    await acc._set_hold(1)
+    named_targets.set_lock_rule.assert_not_awaited()
+
+    named_targets.get_lock_rule.return_value = lock_rule(LockRuleType.KEEP_UNLOCK)
+    await acc._set_hold(0)
+    named_targets.set_lock_rule.assert_awaited_once_with(
+        DOOR_ID, LockRuleType.KEEP_UNLOCK, interval=None
+    )
+    assert shown() == (0, 0)
+    door_state(homekit, locked=False, opened=False)
+    assert acc._lock_current is not None
+    assert acc._lock_current.value == 0  # at once, as it is known to last
+
+    named_targets.set_lock_rule.side_effect = UnifiAccessError("offline")
+    acc._hold_target.value = 1
+    with pytest.raises(UnifiAccessError):
+        await acc._set_hold(1)
+    await asyncio.sleep(0)
+    assert shown() == (0, 0)
+
+    named_targets.set_lock_rule.side_effect = None
+    named_targets.get_lock_rule.return_value = schedule
+    await acc._set_hold(1)
+    assert named_targets.set_lock_rule.await_args.args[1] is LockRuleType.RESET
+    assert shown() == (1, 1)
+
+    homekit.coordinator.async_set_updated_data(Topology((), (), (), (), ()))
+    with pytest.raises(RuntimeError):
+        await acc._set_hold(0)
+
+
+async def test_door_contact_follows_the_door(
+    hass: HomeAssistant, named_targets: MagicMock
+) -> None:
+    entry = homekit_entry(port=free_port(), shows={CONF_HOMEKIT_CONTACT: True})
+    homekit = await setup(hass, entry)
+    contact = homekit.doorbells[SUBENTRY_ID].server.accessory._contact
+    assert contact is not None
+    for opened in (True, False):
+        door_state(homekit, locked=True, opened=opened)
+        assert contact.value == int(opened)
+
+
+async def test_a_silenced_doorbell_records_but_does_not_ring(
+    hass: HomeAssistant, named_targets: MagicMock
+) -> None:
+    entry = homekit_entry(port=free_port())
+    homekit = await setup(hass, entry)
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    bell = MagicMock()
+    with patch.object(acc, "_bell", bell):
+        await acc._mute.delegate.on_set(True, MagicMock())
+        acc._mute.set_value(True)
+        acc.ring()
+        assert acc.status.motion_sources == {"ring"}
+        bell.set_value.assert_not_called()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    homekit = entry.runtime_data.homekit
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc._mute.value is True
+    assert homekit.as_diagnostics()["doorbells"][0]["silenced"] is True
+    await acc._mute.delegate.on_set(False, MagicMock())
+    acc._mute.set_value(False)
+    with (
+        patch.object(acc, "_bell", bell),
+        patch.object(acc, "_bell_listeners", return_value=True),
+    ):
+        acc.ring()
+    bell.set_value.assert_called_once_with(0)
+
+
+async def test_night_vision_in_apple_home_turns_the_night_picture_off(
+    hass: HomeAssistant, named_targets: MagicMock
+) -> None:
+    entry = homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
+    homekit = await setup(hass, entry)
+    write = AsyncMock()
+
+    def setting(doorbells: HomeKitDoorbells) -> Any:
+        char = doorbells.doorbells[SUBENTRY_ID].server.accessory._night_vision
+        assert char is not None
+        return char
+
+    char = setting(homekit)
+    assert await char.delegate.on_get(MagicMock(characteristic=char)) is True
+    with night_time():
+        assert homekit._night_now()
+        await char.delegate.on_set(False, write)
+        assert char.value is False
+        assert not homekit._night_now()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    # It stays off after a restart, and what was learned is still there.
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    homekit = entry.runtime_data.homekit
+    char = setting(homekit)
+    assert char.value is False
+    assert homekit.day_detail is not None
+    with night_time():
+        assert not homekit._night_now()
+        await char.delegate.on_set(True, write)
+        assert homekit._night_now()
 
 
 async def test_live_view_snapshot_and_talkback(
@@ -1009,6 +1189,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         diagnostics = homekit.as_diagnostics()
         assert diagnostics["night_picture"] == {
             "dark": True,
+            "off_in_apple_home": False,
             "active": True,
             "video_chip": False,
             "video_chip_look": False,

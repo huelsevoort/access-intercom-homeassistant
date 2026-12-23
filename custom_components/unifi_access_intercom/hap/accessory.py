@@ -5,7 +5,8 @@ when the hub sees a changed supported recording configuration it drops its
 selection and recording stays off until the owner toggles it in the Home
 app (#21, live test 4). So every service is added in a fixed order, and
 the Speaker (Talkback) is always there, even before a Protect API key is
-set. Only the lock follows an option of the doorbell. What later releases add
+set. Only the locks, the door contact and the night vision setting follow
+options. What later releases add
 gets numbers of its own (``Numbers``), so nothing that a paired controller
 knows changes.
 """
@@ -72,8 +73,19 @@ STREAMS: Final = 3
 STREAM_IID: Final = 1000
 # A controller starts a live view right after it was set up, or never.
 UNSTARTED_S: Final = 60.0
+# The numbers of the second lock and the door contact (``Numbers``), as if they
+# were streams, and of single settings added to a service.
+HOLD_ID: Final = 10
+CONTACT_ID: Final = 11
+NIGHT_VISION_IID: Final = 900
+MUTE_IID: Final = 901
+# A Door is released for some seconds only (10 at the first real one). That is
+# no unlocked Door, and Apple Home would report each release twice.
+LASTING_S: Final = 30.0
 LOCK_SECURED: Final = 1
 LOCK_UNSECURED: Final = 0
+CONTACT_CLOSED: Final = 0
+CONTACT_OPEN: Final = 1
 
 # Width, height, fps. The first is the Intercom's own high channel (portrait);
 # iOS asks for the landscape sizes and letterboxes the copied picture (#21).
@@ -105,6 +117,16 @@ class DoorbellHooks:
 
     # Unlock the Door; raise to refuse. None: no lock on this doorbell.
     unlock: Callable[[], Awaitable[None]] | None = None
+    # Keep the Door unlocked (True) or end that; None: no such lock.
+    hold: Callable[[bool], Awaitable[None]] | None = None
+    hold_name: str = "Keep unlocked"
+    # The name of the door contact; None: no such sensor.
+    contact_name: str | None = None
+    # Turn the night picture on or off in the camera's settings; None: no such
+    # setting.
+    night_vision: Callable[[bool], None] | None = None
+    # Remember whether Apple Home silenced this doorbell.
+    on_mute: Callable[[bool], None] = lambda _muted: None
     # Open a Protect talkback session; None until an API key is set.
     open_talkback: SessionOpener | None = None
     # Gain for the Intercom's microphone, live and recorded.
@@ -162,31 +184,54 @@ class _LockTarget(CharacteristicDelegate):
         return context.characteristic.value
 
     async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
-        """Unlock (or refuse)."""
+        """Unlock, lock or refuse."""
         await self._on_set(int(value))
+
+
+class _Setting(CharacteristicDelegate):
+    """Answer reads with the stored value; hand writes to the host."""
+
+    def __init__(self, on_set: Callable[[bool], None]) -> None:
+        self._on_set = on_set
+
+    async def on_get(self, context: CharReadContext) -> Any:  # noqa: ANN401
+        """Return the stored value."""
+        return context.characteristic.value
+
+    async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
+        """Pass the new setting on."""
+        self._on_set(bool(value))
 
 
 class Numbers(IIDManager):
     """Numbers the services for the controllers, which must never change.
 
-    The first releases had one stream. So the others do not count along: with
-    their own numbers, those of all other services stay what they were, with
-    and without the lock.
+    The first releases had one stream. So the others, and all that came later,
+    do not count along: with their own numbers, those of all other services stay
+    what they were, with and without the lock.
     """
 
     def __init__(self) -> None:
-        """Start at 1, and at 1000 and 2000 for the further streams."""
+        """Start at 1, and at a thousand times its id for what has one."""
         super().__init__()
-        self._streams: Counter[int] = Counter()
+        self._own: Counter[int] = Counter()
 
     @override
     def get_iid_for_obj(self, obj: Service | Characteristic) -> int:
         """Return the number for a service or something in it."""
+        if obj.display_name == "NightVision":
+            return NIGHT_VISION_IID
         service = obj if isinstance(obj, Service) else obj.service
-        stream = service.unique_id if service else None
-        if isinstance(stream, int) and stream:
-            number = stream * STREAM_IID + self._streams[stream]
-            self._streams[stream] += 1
+        if (
+            obj.display_name == "Mute"
+            and service
+            and service.display_name == "Doorbell"
+        ):
+            return MUTE_IID
+        own = service.unique_id if service else None
+        if isinstance(own, int) and own:
+            number = own * STREAM_IID + self._own[own]
+            self._own[own] += 1
             return number
         return super().get_iid_for_obj(obj)
 
@@ -298,11 +343,72 @@ class IntercomDoorbell(Camera):
                 value=LOCK_SECURED,
                 delegate=_LockTarget(self._set_lock),
             )
+        self._lasting: asyncio.TimerHandle | None = None
+        self._released_here = float("-inf")
+        self._add_hold()
+        self._add_contact()
+        self._night_vision = self._add_night_vision()
+        self._mute = self._add_char(bell, "Mute").configure_char(
+            "Mute", value=False, delegate=_Setting(self.hooks.on_mute)
+        )
         # In the order of their numbers, as they were before there were more.
         self.services.sort(key=lambda s: self.iid_manager.get_iid(s) or 0)
         self._motion_timers: dict[str, asyncio.TimerHandle] = {}
         self._redeliver: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    def _add_named(self, service: str, name: str, unique_id: int) -> Service:
+        """Add a service that Apple Home shows under a name of its own."""
+        added = self.add_preload_service(
+            service, chars=["Name", "ConfiguredName"], unique_id=unique_id
+        )
+        added.configure_char("Name", value=name)
+        added.configure_char("ConfiguredName", value=name)
+        return added
+
+    def _add_hold(self) -> None:
+        """Add a lock that is open while a lock rule keeps the Door unlocked.
+
+        A lock and not a switch: everything that switches all switches would
+        leave the Door open, and Siri asks for the iPhone to unlock a lock.
+        """
+        self._hold_current = None
+        self._hold_target = None
+        if self.hooks.hold is None:
+            return
+        service = self._add_named("LockMechanism", self.hooks.hold_name, HOLD_ID)
+        self._hold_current = service.configure_char(
+            "LockCurrentState", value=LOCK_SECURED
+        )
+        self._hold_target = service.configure_char(
+            "LockTargetState",
+            value=LOCK_SECURED,
+            delegate=_LockTarget(self._set_hold),
+        )
+
+    def _add_char(self, service: Service, name: str) -> Service:
+        """Add something to a service that has its numbers already."""
+        char = self.driver.loader.get_char(name)
+        service.add_characteristic(char)
+        char.broker = self
+        self.iid_manager.assign(char)
+        return service
+
+    def _add_contact(self) -> None:
+        self._contact = None
+        if self.hooks.contact_name is not None:
+            self._contact = self._add_named(
+                "ContactSensor", self.hooks.contact_name, CONTACT_ID
+            ).configure_char("ContactSensorState", value=CONTACT_CLOSED)
+
+    def _add_night_vision(self) -> Characteristic | None:
+        """Add the setting to what the camera has for its recordings."""
+        service = self.get_service("CameraOperatingMode")
+        if self.hooks.night_vision is None or service is None:
+            return None
+        return self._add_char(service, "NightVision").configure_char(
+            "NightVision", value=True, delegate=_Setting(self.hooks.night_vision)
+        )
 
     @property
     def sources(self) -> Sources:
@@ -322,10 +428,15 @@ class IntercomDoorbell(Camera):
     # ----------------------------------------------------------- events ---
 
     def ring(self) -> None:
-        """Ring for this doorbell's Call target: notify and count as motion."""
+        """Ring for this doorbell's Call target: notify and count as motion.
+
+        If it is silenced in Apple Home, only the recording begins.
+        """
         self.status.rings += 1
-        self._bell.set_value(0)
         self.pulse_motion("ring")
+        if self._mute.value:
+            return
+        self._bell.set_value(0)
         if not self._bell_listeners():
             if self._redeliver is not None:
                 self._redeliver.cancel()
@@ -383,11 +494,37 @@ class IntercomDoorbell(Camera):
         if bool(self.status.motion_sources) is not before:
             self.set_motion_detected(bool(self.status.motion_sources))
 
-    def set_door_locked(self, locked: bool | None) -> None:  # noqa: FBT001
-        """Follow the Door's lock relay; unknown counts as locked."""
+    def set_door_locked(
+        self,
+        locked: bool | None,  # noqa: FBT001
+        *,
+        held: bool = False,
+    ) -> None:
+        """Follow the Door's lock relay; unknown counts as locked.
+
+        A release from elsewhere shows only once it lasts, or at once if a lock
+        rule keeps the Door unlocked (``held``). One from Apple Home shows, as
+        the person who asked for it waits for the answer.
+        """
+        if self._lock_current is None:
+            return
+        if locked is not False:
+            self._show_lock(LOCK_SECURED)
+        elif held or self.driver.loop.time() - self._released_here < LASTING_S:
+            self._show_lock(LOCK_UNSECURED)
+        elif self._lasting is None and self._lock_current.value == LOCK_SECURED:
+            self._lasting = self.driver.loop.call_later(
+                LASTING_S, self._show_lock, LOCK_UNSECURED
+            )
+
+    def _show_lock(self, state: int) -> None:
+        if self._lasting is not None:
+            self._lasting.cancel()
+            self._lasting = None
         if self._lock_current is None or self._lock_target is None:
             return
-        state = LOCK_UNSECURED if locked is False else LOCK_SECURED
+        if state == LOCK_SECURED and self._lock_current.value == LOCK_UNSECURED:
+            self._released_here = float("-inf")
         self._lock_current.set_value(state)
         self._lock_target.set_value(state)
 
@@ -397,15 +534,53 @@ class IntercomDoorbell(Camera):
             # Access relocks by itself; a lock request just shows locked.
             self.driver.loop.call_soon(self._refresh_lock)
             return
+        self._released_here = self.driver.loop.time()
         try:
             await self.hooks.unlock()
         except Exception:
+            self._released_here = float("-inf")
             self.driver.loop.call_soon(self._refresh_lock)
             raise
+        if self._lasting is not None:  # somebody else had just released it
+            self._show_lock(LOCK_UNSECURED)
 
     def _refresh_lock(self) -> None:
         if self._lock_current is not None and self._lock_target is not None:
             self._lock_target.set_value(self._lock_current.value)
+
+    def set_held(self, held: bool) -> None:  # noqa: FBT001
+        """Show whether a lock rule keeps the Door unlocked."""
+        if self._hold_current is None or self._hold_target is None:
+            return
+        state = LOCK_UNSECURED if held else LOCK_SECURED
+        self._hold_current.set_value(state)
+        self._hold_target.set_value(state)
+
+    async def _set_hold(self, value: int) -> None:
+        """Keep the Door unlocked, or end that; then show what is true."""
+        assert self.hooks.hold is not None  # noqa: S101
+        try:
+            await self.hooks.hold(value == LOCK_UNSECURED)
+        finally:
+            self.driver.loop.call_soon(self._refresh_hold)
+
+    def _refresh_hold(self) -> None:
+        if self._hold_current is not None and self._hold_target is not None:
+            self._hold_target.set_value(self._hold_current.value)
+
+    def set_door_open(self, opened: bool | None) -> None:  # noqa: FBT001
+        """Follow the Door's position; unknown changes nothing."""
+        if self._contact is not None and opened is not None:
+            self._contact.set_value(CONTACT_OPEN if opened else CONTACT_CLOSED)
+
+    def set_muted(self, muted: bool) -> None:  # noqa: FBT001
+        """Silence it, as it was before a restart."""
+        self._mute.set_value(muted)
+
+    def set_night_vision(self, on: bool) -> None:  # noqa: FBT001
+        """Show whether the night picture is on."""
+        if self._night_vision is not None:
+            self._night_vision.set_value(on)
 
     # ------------------------------------------------------- controllers ---
 
@@ -554,6 +729,9 @@ class IntercomDoorbell(Camera):
         for timer in self._motion_timers.values():
             timer.cancel()
         self._motion_timers.clear()
+        if self._lasting is not None:
+            self._lasting.cancel()
+            self._lasting = None
         # Ends the live views (``stop_stream``) and the recorder.
         await super().stop()
         await self.recorder.close()

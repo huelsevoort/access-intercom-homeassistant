@@ -53,5 +53,7 @@ DEFAULT_RECORDING_LEAD: Final = 5.0
 SUBENTRY_HOMEKIT: Final = "homekit_doorbell"
 CONF_CALL_TARGET: Final = "call_target_id"
 CONF_HOMEKIT_LOCK: Final = "lock"
+CONF_HOMEKIT_HOLD: Final = "keep_unlocked"
+CONF_HOMEKIT_CONTACT: Final = "door_contact"
 CONF_HOMEKIT_PORT: Final = "port"
 HOMEKIT_PORT_START: Final = 21100

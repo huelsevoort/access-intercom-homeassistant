@@ -35,7 +35,7 @@ from .entity import (
     async_register_devices,
     topology_item_ids,
 )
-from .homekit import HomeKitDoorbells, async_register_qr_view
+from .homekit import HomeKitDoorbells, async_register_qr_view, settings_store
 from .motion_zones import async_register_zones_views
 from .overlay import async_register_overlay_views
 from .picture_look import async_register_look_views
@@ -179,6 +179,7 @@ async def async_remove_entry(
 ) -> None:
     """Delete the HomeKit doorbells' state (pairings and keys) and the names."""
     await async_remove_stored(hass, entry.entry_id)
+    await settings_store(hass, entry.entry_id).async_remove()
     await hass.async_add_executor_job(_remove_homekit_state, hass, entry.entry_id)
 
 

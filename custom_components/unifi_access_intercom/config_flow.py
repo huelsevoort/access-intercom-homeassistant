@@ -47,6 +47,8 @@ from yarl import URL
 from .const import (
     CONF_AUDIO_GAIN,
     CONF_CALL_TARGET,
+    CONF_HOMEKIT_CONTACT,
+    CONF_HOMEKIT_HOLD,
     CONF_HOMEKIT_LOCK,
     CONF_HOMEKIT_PORT,
     CONF_LIVE_OTHERS_AWAY,
@@ -898,6 +900,22 @@ def _call_target_selector(targets: dict[str, str]) -> SelectSelector:
     )
 
 
+# What a HomeKit doorbell shows of the Door, and whether by default.
+_DOOR_OPTIONS: Final = {
+    CONF_HOMEKIT_LOCK: True,
+    CONF_HOMEKIT_HOLD: False,
+    CONF_HOMEKIT_CONTACT: False,
+}
+
+
+def _door_schema(data: Mapping[str, Any]) -> dict[Any, Any]:
+    """Ask for each of them, with what is chosen now."""
+    return {
+        probatio.Required(key, default=data.get(key, default)): bool
+        for key, default in _DOOR_OPTIONS.items()
+    }
+
+
 class HomeKitDoorbellFlow(ConfigSubentryFlow):
     """Sync one Call target to Apple Home as a HomeKit doorbell."""
 
@@ -919,7 +937,7 @@ class HomeKitDoorbellFlow(ConfigSubentryFlow):
                 title=targets.get(target_id, target_id),
                 data={
                     CONF_CALL_TARGET: target_id,
-                    CONF_HOMEKIT_LOCK: user_input[CONF_HOMEKIT_LOCK],
+                    **{key: user_input[key] for key in _DOOR_OPTIONS},
                     CONF_HOMEKIT_PORT: next_homekit_port(self.hass),
                 },
                 unique_id=target_id,
@@ -927,7 +945,7 @@ class HomeKitDoorbellFlow(ConfigSubentryFlow):
         schema = probatio.Schema(
             {
                 probatio.Required(CONF_CALL_TARGET): _call_target_selector(targets),
-                probatio.Required(CONF_HOMEKIT_LOCK, default=True): bool,
+                **_door_schema({}),
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema)
@@ -959,10 +977,7 @@ class HomeKitDoorbellFlow(ConfigSubentryFlow):
                 probatio.Required(
                     CONF_CALL_TARGET, default=current if known else probatio.UNDEFINED
                 ): _call_target_selector(targets),
-                probatio.Required(
-                    CONF_HOMEKIT_LOCK,
-                    default=subentry.data.get(CONF_HOMEKIT_LOCK, True),
-                ): bool,
+                **_door_schema(subentry.data),
             }
         )
         return self.async_show_form(step_id="reconfigure", data_schema=schema)

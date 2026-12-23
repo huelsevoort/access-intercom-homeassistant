@@ -476,18 +476,28 @@
           "description": "Das Ruf-Ziel wird zu einer eigenen HomeKit-Video-Türklingel: Klingeln, Live-Video, HKSV und Talkback. Danach zeigt eine Mitteilung den Setup-Code. Falls du auch die HomeKit Bridge nutzt, schließe dort die Entitäten dieser Integration aus, damit die Tür nicht doppelt erscheint.",
           "data": {
             "call_target_id": "Ruf-Ziel",
-            "lock": "Türschloss an der Klingel"
+            "lock": "Türschloss an der Klingel",
+            "keep_unlocked": "Zweites Schloss zum Offenhalten der Tür",
+            "door_contact": "Türkontakt"
           },
           "data_description": {
-            "lock": "Zeigt die Tür als Schloss-Kachel neben der Klingel, damit du sie aus der Mitteilung öffnen kannst."
+            "lock": "Zeigt die Tür als Schloss-Kachel neben der Klingel, damit du sie aus der Mitteilung öffnen kannst.",
+            "keep_unlocked": "Wer dieses Schloss in Apple Home öffnet, hält die Tür entriegelt, bis es wieder geschlossen wird. Das kann jeder, der dein Zuhause steuern darf.",
+            "door_contact": "Zeigt, ob die Tür offen ist. Nur sinnvoll, wenn an UniFi Access ein Türkontakt angeschlossen ist."
           }
         },
         "reconfigure": {
           "title": "HomeKit-Klingel ändern",
-          "description": "Wähle das Ruf-Ziel, dessen Klingeln diese Klingel weitergibt; die Kopplung mit Apple Home bleibt. Eine Änderung am Türschloss ändert das Gerät in Apple Home: Schalte danach die Aufnahme in der Home-App einmal aus und wieder ein.",
+          "description": "Wähle das Ruf-Ziel, dessen Klingeln diese Klingel weitergibt; die Kopplung mit Apple Home bleibt. Eine Änderung an den Schlössern oder am Türkontakt ändert das Gerät in Apple Home: Schalte danach die Aufnahme in der Home-App einmal aus und wieder ein.",
           "data": {
             "call_target_id": "Ruf-Ziel",
-            "lock": "Türschloss an der Klingel"
+            "lock": "Türschloss an der Klingel",
+            "keep_unlocked": "Zweites Schloss zum Offenhalten der Tür",
+            "door_contact": "Türkontakt"
+          },
+          "data_description": {
+            "keep_unlocked": "Wer dieses Schloss in Apple Home öffnet, hält die Tür entriegelt, bis es wieder geschlossen wird. Das kann jeder, der dein Zuhause steuern darf.",
+            "door_contact": "Zeigt, ob die Tür offen ist. Nur sinnvoll, wenn an UniFi Access ein Türkontakt angeschlossen ist."
           }
         }
       },
