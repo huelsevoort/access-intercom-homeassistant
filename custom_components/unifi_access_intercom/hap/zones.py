@@ -12,10 +12,11 @@ doorbells.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final, Self
+from typing import Any, Final, NamedTuple, Self
 
 import numpy as np
 from numpy.typing import NDArray
@@ -32,6 +33,17 @@ FINE: Final = 4
 # So many of the last pictures must show it (a raindrop shows in one).
 RECENT: Final = 4
 RECENT_NEEDED: Final = 3
+# So many pixels of a spot must change from picture to picture for it to move,
+# times the root of its size: something that moves changes along its outline.
+# The flicker of a lamp's light mostly changes up to 1.4 times that, and more
+# only now and then (measured for an hour at night).
+MOVES: Final = 2.0
+# It must do so as often within these pictures (2 s); somebody may be slow.
+MOVING: Final = 10
+# Who is there may stand still for so long. After that it is a change of the
+# scene, such as sunlight: some of its pixels flicker, so that it never counts
+# as learned, and one kept motion on for 40 minutes.
+STANDING_S: Final = 60.0
 
 
 class Mode(StrEnum):
@@ -161,6 +173,18 @@ class Alert:
     ring: bool
 
 
+class Seen(NamedTuple):
+    """A spot of a picture, and how many of its pixels just changed."""
+
+    mask: Mask
+    moved: int
+
+    @property
+    def moves(self) -> bool:
+        """Whether it moves, unlike the light of a lamp that went on."""
+        return self.moved >= MOVES * math.sqrt(np.count_nonzero(self.mask))
+
+
 class Presence:
     """Whether something is there, from what the last pictures show."""
 
@@ -168,13 +192,24 @@ class Presence:
         """Nothing is there; it counts as gone after ``hold_s`` without it."""
         self._hold_s = hold_s
         self._recent = 0
+        self._moving = 0
         self._last = 0.0
+        self._moved = 0.0
         self.there = False
 
-    def update(self, seen: bool, now: float) -> bool:  # noqa: FBT001
-        """Take the next picture; return whether something just arrived."""
+    def update(self, seen: bool, moves: bool, now: float) -> bool:  # noqa: FBT001
+        """Take the next picture; return whether something just arrived.
+
+        It must move to arrive: a lamp lights up its surroundings at once, and
+        then nothing changes. Who is there already may stand still for a while.
+        """
         self._recent = (self._recent << 1 | seen) & ((1 << RECENT) - 1)
-        if self._recent.bit_count() >= RECENT_NEEDED:
+        self._moving = (self._moving << 1 | moves) & ((1 << MOVING) - 1)
+        if self._moving.bit_count() >= RECENT_NEEDED:
+            self._moved = now
+        elif not self.there:
+            return False
+        if self._recent.bit_count() >= RECENT_NEEDED and now - self._moved < STANDING_S:
             self._last = now
             arrived = not self.there
             self.there = True
@@ -217,16 +252,18 @@ class ZoneWatcher:
         """Whether there is motion that counts."""
         return self._anywhere.there
 
-    def judge(self, spots: Sequence[Mask], now: float) -> None:
+    def judge(self, spots: Sequence[Seen], now: float) -> None:
         """Take the spots of a picture that are large enough."""
-        inside = [any(_in(zone, mask, s) for s in spots) for zone, mask in self._acting]
-        counts = any(inside) or (bool(spots) and not self._limited)
-        if self._anywhere.update(counts, now):
+        inside = [
+            [s for s in spots if _in(zone, mask, s.mask)] for zone, mask in self._acting
+        ]
+        counting = spots if not self._limited else [s for i in inside for s in i]
+        if self._anywhere.update(bool(counting), any(s.moves for s in counting), now):
             self._on_alert(Alert(None, self._setup.event, self._setup.ring))
         for (zone, _), presence, seen in zip(
             self._acting, self._presences, inside, strict=True
         ):
-            if presence.update(seen, now):
+            if presence.update(bool(seen), any(s.moves for s in seen), now):
                 self._on_alert(Alert(zone, zone.event, zone.ring))
 
 

@@ -27,6 +27,9 @@ CONF_PROTECT_API_KEY: Final = "protect_api_key"
 CONF_AUDIO_GAIN: Final = "audio_gain_db"
 CONF_MOTION_DETECTION: Final = "motion_detection"
 CONF_MOTION_SENSITIVITY: Final = "motion_sensitivity"
+# Seconds: how long motion stays on, how far recordings go back.
+CONF_MOTION_HOLD: Final = "motion_hold_s"
+CONF_RECORDING_LEAD: Final = "recording_lead_s"
 # Zones, and what motion sets off (``hap/zones.py``).
 CONF_MOTION_SETUP: Final = "motion_setup"
 # The part of the picture previews show, as fractions; missing for all of it.
@@ -43,6 +46,8 @@ CONF_OVERLAY: Final = "overlay"
 CONF_PICTURE_LOOK: Final = "picture_look"
 DEFAULT_AUDIO_GAIN: Final = 12.0
 DEFAULT_MOTION_SENSITIVITY: Final = 50
+DEFAULT_MOTION_HOLD: Final = 20.0
+DEFAULT_RECORDING_LEAD: Final = 5.0
 
 # A HomeKit doorbell is a config subentry: one per synced Call target.
 SUBENTRY_HOMEKIT: Final = "homekit_doorbell"

@@ -27,6 +27,7 @@ from custom_components.unifi_access_intercom.hap import (
     prebuffer,
     pull,
     talkback,
+    zones,
 )
 from custom_components.unifi_access_intercom.hap import recorder as recorder_module
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
@@ -277,6 +278,9 @@ def test_motion_counts_connected_changes_only() -> None:
     assert sorted(spot.size for spot in spots(changed)) == [36, 3 * 36]
 
 
+DOWN = np.arange(motion.HEIGHT)[:, None]
+
+
 class Yard:
     """Pictures of a still scene with noise, and a detector that sees them."""
 
@@ -319,13 +323,15 @@ def test_motion_finds_a_person_far_away(brightness: int, contrast: int) -> None:
 
 def test_motion_goes_on_while_someone_stands_at_the_door() -> None:
     yard = Yard(110)
-    yard.watch(60, lambda second: yard.person(40 + int(second) % 2, 40, -50))
+    yard.watch(2, lambda second: yard.person(int(40 - 5 * second), 40, -50))
+    yard.watch(60, lambda second: yard.person(30 + int(second) % 2, 40, -50))
     assert yard.seen == [True]
 
 
 def test_motion_ends_for_a_parked_car() -> None:
     yard = Yard(110)
     still = motion.STILL_FRAMES / motion.FPS
+    yard.watch(2, lambda second: yard.person(int(40 - 10 * second), 60, -50))
     yard.watch(still + motion.HOLD_S + 2, lambda _second: yard.person(20, 60, -50))
     assert yard.seen == [True, False]
 
@@ -761,6 +767,13 @@ async def test_recorder_records_straight_from_the_stream(fake_ffmpeg: Path) -> N
     assert "volume=9dB" in args[args.index("-af") + 1]
 
 
+@pytest.mark.parametrize(("lead", "kept"), [(0, 12), (5, 12), (10, 17)])
+def test_the_buffer_holds_the_chosen_lead(lead: float, kept: float) -> None:
+    recorder = IntercomRecorder(HIGH, gain_db=lambda: 0.0, lead_s=lead)
+    assert recorder.lead_s == lead
+    assert recorder.prebuffer._keep_s == kept
+
+
 async def test_recorder_replays_the_prebuffer_when_armed(fake_ffmpeg: Path) -> None:
     recorder = IntercomRecorder(HIGH, gain_db=lambda: 12.0)
     await recorder.set_armed(True)
@@ -1170,3 +1183,97 @@ def test_prebuffer_recent_ends_with_a_complete_picture() -> None:
     assert b"I1" not in recent
     clock.now += 60
     assert ring.recent(2) is None  # the stream hangs
+
+
+def test_motion_ignores_a_lamp() -> None:
+    """It lights up at once, stays for a minute and goes out (seen at night)."""
+    yard = Yard(9)
+    lit = yard.empty.copy()
+    lit[50:75, 0:12] += 11
+    random = np.random.default_rng(2)
+
+    def flicker() -> Any:
+        """A few pixels change now and then."""
+        change = np.zeros(lit.shape)
+        change[50:75, 0:12] = 6 * (random.random((25, 12)) < 0.03)
+        return change
+
+    for _ in range(2):
+        yard.watch(63, lambda _second: lit + flicker())
+        yard.watch(60, lambda _second: yard.empty)
+    assert yard.seen == []
+    # Somebody who comes in its light is seen.
+    somebody = lit.copy()
+    somebody[45:75, 5:12] = 40
+    yard.watch(3, lambda second: np.roll(somebody, int(second * 5), axis=1))
+    assert yard.seen == [True]
+
+
+def test_motion_ends_when_a_change_of_the_scene_only_flickers() -> None:
+    """Sunlight someone walked through kept it on for 40 minutes."""
+    yard = Yard(100)
+    sunny = yard.empty.copy()
+    sunny[60:85, 40:65] += 45
+    random = np.random.default_rng(3)
+
+    def light(_second: float) -> Any:
+        picture = sunny.copy()
+        # Enough to never be learned as still, too little to be a person.
+        picture[60:85, 40:65] -= 30 * (random.random((25, 25)) < 0.008)
+        return picture
+
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, -50))
+    assert yard.seen == [True]
+    yard.watch(zones.STANDING_S - 5, light)
+    assert yard.seen == [True]
+    yard.watch(motion.HOLD_S + 10, light)
+    assert yard.seen == [True, False]
+    yard.watch(120, light)
+    assert yard.seen == [True, False]
+    # The light is part of the scene now and hides nobody in front of it.
+
+    def passer(second: float) -> Any:
+        picture = light(second)
+        picture[62:80, int(60 - 6 * second) :][:, :5] -= 60
+        return picture
+
+    yard.watch(3, passer)
+    assert yard.seen == [True, False, True]
+    (*_, last) = yard.detector.times()
+    assert last["size"] < 250  # type: ignore[operator]
+
+
+def test_motion_ignores_a_light_that_goes_out() -> None:
+    """After minutes it was part of the scene, and the dark a large new spot."""
+    yard = Yard(9)
+    lit = yard.empty.copy()
+    lit[40:80, 30:60] += 25
+    for _ in range(2):
+        yard.watch(7 * 60, lambda _second: lit)
+        # It goes out bit by bit, which looks like something that moves.
+        yard.watch(2, lambda second: np.where(40 + 20 * second > DOWN, 9, lit))
+        yard.watch(60, lambda _second: yard.empty)
+        yard.watch(2, lambda second: np.where(40 + 20 * second > DOWN, lit, 9))
+    assert yard.seen == []
+
+
+def test_motion_forgets_what_the_scene_looked_like_long_ago() -> None:
+    """Somebody in black at noon looks like the yard at night."""
+    yard = Yard(9)
+    yard.watch(5, lambda _second: yard.empty)
+    yard.empty = yard.empty + 100
+    yard.watch(31 * 60, lambda _second: yard.empty)
+    yard.seen.clear()
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, -100))
+    assert yard.seen == [True]
+
+
+def test_motion_times_say_what_was_seen() -> None:
+    yard = Yard(110)
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, -50))
+    yard.watch(motion.HOLD_S + 1, lambda _second: yard.empty)
+    (time,) = yard.detector.times()
+    assert time["brightness"] == 120
+    assert time["y"] == 0.66
+    assert time["size"] > 40  # type: ignore[operator]
+    assert time["seconds"] == 23

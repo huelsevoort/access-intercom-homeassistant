@@ -53,11 +53,15 @@ from .const import (
     CONF_LIVE_QUALITY,
     CONF_LIVE_QUALITY_AWAY,
     CONF_MOTION_DETECTION,
+    CONF_MOTION_HOLD,
     CONF_MOTION_SENSITIVITY,
     CONF_NIGHT_PICTURE,
+    CONF_RECORDING_LEAD,
     CONF_RTSPS_URL,
     DEFAULT_AUDIO_GAIN,
+    DEFAULT_MOTION_HOLD,
     DEFAULT_MOTION_SENSITIVITY,
+    DEFAULT_RECORDING_LEAD,
     DOMAIN,
     MANUFACTURER,
     SUBENTRY_HOMEKIT,
@@ -75,7 +79,7 @@ from .hap.motion import MotionDetector
 from .hap.prebuffer import TsPrebuffer
 from .hap.pull import Pull
 from .hap.quality import LiveQuality, Quality, is_outside
-from .hap.recorder import KEEP_S
+from .hap.recorder import keep_s
 from .hap.server import DoorbellServer
 from .hap.zones import Alert
 from .motion_zones import entry_motion_setup
@@ -292,7 +296,7 @@ class HomeKitDoorbells:
         if subentries:
             self._prebuffer = TsPrebuffer(
                 url,
-                KEEP_S,
+                keep_s(self._lead_s),
                 note=self._note,
                 on_outage=partial(self._handle_outage, "buffer"),
             )
@@ -352,12 +356,21 @@ class HomeKitDoorbells:
                         CONF_MOTION_SENSITIVITY, DEFAULT_MOTION_SENSITIVITY
                     )
                 ),
+                hold_s=float(
+                    self.entry.options.get(CONF_MOTION_HOLD, DEFAULT_MOTION_HOLD)
+                ),
                 setup=entry_motion_setup(self.entry),
                 on_alert=self._handle_alert,
                 note=self._note,
                 on_outage=partial(self._handle_outage, "motion"),
             )
             self.motion.start()
+
+    @property
+    def _lead_s(self) -> float:
+        return float(
+            self.entry.options.get(CONF_RECORDING_LEAD, DEFAULT_RECORDING_LEAD)
+        )
 
     def _camera_picture(self) -> CameraPicture:
         return CameraPicture(
@@ -512,6 +525,7 @@ class HomeKitDoorbells:
             unlock=self._unlock if has_lock else None,
             open_talkback=self.protect.talkback if self.protect.configured else None,
             gain_db=self._gain,
+            recording_lead_s=self._lead_s,
             cards=self.info_cards.cards,
             encoder=self.encoder,
             look=self._look_now,
@@ -869,6 +883,7 @@ class HomeKitDoorbells:
             if self.pictures
             else None,
             "motion_frames": self.motion.frames if self.motion else 0,
+            "motion_times": self.motion.times() if self.motion else [],
             "motion_stream": _pull_state(self.motion.pull if self.motion else None),
             "video_buffer": {
                 **_pull_state(self._prebuffer.pull if self._prebuffer else None),

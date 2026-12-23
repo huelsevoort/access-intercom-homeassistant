@@ -14,15 +14,28 @@ chose, so a needless start costs little and a missed one is a lost clip.
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable
-from typing import Final, NamedTuple
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Final, NamedTuple, Self
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .ffmpeg import motion_args
 from .pull import Pull
-from .zones import Alert, Mask, MotionSetup, ZoneWatcher
+from .zones import (
+    MOVING,
+    RECENT_NEEDED,
+    STANDING_S,
+    Alert,
+    Mask,
+    MotionSetup,
+    Seen,
+    ZoneWatcher,
+    foot,
+)
 
 type Grey = NDArray[np.uint8]
 type Plane = NDArray[np.float32]
@@ -61,11 +74,22 @@ STILL_FRAMES: Final = 20 * FPS
 # So many pixels moving in a spot keep all of it from counting as still:
 # someone who stands at the door moves only at the edges.
 MOVING_PIXELS: Final = 3
+# But a few flickering pixels must not keep it out of the scene for good: a
+# patch of sunlight would hide whoever walks in front of it. So what has not
+# really moved for this long belongs to the scene as well.
+STANDING_FRAMES: Final = round(STANDING_S * FPS)
+# What the scene looked like before is known for this long, so that a light
+# that goes out, or a car that leaves, uncovers nothing new. Not for good: at
+# noon somebody dressed in black looks like the yard at night.
+FORMER_FRAMES: Final = 30 * 60 * FPS
 # Pictures to learn from before anything counts.
 WARM_UP: Final = 2 * FPS
-# Motion is reported off only after this long without any.
+# Motion is reported off only after this long without any (the owner can
+# choose another time).
 HOLD_S: Final = 20.0
 MAX_RESTART_DELAY: Final = 60.0
+# So many of the last times are kept, to tell what set the detection off.
+KEPT_TIMES: Final = 60
 
 
 def spot_for_sensitivity(sensitivity: int) -> float:
@@ -115,6 +139,32 @@ def _mask_of(spot: Spot, changed: Mask) -> Mask:
     return mask
 
 
+@dataclass(frozen=True, slots=True)
+class Sight:
+    """The largest spot of a picture, in numbers (diagnostics)."""
+
+    size: int
+    # Where it stands, as fractions of the picture.
+    x: float
+    y: float
+    # Of the picture, 0 to 255.
+    brightness: int
+    # Pixels of it that changed since the picture before.
+    moved: int
+
+    @classmethod
+    def of(cls, seen: Seen, now: Plane) -> Self:
+        """Measure a spot."""
+        row, column = foot(seen.mask)
+        return cls(
+            int(seen.mask.sum()),
+            round((column + 0.5) / WIDTH, 2),
+            round((row + 0.5) / HEIGHT, 2),
+            round(float(now.mean())),
+            seen.moved,
+        )
+
+
 class SceneWatcher:
     """Find what does not belong to the scene, picture by picture."""
 
@@ -122,13 +172,19 @@ class SceneWatcher:
         """Know nothing yet; the first picture is taken for the empty scene."""
         self._looked_at = looked_at
         self._scene: Plane | None = None
+        self._former: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
+        self._former_age = np.full((HEIGHT, WIDTH), FORMER_FRAMES, np.uint16)
         self._before: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
         self._unrest: Plane = np.full((HEIGHT, WIDTH), START_UNREST, np.float32)
         self._still = np.zeros((HEIGHT, WIDTH), np.uint8)
+        self._standing = np.zeros((HEIGHT, WIDTH), np.uint16)
+        # For each pixel, in which of the last pictures its spot moved.
+        self._moves = np.zeros((HEIGHT, WIDTH), np.uint16)
         self._seen = 0
         self.largest = 0
+        self.sight: Sight | None = None
 
-    def look(self, picture: Grey, needed: float) -> list[Mask]:
+    def look(self, picture: Grey, needed: float) -> list[Seen]:
         """Return the spots of at least this size; none while still learning."""
         now = picture.astype(np.float32)
         if self._scene is None:
@@ -136,22 +192,32 @@ class SceneWatcher:
             self._before = now
         self._seen += 1
         warm = self._seen > WARM_UP
-        difference = np.abs(now - self._expected(now, self._scene))
-        limit = np.maximum(
-            MIN_DIFFERENCE + BRIGHT_DIFFERENCE * self._scene,
-            UNREST_FACTOR * self._unrest,
-        )
-        changed: Mask = difference > limit
+        exposure = self._exposure(now, self._scene)
+        changed = self._differs(now, self._scene, exposure)
+        self._return(changed & ~self._differs(now, self._former, exposure), changed)
+        limit = self._limit(self._scene)
         seen = changed if self._looked_at is None else changed & self._looked_at
         found = spots(seen) if warm else []
 
         step = np.abs(now - self._before)
+        moved: Mask = step > limit
+        large = [
+            Seen(mask := _mask_of(s, seen), int((moved & mask).sum()))
+            for s in found
+            if s.size >= needed
+        ]
+        largest = max(large, key=lambda s: np.count_nonzero(s.mask), default=None)
+        self.sight = Sight.of(largest, now) if largest else None
         self._still[~changed] = 0
-        self._keep_moving(found, step > limit)
+        self._keep_moving(found, moved)
         self._still[changed] += 1
-        settled = self._still >= STILL_FRAMES
+        self._stand(changed, large)
+        settled = (self._still >= STILL_FRAMES) | (self._standing >= STANDING_FRAMES)
         self._still[settled] = 0
+        self._standing[settled] = 0
         rate = np.where(changed & warm, np.float32(0), np.float32(LEARN_SCENE))
+        self._former[settled] = self._scene[settled]
+        self._former_age[settled] = 0
         rate[settled] = 1
         self._scene += (now - self._scene) * rate
         # From picture to picture, so that someone who stands is no unrest.
@@ -160,7 +226,7 @@ class SceneWatcher:
         )
         self._before = now
         self.largest = max((spot.size for spot in found), default=0)
-        return [_mask_of(s, seen) for s in found if s.size >= needed]
+        return large
 
     def _keep_moving(self, found: list[Spot], moved: Mask) -> None:
         """Nothing in a spot is still while a part of it moves."""
@@ -170,17 +236,49 @@ class SceneWatcher:
                 for place in places:
                     self._still[place] = 0
 
+    def _stand(self, changed: Mask, large: list[Seen]) -> None:
+        """Count how long each changed pixel has been in no spot that moves."""
+        self._moves <<= 1
+        self._moves &= (1 << MOVING) - 1
+        for spot in large:
+            if spot.moves:
+                self._moves[spot.mask] |= 1
+        self._standing += 1
+        self._standing[~changed] = 0
+        self._standing[np.bitwise_count(self._moves) >= RECENT_NEEDED] = 0
+
+    def _return(self, back: Mask, changed: Mask) -> None:
+        """Let the scene look again as it did before, where it does."""
+        assert self._scene is not None  # noqa: S101 - look() has set it
+        self._former_age[back] = 0
+        old = self._former_age >= FORMER_FRAMES
+        self._former[old] = self._scene[old]
+        self._former_age[~old] += 1
+        self._scene[back], self._former[back] = self._former[back], self._scene[back]
+        changed &= ~back
+
+    def _limit(self, scene: Plane) -> Plane:
+        """Return from which difference on a pixel does not belong to it."""
+        limit: Plane = np.maximum(
+            MIN_DIFFERENCE + BRIGHT_DIFFERENCE * scene, UNREST_FACTOR * self._unrest
+        )
+        return limit
+
+    def _differs(self, now: Plane, scene: Plane, exposure: np.float32) -> Mask:
+        """Tell which pixels are not those of this scene, in this exposure."""
+        expected = (scene + EXPOSURE_OFFSET) * exposure - np.float32(EXPOSURE_OFFSET)
+        differs: Mask = np.abs(now - expected) > self._limit(scene)
+        return differs
+
     @staticmethod
-    def _expected(now: Plane, scene: Plane) -> Plane:
-        """Return the empty scene in the exposure of this picture."""
+    def _exposure(now: Plane, scene: Plane) -> np.float32:
+        """Return how much brighter this picture is than the empty scene."""
         ratio = float(
             np.median(
                 (now[::3, ::3] + EXPOSURE_OFFSET) / (scene[::3, ::3] + EXPOSURE_OFFSET)
             )
         )
-        ratio = min(max(ratio, EXPOSURE_LIMITS[0]), EXPOSURE_LIMITS[1])
-        expected: Plane = (scene + EXPOSURE_OFFSET) * np.float32(ratio)
-        return expected - np.float32(EXPOSURE_OFFSET)
+        return np.float32(min(max(ratio, EXPOSURE_LIMITS[0]), EXPOSURE_LIMITS[1]))
 
 
 class MotionDetector:
@@ -192,6 +290,7 @@ class MotionDetector:
         on_change: Callable[[bool], None],
         *,
         sensitivity: int = 50,
+        hold_s: float = HOLD_S,
         setup: MotionSetup | None = None,
         on_alert: Callable[[Alert], None] = lambda _alert: None,
         ffmpeg: str = "ffmpeg",
@@ -205,15 +304,18 @@ class MotionDetector:
         """
         self._on_change = on_change
         self.sensitivity = sensitivity
+        self.hold_s = hold_s
         self._needed = spot_for_sensitivity(sensitivity)
         self._clock = clock
         self._rest = b""
         self._zones = ZoneWatcher(
-            setup or MotionSetup(), (WIDTH, HEIGHT), HOLD_S, on_alert
+            setup or MotionSetup(), (WIDTH, HEIGHT), hold_s, on_alert
         )
         self._watcher = SceneWatcher(self._zones.looked_at)
         self.motion = False
         self.frames = 0
+        self._times: deque[dict[str, object]] = deque(maxlen=KEPT_TIMES)
+        self._began = 0.0
         self.pull = Pull(
             "Motion detection",
             lambda: motion_args(source(), width=WIDTH, height=HEIGHT, fps=FPS),
@@ -263,7 +365,22 @@ class MotionDetector:
         self._zones.judge(found, self._clock())
         self._set(self._zones.motion)
 
+    def times(self) -> list[dict[str, object]]:
+        """Return the last times of motion, in numbers (diagnostics)."""
+        return list(self._times)
+
     def _set(self, motion: bool) -> None:  # noqa: FBT001
         if motion is not self.motion:
             self.motion = motion
+            if motion:
+                self._began = self._clock()
+                sight = self._watcher.sight
+                self._times.append(
+                    {
+                        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                        **(asdict(sight) if sight else {}),
+                    }
+                )
+            else:
+                self._times[-1]["seconds"] = round(self._clock() - self._began)
             self._on_change(motion)
