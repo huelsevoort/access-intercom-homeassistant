@@ -25,7 +25,17 @@ from numpy.typing import NDArray
 
 from .ffmpeg import motion_args
 from .pull import Pull
-from .zones import Alert, Mask, MotionSetup, Seen, ZoneWatcher, foot
+from .zones import (
+    MOVING,
+    RECENT_NEEDED,
+    STANDING_S,
+    Alert,
+    Mask,
+    MotionSetup,
+    Seen,
+    ZoneWatcher,
+    foot,
+)
 
 type Grey = NDArray[np.uint8]
 type Plane = NDArray[np.float32]
@@ -64,6 +74,10 @@ STILL_FRAMES: Final = 20 * FPS
 # So many pixels moving in a spot keep all of it from counting as still:
 # someone who stands at the door moves only at the edges.
 MOVING_PIXELS: Final = 3
+# But a few flickering pixels must not keep it out of the scene for good: a
+# patch of sunlight would hide whoever walks in front of it. So what has not
+# really moved for this long belongs to the scene as well.
+STANDING_FRAMES: Final = round(STANDING_S * FPS)
 # Pictures to learn from before anything counts.
 WARM_UP: Final = 2 * FPS
 # Motion is reported off only after this long without any (the owner can
@@ -157,6 +171,9 @@ class SceneWatcher:
         self._before: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
         self._unrest: Plane = np.full((HEIGHT, WIDTH), START_UNREST, np.float32)
         self._still = np.zeros((HEIGHT, WIDTH), np.uint8)
+        self._standing = np.zeros((HEIGHT, WIDTH), np.uint16)
+        # For each pixel, in which of the last pictures its spot moved.
+        self._moves = np.zeros((HEIGHT, WIDTH), np.uint16)
         self._seen = 0
         self.largest = 0
         self.sight: Sight | None = None
@@ -190,8 +207,10 @@ class SceneWatcher:
         self._still[~changed] = 0
         self._keep_moving(found, moved)
         self._still[changed] += 1
-        settled = self._still >= STILL_FRAMES
+        self._stand(changed, large)
+        settled = (self._still >= STILL_FRAMES) | (self._standing >= STANDING_FRAMES)
         self._still[settled] = 0
+        self._standing[settled] = 0
         rate = np.where(changed & warm, np.float32(0), np.float32(LEARN_SCENE))
         rate[settled] = 1
         self._scene += (now - self._scene) * rate
@@ -210,6 +229,17 @@ class SceneWatcher:
             if sum(int(moved[place].sum()) for place in places) >= MOVING_PIXELS:
                 for place in places:
                     self._still[place] = 0
+
+    def _stand(self, changed: Mask, large: list[Seen]) -> None:
+        """Count how long each changed pixel has been in no spot that moves."""
+        self._moves <<= 1
+        self._moves &= (1 << MOVING) - 1
+        for spot in large:
+            if spot.moves:
+                self._moves[spot.mask] |= 1
+        self._standing += 1
+        self._standing[~changed] = 0
+        self._standing[np.bitwise_count(self._moves) >= RECENT_NEEDED] = 0
 
     @staticmethod
     def _expected(now: Plane, scene: Plane) -> Plane:

@@ -1227,6 +1227,17 @@ def test_motion_ends_when_a_change_of_the_scene_only_flickers() -> None:
     assert yard.seen == [True, False]
     yard.watch(120, light)
     assert yard.seen == [True, False]
+    # The light is part of the scene now and hides nobody in front of it.
+
+    def passer(second: float) -> Any:
+        picture = light(second)
+        picture[62:80, int(60 - 6 * second) :][:, :5] -= 60
+        return picture
+
+    yard.watch(3, passer)
+    assert yard.seen == [True, False, True]
+    (*_, last) = yard.detector.times()
+    assert last["size"] < 250  # type: ignore[operator]
 
 
 def test_motion_times_say_what_was_seen() -> None:
