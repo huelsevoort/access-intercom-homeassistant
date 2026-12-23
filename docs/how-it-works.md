@@ -113,7 +113,7 @@ The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-c
 | Night picture and info cards | 237 % | 0.88 times real time |
 | Info cards by day, without the video chip | 129 % | keeps up |
 
-The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds.
+The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds. While somebody watches the night picture live it takes longer than the Home app waits, and the live view loses pictures. So previews are up to 30 seconds old then, except after a Ring.
 
 The third row was measured with one layer over the whole picture. Now only the lines that have cards are laid over it. We measured that again on the same Raspberry Pi, with an artificial video and its video chip as the encoder. The other apps kept running:
 

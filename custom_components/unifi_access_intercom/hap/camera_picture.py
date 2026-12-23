@@ -51,6 +51,9 @@ FFMPEG_TIMEOUT: Final = 15.0
 # Protect answers at once or not in time for the Home app.
 FETCH_TIMEOUT: Final = 3.0
 FRESH_S: Final = 2.0
+# Next to the live night picture a new one took 4.6 s on a Pi 4, too long for the
+# Home app, and cost the live view pictures: 36 in 35 s, with 5 previews.
+FRESH_NEXT_TO_NIGHT_S: Final = 30.0
 STALE_S: Final = 90.0
 # Pictures remembered (the Home app asks for two or three sizes).
 KEPT: Final = 6
@@ -264,6 +267,7 @@ class CameraPicture:
         fetch: Callable[[], Awaitable[bytes]] | None = None,
         fetch_small: Callable[[], Awaitable[bytes]] | None = None,
         dark: Callable[[], bool] = lambda: False,
+        night_live: Callable[[], bool] = lambda: False,
         scene: Callable[[], Scene | None] = lambda: None,
         crop: Callable[[], Crop | None] = lambda: None,
         cards: Callable[[View, float, VideoFacts | None], Sequence[Placed]] = (
@@ -278,7 +282,8 @@ class CameraPicture:
         ``fetch`` gets a JPEG of now from Protect. ``fetch_small`` gets a small
         one from a camera that has no others, for previews that would need a
         new stream. ``dark`` says whether
-        pictures need the night look, ``scene`` is what is known of the day.
+        pictures need the night look, ``night_live`` whether a live view has it
+        and needs the CPU. ``scene`` is what is known of the day.
         ``look``, ``crop`` and ``cards`` are for previews. ``clock`` is the one of
         ``prebuffer``.
         """
@@ -288,6 +293,7 @@ class CameraPicture:
         self._fetch = fetch
         self._fetch_small = fetch_small
         self._dark = dark
+        self._night_live = night_live
         self._scene = scene
         self._crop = crop
         self._cards = cards
@@ -325,7 +331,8 @@ class CameraPicture:
         """
         wish = _Wish(_Look.PREVIEW, width, height, tile)
         self._last_preview = wish
-        if (fresh := self._usable(wish, FRESH_S)) is not None:
+        fresh_s = FRESH_NEXT_TO_NIGHT_S if self._night_live() else FRESH_S
+        if (fresh := self._usable(wish, fresh_s)) is not None:
             return Preview(fresh, stale=False)
         older = self._usable(wish, STALE_S)
         making = self._start(wish)
