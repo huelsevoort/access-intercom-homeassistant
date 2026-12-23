@@ -846,15 +846,12 @@ class Splice:
     both: from there on nothing is missing and nothing comes twice.
     """
 
-    # Enough of a picture's end to know it by.
-    _END: Final = 32
-
     def __init__(self) -> None:
         """Start with the buffer."""
         self.done = False
         # Pictures of the buffer, and pictures of the camera without a match.
-        self._shown: dict[bytes, int] = {}
-        self._camera: deque[Coded] = deque()
+        self._shown: dict[int, int] = {}
+        self._camera: dict[int, Coded] = {}
         self._last = 0
         # From the camera's times to the buffer's.
         self._shift = 0
@@ -864,39 +861,47 @@ class Splice:
         if self.done:
             return
         yield coded
-        end = bytes(coded.data[-self._END :])
-        self._shown[end] = self._last = coded.ms
-        for index, other in enumerate(self._camera):
-            if other.data[-self._END :] == end:
-                yield from self._go_over(index + 1, coded.ms - other.ms)
-                return
+        mark = self._mark(coded)
+        self._shown[mark] = self._last = coded.ms
+        if other := self._camera.get(mark):
+            after = list(self._camera).index(mark) + 1
+            yield from self._go_over(after, coded.ms - other.ms)
 
     def camera(self, coded: Coded) -> Iterator[Coded]:
         """Take a picture of the camera, yield what is to be shown."""
-        if self._shown:
-            shown = self._shown.get(bytes(coded.data[-self._END :]))
-            if shown is not None:
-                self._shift = shown - coded.ms
-                self.done = True
-                self._camera.clear()
-                return
+        if self._shown and (shown := self._shown.get(self._mark(coded))) is not None:
+            self._shift = shown - coded.ms
+            self.done = True
+            self._camera.clear()
+            return
         if self.done:
             self._shown.clear()
             yield coded._replace(ms=coded.ms + self._shift)
             return
-        self._camera.append(coded._replace(data=bytes(coded.data)))
+        self._camera[self._mark(coded)] = coded._replace(data=bytes(coded.data))
         if len(self._camera) >= UNMATCHED:
-            keys = [i for i, other in enumerate(self._camera) if other.key]
+            keys = [(i, c.ms) for i, c in enumerate(self._camera.values()) if c.key]
             if keys:
+                index, ms = keys[-1]
                 after = self._last + round(1000 * FAST_GAP_S)
-                yield from self._go_over(keys[-1], after - self._camera[keys[-1]].ms)
+                yield from self._go_over(index, after - ms)
+
+    @staticmethod
+    def _mark(coded: Coded) -> int:
+        """Return what a picture is known by: its last part, which has its number.
+
+        What comes before that is not the same on both ways, and the end alone is
+        the same for many pictures of something that hardly moves.
+        """
+        data = bytes(coded.data)
+        return hash(data[data.rfind(START_CODE[1:]) :])
 
     def _go_over(self, index: int, shift: int) -> Iterator[Coded]:
         """Go on with the camera's pictures from this one on."""
         self._shift = shift
         self.done = True
         self._shown.clear()
-        for coded in list(self._camera)[index:]:
+        for coded in list(self._camera.values())[index:]:
             yield coded._replace(ms=coded.ms + shift)
         self._camera.clear()
 

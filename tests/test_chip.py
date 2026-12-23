@@ -1401,14 +1401,16 @@ def test_the_buffer_has_the_same_pictures(monkeypatch: pytest.MonkeyPatch) -> No
     # The last one is complete only when another one follows.
     assert [(c.ms, c.key) for c in pieces] == [(c.ms - 400, c.key) for c in whole[:-1]]
     for piece, coded in zip(pieces, whole, strict=False):
-        assert piece.data[-chip.Splice._END :] == coded.data[-chip.Splice._END :]
+        assert chip.Splice._mark(piece) == chip.Splice._mark(coded)
     # The clock starts over after 26 hours.
     monkeypatch.setattr(reader, "_first", 0x1FFFFFFFF - 89)
     assert reader._time(bytes((0x21, 0, 1, 0, 1))) == 1
 
 
 def picture(number: int, *, key: bool = False, ms: int = 0) -> chip.Coded:
-    return chip.Coded(ms or number * 40, key, bytes((number,)) * 40)
+    """All of them have the same end, like those of something that does not move."""
+    data = chip.START_CODE + bytes((number,)) + bytes((128,)) * 40
+    return chip.Coded(ms or number * 40, key, data)
 
 
 def spliced(steps: str) -> tuple[list[tuple[int, int]], chip.Splice]:
@@ -1423,7 +1425,7 @@ def spliced(steps: str) -> tuple[list[tuple[int, int]], chip.Splice]:
             # The camera's times are others.
             coded = picture(number, key=step[0] == "K", ms=number * 40 + 7000)
             shown = splice.camera(coded)
-        out += [(c.data[0], c.ms) for c in shown]
+        out += [(c.data[len(chip.START_CODE)], c.ms) for c in shown]
     return out, splice
 
 
