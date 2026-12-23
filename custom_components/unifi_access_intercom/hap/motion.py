@@ -78,6 +78,10 @@ MOVING_PIXELS: Final = 3
 # patch of sunlight would hide whoever walks in front of it. So what has not
 # really moved for this long belongs to the scene as well.
 STANDING_FRAMES: Final = round(STANDING_S * FPS)
+# What the scene looked like before is known for this long, so that a light
+# that goes out, or a car that leaves, uncovers nothing new. Not for good: at
+# noon somebody dressed in black looks like the yard at night.
+FORMER_FRAMES: Final = 30 * 60 * FPS
 # Pictures to learn from before anything counts.
 WARM_UP: Final = 2 * FPS
 # Motion is reported off only after this long without any (the owner can
@@ -168,6 +172,8 @@ class SceneWatcher:
         """Know nothing yet; the first picture is taken for the empty scene."""
         self._looked_at = looked_at
         self._scene: Plane | None = None
+        self._former: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
+        self._former_age = np.full((HEIGHT, WIDTH), FORMER_FRAMES, np.uint16)
         self._before: Plane = np.zeros((HEIGHT, WIDTH), np.float32)
         self._unrest: Plane = np.full((HEIGHT, WIDTH), START_UNREST, np.float32)
         self._still = np.zeros((HEIGHT, WIDTH), np.uint8)
@@ -186,12 +192,10 @@ class SceneWatcher:
             self._before = now
         self._seen += 1
         warm = self._seen > WARM_UP
-        difference = np.abs(now - self._expected(now, self._scene))
-        limit = np.maximum(
-            MIN_DIFFERENCE + BRIGHT_DIFFERENCE * self._scene,
-            UNREST_FACTOR * self._unrest,
-        )
-        changed: Mask = difference > limit
+        exposure = self._exposure(now, self._scene)
+        changed = self._differs(now, self._scene, exposure)
+        self._return(changed & ~self._differs(now, self._former, exposure), changed)
+        limit = self._limit(self._scene)
         seen = changed if self._looked_at is None else changed & self._looked_at
         found = spots(seen) if warm else []
 
@@ -212,6 +216,8 @@ class SceneWatcher:
         self._still[settled] = 0
         self._standing[settled] = 0
         rate = np.where(changed & warm, np.float32(0), np.float32(LEARN_SCENE))
+        self._former[settled] = self._scene[settled]
+        self._former_age[settled] = 0
         rate[settled] = 1
         self._scene += (now - self._scene) * rate
         # From picture to picture, so that someone who stands is no unrest.
@@ -241,17 +247,38 @@ class SceneWatcher:
         self._standing[~changed] = 0
         self._standing[np.bitwise_count(self._moves) >= RECENT_NEEDED] = 0
 
+    def _return(self, back: Mask, changed: Mask) -> None:
+        """Let the scene look again as it did before, where it does."""
+        assert self._scene is not None  # noqa: S101 - look() has set it
+        self._former_age[back] = 0
+        old = self._former_age >= FORMER_FRAMES
+        self._former[old] = self._scene[old]
+        self._former_age[~old] += 1
+        self._scene[back], self._former[back] = self._former[back], self._scene[back]
+        changed &= ~back
+
+    def _limit(self, scene: Plane) -> Plane:
+        """Return from which difference on a pixel does not belong to it."""
+        limit: Plane = np.maximum(
+            MIN_DIFFERENCE + BRIGHT_DIFFERENCE * scene, UNREST_FACTOR * self._unrest
+        )
+        return limit
+
+    def _differs(self, now: Plane, scene: Plane, exposure: np.float32) -> Mask:
+        """Tell which pixels are not those of this scene, in this exposure."""
+        expected = (scene + EXPOSURE_OFFSET) * exposure - np.float32(EXPOSURE_OFFSET)
+        differs: Mask = np.abs(now - expected) > self._limit(scene)
+        return differs
+
     @staticmethod
-    def _expected(now: Plane, scene: Plane) -> Plane:
-        """Return the empty scene in the exposure of this picture."""
+    def _exposure(now: Plane, scene: Plane) -> np.float32:
+        """Return how much brighter this picture is than the empty scene."""
         ratio = float(
             np.median(
                 (now[::3, ::3] + EXPOSURE_OFFSET) / (scene[::3, ::3] + EXPOSURE_OFFSET)
             )
         )
-        ratio = min(max(ratio, EXPOSURE_LIMITS[0]), EXPOSURE_LIMITS[1])
-        expected: Plane = (scene + EXPOSURE_OFFSET) * np.float32(ratio)
-        return expected - np.float32(EXPOSURE_OFFSET)
+        return np.float32(min(max(ratio, EXPOSURE_LIMITS[0]), EXPOSURE_LIMITS[1]))
 
 
 class MotionDetector:

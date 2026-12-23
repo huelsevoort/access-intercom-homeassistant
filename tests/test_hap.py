@@ -278,6 +278,9 @@ def test_motion_counts_connected_changes_only() -> None:
     assert sorted(spot.size for spot in spots(changed)) == [36, 3 * 36]
 
 
+DOWN = np.arange(motion.HEIGHT)[:, None]
+
+
 class Yard:
     """Pictures of a still scene with noise, and a detector that sees them."""
 
@@ -1238,6 +1241,31 @@ def test_motion_ends_when_a_change_of_the_scene_only_flickers() -> None:
     assert yard.seen == [True, False, True]
     (*_, last) = yard.detector.times()
     assert last["size"] < 250  # type: ignore[operator]
+
+
+def test_motion_ignores_a_light_that_goes_out() -> None:
+    """After minutes it was part of the scene, and the dark a large new spot."""
+    yard = Yard(9)
+    lit = yard.empty.copy()
+    lit[40:80, 30:60] += 25
+    for _ in range(2):
+        yard.watch(7 * 60, lambda _second: lit)
+        # It goes out bit by bit, which looks like something that moves.
+        yard.watch(2, lambda second: np.where(40 + 20 * second > DOWN, 9, lit))
+        yard.watch(60, lambda _second: yard.empty)
+        yard.watch(2, lambda second: np.where(40 + 20 * second > DOWN, lit, 9))
+    assert yard.seen == []
+
+
+def test_motion_forgets_what_the_scene_looked_like_long_ago() -> None:
+    """Somebody in black at noon looks like the yard at night."""
+    yard = Yard(9)
+    yard.watch(5, lambda _second: yard.empty)
+    yard.empty = yard.empty + 100
+    yard.watch(31 * 60, lambda _second: yard.empty)
+    yard.seen.clear()
+    yard.watch(3, lambda second: yard.person(int(60 - 6 * second), 20, -100))
+    assert yard.seen == [True]
 
 
 def test_motion_times_say_what_was_seen() -> None:
