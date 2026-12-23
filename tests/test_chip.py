@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
+import fcntl
 import io
 import json
 import os
 import select
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -46,16 +48,25 @@ pytestmark = pytest.mark.usefixtures("socket_enabled")
 
 @pytest.fixture(autouse=True)
 def ways(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """End the senders of a program that failed; else its process would."""
+    """End the threads of a program that failed; else its process would."""
     made = []
+    cleaned = []
 
     class Way(chip.Way):
         def __init__(self, address: str, port: int) -> None:
             super().__init__(address, port)
             made.append(self)
 
+    class Cleaned(chip.Cleaned):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            cleaned.append(self)
+
     monkeypatch.setattr(chip, "Way", Way)
+    monkeypatch.setattr(chip, "Cleaned", Cleaned)
     yield
+    for source in cleaned:
+        source.close()
     for way in made:
         way.end()
         way.wait()
@@ -1229,6 +1240,137 @@ def test_the_old_sound_of_a_buffer_is_left_out(
             assert relay._heard_sound() == len(sample)
             relay._source.decode(chip.Coded(0, True, grey))
     assert heard == [b"now"]
+
+
+# ------------------------------------------------ pictures for a filter ---
+
+
+# Makes the brightness of finished pictures 20 more, like ffmpeg with a filter.
+BRIGHTER = """
+import sys, time
+size = {size}
+while len(picture := sys.stdin.buffer.read(size * 3 // 2)) > size:
+    time.sleep({wait})
+    more = bytes(min(255, each + 20) for each in picture[:size])
+    sys.stdout.buffer.write(more + picture[size:])
+    sys.stdout.buffer.flush()
+"""
+
+
+def with_filter(program: str = BRIGHTER, wait: float = 0) -> tuple[str, ...]:
+    """Options for pictures of 192x256 that this Python program filters."""
+    if program is BRIGHTER:
+        program = program.format(size=192 * 256, wait=wait)
+    command = [sys.executable, "-I", "-c", program]
+    return ("--raw", "192x256", "--filter", json.dumps(command))
+
+
+@pytest.mark.parametrize("height", [128, 64])
+def test_the_chip_decodes_what_ffmpeg_filters(
+    run: Any, kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch, height: int
+) -> None:
+    """The night picture of the high channel: smaller, then filtered, then cards."""
+    monkeypatch.setattr(chip, "MOST_FILTERED", FRAMES)
+    card = chip.cards_message([bitmap(at=(0, height // 2))])
+    large = video((384, 512), grey=100)
+    code, out = run(large, card, *with_filter(), "--heights", str(height))
+    assert code == 0
+    pictures = frames(out)
+    # They keep the camera's own times.
+    assert [ms for ms, _ in pictures] == [i * 40 for i in range(FRAMES)]
+    for _, shown in pictures:
+        assert shown.shape == (height * 3 // 2, height * 3 // 4)
+        assert abs(int(shown[height // 4, 20]) - 120) < 4
+        assert abs(int(shown[height // 2 + 10, 20]) - 16) < 4
+    assert len(kernel.opened["decoder"]) == 1
+
+
+def test_a_filtered_view_starts_with_the_buffer(
+    run: Any, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chip, "BEHIND", 2 * FRAMES)  # show them all
+    monkeypatch.setattr(chip, "MOST_FILTERED", FRAMES)
+    source, target = os.pipe()
+    camera = video((192, 256), grey=100)
+    fcntl.fcntl(target, fcntl.F_SETPIPE_SZ, chip.PIPE_SIZE)
+    os.write(target, stored(camera))
+    os.close(target)
+    code, out = run(camera, b"", *with_filter(), "--start", str(source))
+    assert code == 0
+    pictures = frames(out)
+    assert len(pictures) == FRAMES
+    assert all(abs(int(shown[20, 40]) - 120) < 4 for _, shown in pictures)
+    assert [each["news"] for each in news(capfd)] == ["first", "live"]
+
+
+def test_a_filter_that_does_not_keep_up_costs_pictures_but_no_time(
+    run: Any, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(chip, "PACE_S", 0)
+    code, out = run(video((192, 256)), b"", *with_filter(wait=0.05))
+    assert code == 0
+    # The camera's pictures come all at once here.
+    count = len(frames(out))
+    assert chip.MOST_FILTERED <= count < FRAMES
+    lines = capfd.readouterr().err.splitlines()
+    told = [json.loads(line.removeprefix(chip.PACE)) for line in lines]
+    left_out = [each["left_out"] for each in told if "left_out" in each]
+    assert sum(left_out) == FRAMES - count
+
+
+def test_ffmpeg_gets_no_more_pictures_than_the_camera_takes_in_the_dark(
+    run: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chip, "MOST_FILTERED", FRAMES)
+    # They are 40 ms apart, and a picture is wanted every 66 ms at most.
+    code, out = run(video((192, 256)), b"", *with_filter(), "--fps", "15")
+    assert code == 0
+    assert [ms for ms, _ in frames(out)] == list(range(0, FRAMES * 40, 80))
+
+
+@pytest.mark.parametrize(
+    ("program", "reason"),
+    [
+        ("raise SystemExit(1)", "ChipError: ffmpeg does not filter"),
+        ("import time; time.sleep(9)", "ffmpeg does not filter: no answer"),
+        ("import os, time; os.close(0); time.sleep(9)", "Broken pipe"),
+    ],
+)
+def test_a_filter_that_fails_ends_the_program(
+    run: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    program: str,
+    reason: str,
+) -> None:
+    monkeypatch.setattr(chip, "STALL_S", 1)
+    monkeypatch.setattr(chip, "DRAIN_S", 2)
+    monkeypatch.setattr(chip, "MOST_FILTERED", FRAMES)
+    assert run(video((192, 256)), b"", *with_filter(program))[0] == 1
+    assert reason in capfd.readouterr().err
+
+
+def test_a_filtered_view_has_the_sound_of_the_camera(
+    kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del kernel
+    monkeypatch.setattr(chip, "BEHIND", 1)
+    decoder = chip.Decoder("/dev/fake-decoder", catch_up=True)
+    pipe = subprocess.PIPE
+    with subprocess.Popen(["cat"], stdin=pipe, stdout=pipe) as ffmpeg:  # noqa: S607
+        source = chip.Cleaned(decoder, chip.Shape(192, 256, 192), ffmpeg, 15)
+        source.decode(pictures_of(video((192, 256)))[0])
+        assert source.behind
+        # The buffer has none, so all that comes is of now.
+        assert not source.old_sound
+
+
+def test_ffmpeg_filters_only_pictures_without_gaps(
+    run: Any, capfd: pytest.CaptureFixture[str]
+) -> None:
+    options = ("--raw", "90x120", "--filter", '["true"]', "--heights", "120")
+    assert run(video(), b"", *options)[0] == 1
+    assert "ffmpeg cannot filter pictures 90 wide" in capfd.readouterr().err
 
 
 # ------------------------------------------------- start from the buffer ---

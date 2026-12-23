@@ -41,6 +41,7 @@ from .ffmpeg import (
     CHIP_HEIGHTS,
     HEIGHTS,
     NIGHT_FPS,
+    NIGHT_HEIGHT,
     NIGHT_HIGH_HEIGHT,
     NIGHT_MIN_KBPS,
     Senders,
@@ -48,6 +49,7 @@ from .ffmpeg import (
     Start,
     chip_command,
     chip_kbps,
+    fine_night_command,
     night_command,
     read_errors,
     stop_process,
@@ -336,8 +338,8 @@ class Level:
             asked=one.asked if one else None,
             connection=one.connection if one else None,
             quality=one.quality if one else None,
-            # The night's filters fill gaps, so nobody knows of any.
-            missing=None if night else self.missed,
+            # Filters that also decode fill gaps, so nobody knows of any.
+            missing=None if night and not self._video.fine else self.missed,
             # They all see the same pictures, but each loses its own packets.
             lost=max(lost) if lost else None,
             viewers=max(1, len(watching)),
@@ -379,7 +381,8 @@ class SharedVideo:
 
     The program decodes the high channel once, from the video buffer on if that
     runs, and makes each ``Level`` of it that somebody watches. The night picture
-    comes filtered from ffmpeg, which the full size would be too much for. So it
+    comes filtered from ffmpeg, which the full size would be too much for. If the
+    chip makes the high channel smaller first, the picture is ``fine``. If not, it
     is made of the medium channel, which has a buffer of its own in the dark.
     """
 
@@ -390,13 +393,15 @@ class SharedVideo:
         self._loop = asyncio.get_running_loop()
         sources = shared.sources()
         self.source = sources.high
+        self.fine = night and shared.encoder.fine
         heights: Sequence[int] = CHIP_HEIGHTS
-        if night and sources.medium:
+        if night and sources.medium and not self.fine:
             self.source, heights = sources.medium, HEIGHTS[:2]
         sizes = list(zip(CHANNELS, heights, strict=False))
-        if night and not sources.medium:
-            # From High the processor can only make a smaller one.
-            sizes = [sizes[0], (CHANNELS[2], NIGHT_HIGH_HEIGHT)]
+        if night and self.source == sources.high:
+            # The processor can only filter a smaller one, or only make that.
+            height = NIGHT_HEIGHT if self.fine else NIGHT_HIGH_HEIGHT
+            sizes = [sizes[0], (CHANNELS[2], height)]
         # The largest first.
         self.levels = [Level(self, *size) for size in reversed(sizes)]
         self._numbers = itertools.count(1)
@@ -463,6 +468,16 @@ class SharedVideo:
 
     def _command(self, look: Look, start: Start | None) -> list[str]:
         shared = self.shared
+        if self.fine:
+            return fine_night_command(
+                self.source,
+                heights=[each.height for each in self.levels],
+                gain_db=shared.gain_db(),
+                ffmpeg=shared.ffmpeg,
+                look=look,
+                hasty=shared.hasty,
+                start=start.pipe if start else None,
+            )
         if self.night:
             return night_command(
                 self.source,
@@ -485,9 +500,10 @@ class SharedVideo:
     def _buffer(self) -> TsPrebuffer | None:
         """Return the buffer of the channel that is decoded, if it runs."""
         shared = self.shared
-        buffer = shared.night_buffer if self.night else shared.buffer
-        if self.night and self.source != shared.sources().medium:
-            buffer = None
+        buffer = shared.buffer
+        if self.night and not self.fine:
+            of_medium = self.source == shared.sources().medium
+            buffer = shared.night_buffer if of_medium else None
         return buffer if buffer is not None and buffer.flowing else None
 
     async def _start(self, look: Look) -> None:
@@ -538,9 +554,11 @@ class SharedVideo:
             again = True
         elif code not in (0, NO_CAMERA):
             # The program tells its own failures from the camera's.
-            shared.encoder.failed(self, worked=self._worked)
+            shared.encoder.failed(self, worked=self._worked, fine=self.fine)
             paused = shared.encoder.paused
             what = "going on with the normal picture" if paused else "trying again"
+            if self.fine:
+                what = "going on with the medium channel"
             shared.note(f"Encoding failed, {what}")
             again = True
         watchers = [each for level in self.levels for each in level.disband()]
