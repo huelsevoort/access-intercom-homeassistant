@@ -14,7 +14,7 @@ from functools import partial
 from ipaddress import ip_network
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pylibsrtp
 import pytest
@@ -156,7 +156,7 @@ async def test_diagnostics_say_how_the_video_arrives(
         v_max_bitrate=(2000).to_bytes(2, "little"),
     )
     assert await shown.start()
-    assert shared.counters.newest is shown
+    assert shared.counters.recent[0] is shown
     phone = pylibsrtp.Session(
         pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_OUTBOUND)
     )
@@ -175,7 +175,9 @@ async def test_diagnostics_say_how_the_video_arrives(
     assert shown.facts() == {
         "asked_for": "640x360@30",
         "asked_for_kbps": 2000,
+        "open": True,
         "channel": "low",
+        "channels": [(ANY, "low")],
         "connection": "home",
         "other_network": False,
         "audio_packet_ms": 20,
@@ -198,6 +200,7 @@ async def test_diagnostics_say_how_the_video_arrives(
         "from_buffer": False,
         "seconds_until": {},
         "kbps": None,
+        "carries_kbps": None,
         "fps": None,
         "pictures_missed": None,
         "chip": [],
@@ -622,6 +625,71 @@ async def test_every_quality_is_made_by_the_chip_at_the_same_time(
     assert again._level is not low
 
 
+BEGINS = """
+def joined(message):
+    for news in ("first", "live"):
+        tell({"news": news, "to": message.number})
+"""
+
+
+async def test_a_larger_picture_needs_no_new_start_on_the_chip(
+    view: Open, shared: LiveShared, chip_log: Path
+) -> None:
+    chip_log.with_name("chip.py").write_text(READ + BEGINS + LISTEN)
+    shown = view()
+    assert await shown.start()
+    await until(lambda: shown.facts()["seconds_until"])
+    assert shown.facts()["channel"] == "medium"
+    assert await shown.resize({"width": 1200, "height": 1600})
+    assert (shown.facts()["channel"], shown.facts()["restarts"]) == ("high", 0)
+    # It is closed at the same moment.
+    await shown.stop()
+    assert shared.video is None
+
+
+async def test_a_weak_connection_gets_a_smaller_picture_and_costs_nobody_else(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    notes: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(live_view, "ADAPT_S", 0.02)
+    chip_log.with_name("chip.py").write_text(READ + BEGINS + LISTEN)
+    shared.quality = LiveQuality(Quality.HIGH)
+    weak, strong = view(**PHONE), view(**PHONE)
+    assert await weak.start()
+    # It has no picture yet that could change.
+    assert weak._level
+    assert not weak._change(weak._level)
+    lost = 0
+    reports: Any = MagicMock(reports=0, round_trip_ms=None)
+    reports.take_loss.side_effect = lambda: lost
+    weak._reception = reports
+    assert await strong.start()
+    await until(lambda: weak.facts()["kbps"] == strong.facts()["kbps"] == 6000)
+    assert shared.video
+    high, medium, low = shared.video.levels
+    lost = 30
+    await until(lambda: weak.facts()["channel"] == "medium")
+    assert (high.viewers, medium.viewers) == (1, 1)
+    await until(lambda: weak.facts()["channel"] == "low")
+    await until(lambda: strong.facts()["kbps"] == 6000)
+    assert medium.viewers == 0
+    told: Any = low.pace
+    await until(lambda: any("moved" in each for each in told))
+    # iOS asks for a larger one, but that would not arrive.
+    assert await weak.resize({"width": 1920, "height": 1080})
+    assert weak.facts()["channel"] == "low"
+    lost = 0
+    await until(lambda: weak.facts()["channel"] == "high")
+    names = [name for _, name in weak.facts()["channels"]]  # type: ignore[attr-defined]
+    assert names == ["high", "medium", "low", "medium", "high"]
+    assert [name for _, name in strong.facts()["channels"]] == ["high"]  # type: ignore[attr-defined]
+    assert [each.facts()["restarts"] for each in (weak, strong)] == [0, 0]
+    assert "from the medium (info cards) (video chip) channel" in notes[-2]
+
+
 async def test_a_size_without_room_is_replaced_by_one_that_is_there(
     view: Open, shared: LiveShared, chip_log: Path, notes: list[str], ended: MagicMock
 ) -> None:
@@ -729,6 +797,8 @@ while messages.read():
     for height, message in messages:
         if isinstance(message, chip.Join):
             joined(message)
+        elif isinstance(message, chip.Move):
+            flows(message.height, {"moved": [message.number, message.kbps]})
         elif isinstance(message, (chip.Refresh, chip.Bitrate)):
             flows(height, {type(message).__name__: [*message]})
 """

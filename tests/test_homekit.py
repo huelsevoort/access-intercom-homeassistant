@@ -551,7 +551,8 @@ async def test_live_view_snapshot_and_talkback(
     homekit_diag = diagnostics["homekit"]
     assert homekit_diag["channels"] == {"high": True, "medium": True, "low": True}
     assert homekit_diag["protect_camera_found"]
-    assert homekit_diag["doorbells"][0]["live_sessions"] == 1
+    doorbell = homekit_diag["doorbells"][0]
+    assert (doorbell["live_sessions"], doorbell["earlier_live"]) == (1, [])
     assert homekit_diag["camera_pictures"] == {
         "made": 2,
         "failed": 0,
@@ -1072,8 +1073,7 @@ async def test_live_quality_depends_on_the_network(
         CONF_LIVE_QUALITY_AWAY: options.get(CONF_LIVE_QUALITY_AWAY),
         CONF_LIVE_OTHERS_AWAY: options.get(CONF_LIVE_OTHERS_AWAY),
     }
-    assert acc.status.live.newest is not None
-    assert acc.status.live.newest.facts()["other_network"]
+    assert acc.status.live.recent[0].facts()["other_network"]
     await acc.stop_stream(session)
 
 

@@ -821,6 +821,7 @@ class HomeKitDoorbells:
         for doorbell in self.doorbells.values():
             acc = doorbell.server.accessory
             status = acc.status
+            lives = (view.facts() for view in status.live.recent)
             doorbells.append(
                 {
                     "paired": doorbell.server.paired,
@@ -837,9 +838,8 @@ class HomeKitDoorbells:
                     "live_sessions": status.live.sessions,
                     "live_failed": status.live.failed,
                     "live_abandoned": status.live.abandoned,
-                    "last_live": (
-                        status.live.newest.facts() if status.live.newest else None
-                    ),
+                    "last_live": next(lives, None),
+                    "earlier_live": list(lives),
                     "snapshots_failed": status.snapshots_failed,
                     "snapshots_stale": status.snapshots_stale,
                     "snapshot_sizes": dict(status.snapshot_sizes),
