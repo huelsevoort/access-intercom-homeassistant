@@ -79,6 +79,7 @@ HOLD_ID: Final = 10
 CONTACT_ID: Final = 11
 NIGHT_VISION_IID: Final = 900
 MUTE_IID: Final = 901
+STATUS_LIGHT_IID: Final = 910
 # A Door is released for some seconds only (10 at the first real one). That is
 # no unlocked Door, and Apple Home would report each release twice.
 LASTING_S: Final = 30.0
@@ -125,6 +126,11 @@ class DoorbellHooks:
     # Turn the night picture on or off in the camera's settings; None: no such
     # setting.
     night_vision: Callable[[bool], None] | None = None
+    # Turn the Intercom's status light on or off, raise to refuse; None: no such
+    # setting.
+    status_light: Callable[[bool], Awaitable[None]] | None = None
+    # Somebody looks at that setting: it may have been changed elsewhere.
+    on_status_light_read: Callable[[], None] = lambda: None
     # Remember whether Apple Home silenced this doorbell.
     on_mute: Callable[[bool], None] = lambda _muted: None
     # Open a Protect talkback session; None until an API key is set.
@@ -191,9 +197,8 @@ class _LockTarget(CharacteristicDelegate):
 class _Setting(CharacteristicDelegate):
     """Answer reads with the stored value; hand writes to the host."""
 
-    def __init__(self, on_set: Callable[[Any], None], *, raw: bool = False) -> None:
+    def __init__(self, on_set: Callable[[bool], None]) -> None:
         self._on_set = on_set
-        self._raw = raw
 
     async def on_get(self, context: CharReadContext) -> Any:  # noqa: ANN401
         """Return the stored value."""
@@ -201,7 +206,26 @@ class _Setting(CharacteristicDelegate):
 
     async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
         """Pass the new setting on."""
-        self._on_set(value if self._raw else bool(value))
+        self._on_set(bool(value))
+
+
+class _StatusLight(CharacteristicDelegate):
+    """Answer reads with the last known value; wait for UniFi on writes."""
+
+    def __init__(
+        self, on_read: Callable[[], None], on_set: Callable[[bool], Awaitable[None]]
+    ) -> None:
+        self._on_read = on_read
+        self._on_set = on_set
+
+    async def on_get(self, context: CharReadContext) -> Any:  # noqa: ANN401
+        """Return the stored value; a newer one follows as an event."""
+        self._on_read()
+        return context.characteristic.value
+
+    async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
+        """Switch the light or refuse."""
+        await self._on_set(bool(value))
 
 
 class Numbers(IIDManager):
@@ -222,6 +246,8 @@ class Numbers(IIDManager):
         """Return the number for a service or something in it."""
         if obj.display_name == "NightVision":
             return NIGHT_VISION_IID
+        if obj.display_name == "CameraOperatingModeIndicator":
+            return STATUS_LIGHT_IID
         service = obj if isinstance(obj, Service) else obj.service
         if (
             obj.display_name == "Mute"
@@ -229,17 +255,6 @@ class Numbers(IIDManager):
             and service.display_name == "Doorbell"
         ):
             return MUTE_IID
-        trial = {
-            ("CameraOperatingMode", "CameraOperatingModeIndicator"): 910,
-            ("Doorbell", "Volume"): 911,
-            ("Speaker", "Volume"): 912,
-            ("CameraRTPStreamManagement", "DigitalZoom"): 913,
-            ("CameraRTPStreamManagement", "ImageRotation"): 914,
-            ("CameraRTPStreamManagement", "ImageMirroring"): 915,
-        }
-        kind = service.display_name if service else ""
-        if (number := trial.get((str(kind), str(obj.display_name)))) is not None:
-            return number
         own = service.unique_id if service else None
         if isinstance(own, int) and own:
             number = own * STREAM_IID + self._own[own]
@@ -360,7 +375,7 @@ class IntercomDoorbell(Camera):
         self._add_hold()
         self._add_contact()
         self._night_vision = self._add_night_vision()
-        self._add_trial()
+        self._status_light = self._add_status_light()
         self._mute = self._add_char(bell, "Mute").configure_char(
             "Mute", value=False, delegate=_Setting(self.hooks.on_mute)
         )
@@ -407,41 +422,6 @@ class IntercomDoorbell(Camera):
         self.iid_manager.assign(char)
         return service
 
-    def _add_trial(self) -> None:
-        """TRIAL ONLY: see which settings the Home app shows; they do nothing."""
-
-        def add(service: Service, name: str, value: Any) -> None:  # noqa: ANN401
-            def changed(new: Any) -> None:  # noqa: ANN401
-                self.hooks.note(f"Trial: {service.display_name} {name} = {new}")
-
-            self._add_char(service, name).configure_char(
-                name, value=value, delegate=_Setting(changed, raw=True)
-            )
-
-        found: dict[str, dict[str, Any]] = {
-            "CameraOperatingMode": {"CameraOperatingModeIndicator": True},
-            "Doorbell": {"Volume": 80},
-            "Speaker": {"Volume": 80},
-            "CameraRTPStreamManagement": {
-                "DigitalZoom": 1.0,
-                "ImageRotation": 0,
-                "ImageMirroring": False,
-            },
-        }
-        for kind, values in found.items():
-            if (service := self.get_service(kind)) is not None:
-                for name, value in values.items():
-                    add(service, name, value)
-        management = self.add_preload_service("LockManagement", unique_id=12)
-        management.configure_char("Version", value="1.0")
-        for name, value in {
-            "LockManagementAutoSecurityTimeout": 10,
-            "AudioFeedback": True,
-            "CurrentDoorState": 1,
-            "LockLastKnownAction": 7,
-        }.items():
-            add(management, name, value)
-
     def _add_contact(self) -> None:
         self._contact = None
         if self.hooks.contact_name is not None:
@@ -456,6 +436,20 @@ class IntercomDoorbell(Camera):
             return None
         return self._add_char(service, "NightVision").configure_char(
             "NightVision", value=True, delegate=_Setting(self.hooks.night_vision)
+        )
+
+    def _add_status_light(self) -> Characteristic | None:
+        """Add the setting for the light that shows the camera is on."""
+        service = self.get_service("CameraOperatingMode")
+        if self.hooks.status_light is None or service is None:
+            return None
+        name = "CameraOperatingModeIndicator"
+        return self._add_char(service, name).configure_char(
+            name,
+            value=True,
+            delegate=_StatusLight(
+                self.hooks.on_status_light_read, self._set_status_light
+            ),
         )
 
     @property
@@ -629,6 +623,22 @@ class IntercomDoorbell(Camera):
         """Show whether the night picture is on."""
         if self._night_vision is not None:
             self._night_vision.set_value(on)
+
+    def set_status_light(self, on: bool) -> None:  # noqa: FBT001
+        """Show whether the Intercom's status light is on."""
+        if self._status_light is not None:
+            self._status_light.set_value(on)
+
+    async def _set_status_light(self, on: bool) -> None:  # noqa: FBT001
+        """Switch the status light; if that fails, show what it was."""
+        assert self.hooks.status_light is not None  # noqa: S101
+        assert self._status_light is not None  # noqa: S101
+        before = bool(self._status_light.value)
+        try:
+            await self.hooks.status_light(on)
+        except Exception:
+            self.driver.loop.call_soon(self.set_status_light, before)
+            raise
 
     # ------------------------------------------------------- controllers ---
 

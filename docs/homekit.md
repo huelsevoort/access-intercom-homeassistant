@@ -41,7 +41,11 @@ The doorbell rings on iPhone, Apple Watch, HomePod and Apple TV, and only for it
 
 Home hubs connect only when they need to. If none is connected when somebody rings, the integration keeps the Ring for up to 20 seconds and sends it as soon as a hub connects.
 
-The camera's settings in the Home app can have a switch for the chime. If you turn it off, this doorbell no longer rings anywhere in Apple Home, but a Ring still starts a recording. Home Assistant, the Intercom Viewers and the UniFi app ring as before. On which HomePods it chimes is a setting of Apple Home itself.
+The camera's settings in the Home app have a switch for the chime. If you turn it off, this doorbell no longer rings anywhere in Apple Home, but a Ring still starts a recording. Home Assistant, the Intercom Viewers and the UniFi app ring as before. On which HomePods it chimes is a setting of Apple Home itself.
+
+### Status light
+
+With a [UniFi OS API key](#talkback), the camera's settings in the Home app also have a switch for the camera's status light. It is the same setting as the status light in UniFi Protect, so a change in one place shows up in the other.
 
 ### Live video
 
@@ -147,7 +151,7 @@ The crop applies to the tile and the notification in Apple Home. Live video and 
 
 At night, the Intercom's picture is almost black. The option **Night picture** makes the live view and the previews brighter and removes noise. Recordings stay as they are. You turn it on in the [options](setup.md#options). It then works while the sun is more than 6 degrees below the horizon.
 
-With the option on, the camera also offers the setting **Night Vision** to Apple Home. It turns the night picture off and on without deleting what the integration has learned, for all HomeKit doorbells. A live view that is already open stays as it is.
+With the option on, the camera's settings in the Home app also have a switch for night vision. Apple describes it as a light, but no light at the door changes. The switch turns the night picture off and on without deleting what the integration has learned, for all HomeKit doorbells. A live view that is already open stays as it is.
 
 The video has to be encoded again for this. While a live view is open, that takes about one and a half processor cores of a Raspberry Pi 4 if the Pi's video chip can be used, and about two if not. On a Raspberry Pi 4 it takes hardly more for [several devices](#several-viewers) at once. The live view has 960x1280 pixels at 15 pictures per second. The video chip makes it of the High channel, which has much more detail in the dark than Medium. Without the chip it is made of Medium if you added a UniFi OS API key, and otherwise has 768x1024 pixels.
 

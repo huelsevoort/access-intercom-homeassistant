@@ -181,13 +181,14 @@ async def test_what_came_later_leaves_the_known_numbers_alone(
         hold=AsyncMock(),
         contact_name="Contact",
         night_vision=lambda _on: None,
+        status_light=AsyncMock(),
     )
     services = {s["iid"]: s for s in doorbell.to_HAP()["services"]}
     for kind, first, length in KNOWN:
         numbers = [c["iid"] for c in services[first]["characteristics"]]
         assert services[first]["type"] == kind
         assert numbers[:length] == list(range(first + 1, first + 1 + length))
-        assert numbers[length:] == {"21A": [900], "121": [901]}.get(kind, [])
+        assert numbers[length:] == {"21A": [900, 910], "121": [901]}.get(kind, [])
     assert services[10000]["type"] == "45"
     assert services[11000]["type"] == "80"
 

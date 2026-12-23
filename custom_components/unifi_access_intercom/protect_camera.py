@@ -136,6 +136,27 @@ class ProtectCamera:
             raise ProtectError(msg)
         return await protect.snapshot(camera.id, full_hd=False)
 
+    @property
+    def status_light(self) -> bool | None:
+        """Whether the status light is on, as far as known."""
+        return self._camera.status_light if self._camera else None
+
+    async def set_status_light(self, on: bool) -> None:  # noqa: FBT001
+        """Turn the status light on or off."""
+        protect, camera = self._found()
+        await protect.set_status_light(camera.id, on=on)
+        self._camera = camera._replace(status_light=on)
+        self._note(f"Status light turned {'on' if on else 'off'}")
+
+    async def read_status_light(self) -> bool | None:
+        """Ask Protect whether the status light is on."""
+        protect, camera = self._found()
+        mac = self._mac()
+        now = await protect.find_camera(mac) if mac else None
+        if now is not None and self._camera is camera:  # not switched meanwhile
+            self._camera = now
+        return self.status_light
+
     def as_diagnostics(self) -> dict[str, object]:
         """Return what is known, without keys, ids or addresses."""
         return {
@@ -148,6 +169,7 @@ class ProtectCamera:
             "protect_camera_found": self._camera is not None,
             "protect_full_hd_snapshot": self._camera is not None
             and self._camera.full_hd_snapshot,
+            "status_light": self.status_light,
             "protect_error": self._error,
         }
 
