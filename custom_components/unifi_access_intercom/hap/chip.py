@@ -5,19 +5,31 @@ that takes more than a core of a Raspberry Pi 4. Its video chip does both, and
 here the pictures never leave the chip's memory: this program tells the chip
 what to do and writes just the pixels of the cards::
 
-    ffmpeg (camera) -> decoder -> (tone) -> cards -> encoder -> ffmpeg (HomeKit)
+    ffmpeg (camera) -> decoder -> tone and size -> cards -> encoder -> ffmpeg
+                                                                    -> ffmpeg
+                                  tone and size -> cards -> encoder -> ffmpeg
 
-The tone is work for the chip's picture processor, see ``Toner``.
+Tone and size are work for the chip's picture processors, see ``Toner``. So the
+video is decoded once and made in every size that somebody watches (``Level``).
+It goes to everybody who does (``Audience``): one more costs only the sending.
+They come and go while it runs.
 
 The camera sends a keyframe only every 5 s or so. With ``--start`` the video
 begins at once instead, with the last keyframe from the video buffer. The chip
 then decodes what came since faster than it was taken, until the picture is the
-one of now, and goes over to the camera's own video (``Splice``).
+one of now, and goes over to the camera's own video (``Splice``). The night
+picture comes filtered from ffmpeg (``--raw``), which then reads the buffer itself.
 
 It runs as a process of its own (``python -I chip.py``), so it can neither
 hold up nor crash Home Assistant, and imports nothing of the integration. The
-cards come on stdin (``cards_message``). It ends with an error if the chip does
-not do its part; the live view then goes on without cards.
+cards come on stdin (``cards_message``), and so does who watches
+(``join_message``). It ends with an error if the chip does not do its part; the
+live views then go on without cards.
+
+The chip has little memory of its own, and hangs when that is used up: then only
+a restart of the whole computer helps. So there is never more than one decoder,
+one of these programs at a time, and no encoder that may not fit. A smaller size
+that does not is encoded by the processor instead (``SoftEncoder``).
 
 The chip is driven through V4L2, see "Memory-to-Memory Stateful Video Decoder
 Interface" and its encoder counterpart in the Linux kernel documentation.
@@ -37,11 +49,15 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from fractions import Fraction
 from pathlib import Path
-from typing import IO, Final, NamedTuple
+from queue import SimpleQueue
+from typing import IO, Any, Final, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -52,8 +68,10 @@ type Values = NDArray[np.floating]
 DEVICES: Final = Path("/sys/class/video4linux")
 DECODER: Final = "bcm2835-codec-decode"
 ENCODER: Final = "bcm2835-codec-encode"
+# Where its firmware says how much of its own memory is free.
+FIRMWARE: Final = "/dev/vcio"
 TONER_IN: Final = "bcm2835-isp-output0"
-TONER_OUT: Final = "bcm2835-isp-capture0"
+TONER_OUTS: Final = ("bcm2835-isp-capture0", "bcm2835-isp-capture1")
 
 # Pictures the camera may be ahead of the chip before this counts as failed.
 # From the buffer come all since the last keyframe at once.
@@ -72,6 +90,18 @@ FAST_GAP_S: Final = 0.06
 UNMATCHED: Final = 90
 # The chip answers within a tenth of a second; silence for this long is a hang.
 STALL_S: Final = 3.0
+# So long a program waits for the one before it, which is just ending.
+LOCK_S: Final = 3.0
+# Megabytes of the chip's own memory, measured on a Pi 4 with 55 MB free: what
+# the camera's decoder takes with a picture processor, what an encoder takes and
+# what more for every million pixels (5 MB for 360x480, 9 for 720x960, 15 for
+# 960x1280 and 21 for 1200x1600), and what has to be left for everything else.
+DECODER_MB: Final = 20
+ENCODER_MB: Final = 3
+ENCODER_PIXELS_MB: Final = 9
+SPARE_MB: Final = 4
+# So long the chip may take to give back the memory of what was closed.
+GIVE_BACK_S: Final = 0.5
 # After the last picture of a video that ends (a test), wait this long for more.
 DRAIN_S: Final = 0.5
 # What shines through a card is taken from every n-th picture. It is hardly
@@ -82,9 +112,22 @@ CODED_SIZE: Final = 1 << 20
 CODED_BUFFERS: Final = 6
 # Pictures with their new tone, until the encoder is done with them.
 TONED_BUFFERS: Final = 6
+# An encoder has one or two pictures inside. One that has this many does not keep
+# up, so its next picture is left out: it would hold up the other sizes as well,
+# and come late.
+MOST_INSIDE: Final = 4
+# The processor gets fewer, or it would be late all the time once it was slow.
+MOST_WAITING: Final = 2
+# It is only good for small pictures. Next to the chip's work for 1200x1600, a
+# Pi 4 made 6 pictures a second of 960x1280. And it only makes 15 a second: so
+# many milliseconds have to be between two of them.
+SOFT_PIXELS: Final = 200_000
+SOFT_FPS: Final = 15
+SOFT_GAP_MS: Final = 50
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
+_OPEN: Final = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
 # The chip takes longer for some pictures than for others. They are held back
 # for as long as the slowest of the last seconds took, but no longer than this,
 # so that they leave as evenly as they were taken.
@@ -101,6 +144,8 @@ USUAL: Final = 15
 EARLY: Final = 0.35
 # The exit code if the camera's ffmpeg ended without any video.
 NO_CAMERA: Final = 3
+# Stands for the pipe to which the camera's ffmpeg writes its sound.
+SOUND: Final = "pipe:sound"
 
 
 # ------------------------------------------------------------------ cards ---
@@ -118,20 +163,92 @@ class Bitmap(NamedTuple):
 
 _COUNT: Final = struct.Struct("<H")
 _PLACE: Final = struct.Struct("<4H")
+_NUMBER: Final = struct.Struct("<I")
 
 
 # Sent instead of cards: the next picture is to be a keyframe.
 KEYFRAME_MESSAGE: Final = _COUNT.pack(0xFFFF)
 # And from now on, the video is to have this many kbit/s.
 _BITRATE_MESSAGE: Final = _COUNT.pack(0xFFFE)
-_KBPS: Final = struct.Struct("<I")
 # And this is a dial: its place, its size, and as many pictures of it.
 _DIAL_MESSAGE: Final = _COUNT.pack(0xFFFD)
+# And somebody watches from now on, or does not any more.
+_JOIN_MESSAGE: Final = _COUNT.pack(0xFFFC)
+_LEAVE_MESSAGE: Final = _COUNT.pack(0xFFFB)
+# The next message is for the pictures of this height.
+_LEVEL_MESSAGE: Final = _COUNT.pack(0xFFFA)
+
+
+class Refresh(NamedTuple):
+    """The next picture is to be a keyframe."""
+
+
+class Bitrate(NamedTuple):
+    """The bitrate from now on."""
+
+    kbps: int
+
+
+class Leave(NamedTuple):
+    """Somebody does not watch any more."""
+
+    number: int
+
+
+class Join(NamedTuple):
+    """Somebody wants to watch."""
+
+    number: int
+    # Pictures of this height, and their bitrate until another one comes.
+    height: int
+    kbps: int
+    # The ffmpegs that send the video (FLV on stdin) and the sound (samples).
+    video: Sequence[str]
+    sound: Sequence[str]
 
 
 def bitrate_message(kbps: int) -> bytes:
     """Change the bitrate."""
-    return _BITRATE_MESSAGE + _KBPS.pack(kbps)
+    return _BITRATE_MESSAGE + _NUMBER.pack(kbps)
+
+
+def for_level(height: int, message: bytes) -> bytes:
+    """Send cards, a dial, a bitrate or a keyframe to pictures of one height."""
+    return _LEVEL_MESSAGE + _NUMBER.pack(height) + message
+
+
+def join_message(join: Join) -> bytes:
+    """Let somebody watch from the next picture on."""
+    text = json.dumps(join).encode()
+    return _JOIN_MESSAGE + _NUMBER.pack(len(text)) + text
+
+
+def leave_message(number: int) -> bytes:
+    """Send nothing more to somebody."""
+    return _LEAVE_MESSAGE + _NUMBER.pack(number)
+
+
+def _read_number(data: bytearray, message: bytes) -> int | None:
+    """Take a message with a number off the front, None if it is not all there."""
+    end = len(message) + _NUMBER.size
+    if len(data) < end:
+        return None
+    number: int = _NUMBER.unpack_from(data, len(message))[0]
+    del data[:end]
+    return number
+
+
+def read_join(data: bytearray) -> Join | None:
+    """Take a ``join_message`` off the front, None if it is not all there."""
+    start = len(_JOIN_MESSAGE) + _NUMBER.size
+    if len(data) < start:
+        return None
+    (size,) = _NUMBER.unpack_from(data, len(_JOIN_MESSAGE))
+    if len(data) < start + size:
+        return None
+    join = Join(*json.loads(data[start : start + size]))
+    del data[: start + size]
+    return join
 
 
 def cards_message(cards: Sequence[Bitmap]) -> bytes:
@@ -202,6 +319,58 @@ def read_dial(data: bytearray) -> Dial | None:
     del data[:end]
     turns = [_planes(shown[i * one :][:one], size, size) for i in range(count)]
     return Dial(x, y, size, turns)
+
+
+type Message = Join | Leave | Refresh | Bitrate | Dial | list[Bitmap]
+
+
+class Messages:
+    """What Home Assistant says while the video runs, and for which height."""
+
+    def __init__(self, source: IO[bytes]) -> None:
+        """Read nothing yet."""
+        self.fileno = source.fileno()
+        self._data = bytearray()
+        self._waiting: deque[tuple[int, Message]] = deque()
+        self._height: int | None = None
+
+    def read(self) -> int:
+        """Take what is there, or wait for it; return how much that was."""
+        block = os.read(self.fileno, PIPE_SIZE)
+        self._data += block
+        while self._data:
+            if self._height is None and self._data.startswith(_LEVEL_MESSAGE):
+                self._height = _read_number(self._data, _LEVEL_MESSAGE)
+                if self._height is None:
+                    break
+                continue
+            if (message := self._next()) is None:
+                break
+            self._waiting.append((self._height or 0, message))
+            self._height = None
+        return len(block)
+
+    def _next(self) -> Message | None:
+        data = self._data
+        if data.startswith(KEYFRAME_MESSAGE):
+            del data[: len(KEYFRAME_MESSAGE)]
+            return Refresh()
+        if data.startswith(_BITRATE_MESSAGE):
+            kbps = _read_number(data, _BITRATE_MESSAGE)
+            return None if kbps is None else Bitrate(kbps)
+        if data.startswith(_LEAVE_MESSAGE):
+            number = _read_number(data, _LEAVE_MESSAGE)
+            return None if number is None else Leave(number)
+        if data.startswith(_JOIN_MESSAGE):
+            return read_join(data)
+        if data.startswith(_DIAL_MESSAGE):
+            return read_dial(data)
+        return read_cards(data)
+
+    def __iter__(self) -> Iterator[tuple[int, Message]]:
+        """Go through what was said, once."""
+        while self._waiting:
+            yield self._waiting.popleft()
 
 
 # BT.709 with limited range, as the Intercom's video has it: weights of R, G
@@ -386,6 +555,42 @@ class Coded(NamedTuple):
     data: bytes | memoryview
 
 
+class RawReader:
+    """Takes finished pictures that ffmpeg writes one after the other."""
+
+    def __init__(self, width: int, height: int, fps: int) -> None:
+        """Expect the first one."""
+        self._data = memoryview(bytearray(width * height * 3 // 2))
+        self._end = 0
+        self._count = 0
+        self._fps = fps
+        # When the first one was there.
+        self._began: float | None = None
+
+    @property
+    def room(self) -> memoryview:
+        """Where the next block goes."""
+        return self._data[self._end :]
+
+    def feed(self, count: int) -> Iterator[Coded]:
+        """Take the bytes now in ``room`` and yield the picture if it is complete.
+
+        It is only good until the next block. Nothing says when it was taken, but
+        ffmpeg makes so many a second. Where some are missing, the time goes on.
+        """
+        self._end += count
+        if self._end == len(self._data):
+            self._end = 0
+            now = time.monotonic()
+            if self._began is None:
+                self._began = now
+            passed = int((now - self._began) * self._fps)
+            if passed > self._count + 1:
+                self._count = passed
+            yield Coded(self._count * 1000 // self._fps, key=True, data=self._data)
+            self._count += 1
+
+
 class FlvReader:
     """Takes the pictures out of ffmpeg's FLV, without copying them."""
 
@@ -474,12 +679,12 @@ class FlvWriter:
 
     def __init__(self) -> None:
         """Start with the file header."""
-        self._started = False
+        self._config = b""
 
     def wrap(self, coded: Coded) -> list[bytes | memoryview]:
         """Return a picture as FLV, in parts; nothing before the first keyframe."""
         if not coded.key and coded.data[:4] == START_CODE:
-            if not self._started:
+            if not self._config:
                 return []
             # The rest is one piece: ffmpeg finds further start codes itself.
             size = len(coded.data) - 4
@@ -488,17 +693,17 @@ class FlvWriter:
         nals = [nal for nal in _split(bytes(coded.data)) if nal]
         headers = {nal[0] & 0x1F: nal for nal in nals if nal[0] & 0x1F in (_SPS, _PPS)}
         out: list[bytes | memoryview] = []
-        if not self._started:
-            if len(headers) < 2:  # noqa: PLR2004 - an SPS and a PPS
-                return []
+        if len(headers) == 2:  # noqa: PLR2004 - an SPS and a PPS
             sps, pps = headers[_SPS], headers[_PPS]
             config = b"\1" + sps[1:4] + b"\xff\xe1" + len(sps).to_bytes(2) + sps
             config += b"\1" + len(pps).to_bytes(2) + pps
-            out = [
-                _FLV_HEADER,
-                *_tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config),
-            ]
-            self._started = True
+            if config != self._config:
+                # Another encoder may take over in the middle of the video.
+                out = [] if self._config else [_FLV_HEADER]
+                out += _tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config)
+                self._config = config
+        if not self._config:
+            return []
         body = b"".join(
             len(nal).to_bytes(4) + nal
             for nal in nals
@@ -879,6 +1084,9 @@ SET_LONG_CONTROLS: Final = _iowr(72, LongControls)
 TAKE_EVENT: Final = _iowr(89, Event, 2)
 SUBSCRIBE: Final = _iowr(90, Subscription, 1)
 GET_SELECTION: Final = _iowr(94, Selection)
+# What the firmware is asked through its own device, and the tag for a command.
+FIRMWARE_CALL: Final = 3 << 30 | ctypes.sizeof(ctypes.c_void_p) << 16 | 100 << 8
+_COMMAND: Final = 0x00030080
 VISIBLE: Final = 0x100  # V4L2_SEL_TGT_COMPOSE
 
 
@@ -973,6 +1181,11 @@ class Queue:
         """Let the chip use the queue."""
         fcntl.ioctl(self._fd, STREAM_ON, struct.pack("i", self._kind))
 
+    def stop(self) -> None:
+        """Take the queue back from the chip, with all its buffers."""
+        fcntl.ioctl(self._fd, STREAM_OFF, struct.pack("i", self._kind))
+        self.queued = 0
+
     def put(
         self, index: int, used: int = 0, ms: int = 0, *, dmabuf: int = 0, size: int = 0
     ) -> None:
@@ -996,23 +1209,72 @@ class Queue:
         return Done(buffer.index, self._plane.used, ms, buffer.flags)
 
 
-def find_device(name: str, root: Path = DEVICES) -> str | None:
-    """Return the device file of a part of the chip, None without the chip."""
-    for entry in sorted(root.glob("video*/name")):
-        if entry.read_text().strip() == name:
-            return f"/dev/{entry.parent.name}"
-    return None
+def find_devices(name: str, root: Path = DEVICES) -> list[str]:
+    """Return the device files of a part of the chip, none without the chip."""
+    entries = [path.parent.name for path in root.glob("video*/name")]
+    return [
+        f"/dev/{entry}"
+        for entry in sorted(entries, key=lambda entry: int(entry[len("video") :]))
+        if (root / entry / "name").read_text().strip() == name
+    ]
+
+
+def toners() -> list[tuple[str, ...]]:
+    """Return the devices of each of the chip's picture processors.
+
+    One takes the pictures and two give results; the second may not be larger
+    than the first. A Pi 4 has two such processors.
+    """
+    parts = (find_devices(name) for name in (TONER_IN, *TONER_OUTS))
+    return list(zip(*parts, strict=False))
+
+
+def free_mb() -> int | None:
+    """Return how much of the chip's own memory is free, None if it won't say."""
+    command = b"get_mem reloc"
+    room = 64
+    message = bytearray(
+        struct.pack("=6I", 28 + room, 0, _COMMAND, room + 4, 0, 0)
+        + command.ljust(room, b"\0")
+        + bytes(4)
+    )
+    try:
+        fd = os.open(FIRMWARE, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            fcntl.ioctl(fd, FIRMWARE_CALL, message)
+        finally:
+            os.close(fd)
+        # Such as "reloc=37M".
+        answer = message[24 : 24 + room].split(b"\0")[0]
+        return int(answer.removeprefix(b"reloc=").rstrip(b"M\n"))
+    except OSError, ValueError:
+        return None
+
+
+def _need(megabytes: float) -> None:
+    """Raise if the chip has not so much memory left for another part."""
+    needed = megabytes + SPARE_MB
+    end = time.monotonic() + GIVE_BACK_S
+    while (free := free_mb()) is not None and free < needed:
+        if time.monotonic() > end:
+            msg = f"the video chip has only {free} MB left, of {needed:.0f} needed"
+            raise ChipError(msg)
+        time.sleep(0.02)
+
+
+def _small(shape: Shape) -> bool:
+    """Whether the processor can encode this size in time."""
+    return shape.width * shape.height <= SOFT_PIXELS
+
+
+def _encoder_mb(shape: Shape) -> float:
+    """Return how much of the chip's memory an encoder for this size takes."""
+    return ENCODER_MB + ENCODER_PIXELS_MB * shape.width * shape.height / 1e6
 
 
 def present() -> bool:
     """Say whether this machine has the video chip of a Raspberry Pi."""
-    return None not in (find_device(DECODER), find_device(ENCODER))
-
-
-def can_tone() -> bool:
-    """Say whether this machine has all a live view needs to get a look."""
-    toner = find_device(TONER_IN), find_device(TONER_OUT)
-    return present() and None not in toner
+    return bool(find_devices(DECODER) and find_devices(ENCODER) and toners())
 
 
 class Tone(NamedTuple):
@@ -1027,7 +1289,7 @@ class Tone(NamedTuple):
     cast: Sequence[Sequence[float]] = ((0, 0), (0, 0))
 
 
-# Leaves everything as it is, for pictures that only get smaller.
+# Leaves everything as it is.
 AS_IT_IS: Final = Tone([min(0xFFFF, index * 2048) for index in range(33)], 1, 128)
 
 
@@ -1039,8 +1301,79 @@ class Shape(NamedTuple):
     line: int
 
 
+class Toned:
+    """One size that a picture processor makes."""
+
+    def __init__(self, path: str, shape: Shape) -> None:
+        """Get memory for the results, and let it work."""
+        self.shape = shape
+        self.fd = os.open(path, _OPEN)
+        self._queue = Queue(self.fd, FLAT_CAPTURE)
+        self._queue.set_flat_format(*shape)
+        self._queue.allocate(TONED_BUFFERS)
+        self.maps = self._queue.maps
+        self.dmabufs = [self._queue.export(i) for i in range(self._queue.count)]
+        for index in range(self._queue.count):
+            self._queue.put(index)
+        self._queue.start()
+        # When to show the pictures inside; they come out in this order.
+        self._times: deque[int] = deque()
+        # Results that somebody works with.
+        self._away: set[int] = set()
+
+    @property
+    def busy(self) -> bool:
+        """Whether a picture may come out."""
+        return bool(self._times)
+
+    @property
+    def spare(self) -> bool:
+        """Whether there is room for the result of one more."""
+        return self._queue.queued > len(self._times)
+
+    def expect(self, ms: int) -> None:
+        """Note that a picture of this time was handed in."""
+        self._times.append(ms)
+
+    def take(self) -> tuple[int, int] | None:
+        """Return buffer and time of a finished picture."""
+        if (done := self._queue.take()) is None:
+            return None
+        self._away.add(done.buffer)
+        return done.buffer, self._times.popleft()
+
+    def free(self, index: int) -> None:
+        """Take back the memory of a result."""
+        self._away.discard(index)
+        self._queue.put(index)
+
+    def ignore(self) -> None:
+        """Take back all results: nobody wants this size, or not any more."""
+        while self.busy and self.take():
+            pass
+        for index in sorted(self._away):
+            self.free(index)
+
+    def close(self) -> None:
+        """Give all memory back; nobody may use it any more."""
+        self._queue.stop()
+        self.maps.clear()
+        for fd in (*self.dmabufs, self.fd):
+            os.close(fd)
+
+
+class Picture(NamedTuple):
+    """One before it gets its tone."""
+
+    number: int
+    ms: int
+    # Where it is, unless that is the picture processor's own memory.
+    dmabuf: int = 0
+    size: int = 0
+
+
 class Toner:
-    """The chip's picture processor, between decoder and encoder.
+    """One of the chip's picture processors, between decoder and encoders.
 
     It is made for a camera's raw picture. Given a finished one it treats
     brightness and the two colours as if they were red, green and blue: first
@@ -1048,7 +1381,8 @@ class Toner:
     brightness, so the matrix moves the colours to where it leaves grey grey.
     Measured on a Pi 4: 6 ms per picture of the full size, hardly any work for
     the processor, and it knows neither sharpening nor denoising here. In the
-    same time it also makes the picture smaller.
+    same time it also makes the picture smaller, and that in two sizes. The
+    second one never comes without the first, so that is made as well then.
     """
 
     # The matrix works in steps of 1/8, its offsets in 1/32 of a brightness.
@@ -1057,45 +1391,66 @@ class Toner:
     _STEPS: Final = 32
     _FRACTION: Final = 1 << 16
 
-    def __init__(self, tone: Tone) -> None:
-        """Open the device; ChipError if there is none."""
-        paths = find_device(TONER_IN), find_device(TONER_OUT)
-        if None in paths:
-            msg = "no picture processor"
-            raise ChipError(msg)
-        self._in, self.fd = (
-            os.open(str(path), os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-            for path in paths
-        )
+    def __init__(
+        self,
+        paths: Sequence[str],
+        tone: Tone,
+        raw: Shape,
+        source: Source,
+        shapes: Sequence[Shape],
+    ) -> None:
+        """Get ready for the ``raw`` pictures; ``shapes`` are of its results."""
+        self._in = os.open(paths[0], _OPEN)
+        self._paths = paths[1:]
+        self._shapes = shapes
         self._tone = tone
-        self._raw = Queue(self._in, FLAT_OUTPUT, DMABUF)
-        self._toned = Queue(self.fd, FLAT_CAPTURE)
-        self._size = 0
-        # When to show the pictures inside; they come out in this order.
-        self._times: deque[int] = deque()
-
-    @property
-    def busy(self) -> bool:
-        """Whether a picture may come out."""
-        return bool(self._toned.queued)
-
-    def set_up(
-        self, raw: Shape, toned: Shape, count: int
-    ) -> tuple[list[memoryview], list[int]]:
-        """Get ready for ``count`` pictures; return the memory of the results."""
+        self._raw = Queue(self._in, FLAT_OUTPUT, source.memory)
         self._size = self._raw.set_flat_format(*raw)
-        self._toned.set_flat_format(*toned)
         # They would stay from the last time, so always both.
         self._control(MATRIX, self._matrix())
         self._control(CURVE, self._curve())
-        self._raw.allocate(count)
-        self._toned.allocate(TONED_BUFFERS)
-        shared = [self._toned.export(index) for index in range(self._toned.count)]
-        for index in range(self._toned.count):
-            self._toned.put(index)
-        self._toned.start()
-        self._raw.start()
-        return self._toned.maps, shared
+        self._raw.allocate(source.count)
+        self.maps = self._raw.maps
+        self.outs: dict[int, Toned] = {}
+        self._wanted: set[int] = set()
+        self._waiting: deque[Picture] = deque()
+        self._used: list[int] = []
+        self._runs = False
+
+    def open(self, out: int) -> Toned:
+        """Make another size from the next picture on."""
+        if out not in self.outs:
+            self._settle()
+        for each in range(out + 1):
+            if each not in self.outs:
+                self.outs[each] = Toned(self._paths[each], self._shapes[each])
+        if not self._runs:
+            self._raw.start()
+            self._runs = True
+        self._wanted.add(out)
+        return self.outs[out]
+
+    def close(self, out: int) -> None:
+        """Do not make this size any more, unless the second one needs it."""
+        self._wanted.discard(out)
+        last = max(self._wanted, default=-1)
+        if out < last:
+            self.outs[out].ignore()
+            return
+        self._settle()
+        for each in [each for each in self.outs if each > last]:
+            self.outs.pop(each).close()
+        self._push()
+
+    def _settle(self) -> None:
+        """Finish what is inside: no picture may be missing one of its sizes."""
+        end = time.monotonic() + STALL_S
+        while self._raw.queued:
+            self._used += self._taken()
+            if time.monotonic() > end:
+                msg = "the picture processor does not answer"
+                raise ChipError(msg)
+            time.sleep(0.001)
 
     def _matrix(self) -> bytes:
         gain, middle = self._tone.gain, self._tone.middle
@@ -1120,124 +1475,437 @@ class Toner:
         controls = LongControls(count=1, controls=ctypes.pointer(control))
         fcntl.ioctl(self._in, SET_LONG_CONTROLS, controls)
 
-    def put(self, index: int, ms: int, dmabuf: int, size: int) -> None:
-        """Hand over a picture of the decoder."""
-        self._raw.put(index, self._size, ms, dmabuf=dmabuf, size=size)
-        self._times.append(ms)
+    def put(self, picture: Picture) -> None:
+        """Take a picture; it waits here until there is room for its results."""
+        self._waiting.append(picture)
+        self._push()
 
-    def take(self) -> tuple[int, int] | None:
-        """Return buffer and time of a finished picture."""
-        if (done := self._toned.take()) is None:
-            return None
-        return done.buffer, self._times.popleft()
+    def _push(self) -> None:
+        while self._waiting and all(toned.spare for toned in self.outs.values()):
+            number, ms, dmabuf, size = self._waiting.popleft()
+            if not self.outs:
+                self._used.append(number)
+                continue
+            self._raw.put(number, self._size, ms, dmabuf=dmabuf, size=size)
+            for toned in self.outs.values():
+                toned.expect(ms)
 
-    def used(self) -> Iterator[int]:
-        """Yield the decoder's buffers that are free again."""
+    def _taken(self) -> Iterator[int]:
         while old := self._raw.take():
             yield old.buffer
 
-    def free(self, index: int) -> None:
-        """Take back the memory of a result."""
-        self._toned.put(index)
+    def used(self) -> list[int]:
+        """Return the pictures that are not needed any more."""
+        for out in self.outs.keys() - self._wanted:
+            self.outs[out].ignore()
+        self._push()
+        used, self._used = [*self._used, *self._taken()], []
+        return used
 
 
 class ChipError(Exception):
     """The chip does not do what it should."""
 
 
-class Chip:
-    """Decoder and encoder, with the painter between them."""
+class Encoding:
+    """What encodes one size, with the painter before it."""
 
-    def __init__(  # noqa: PLR0913
-        self,
-        decoder: str,
-        encoder: str,
-        *,
-        fps: int,
-        kbps: int,
-        tone: Tone | None = None,
-        height: int = 0,
-        catch_up: bool = False,
-    ) -> None:
+    # Whether that is the processor, not the chip.
+    soft = False
+
+    def __init__(self, toned: Toned) -> None:
+        """Get ready for the pictures of a picture processor."""
+        self._toned = toned
+        self._planes = [_planes(m, *toned.shape[1:]) for m in toned.maps]
+        self._painter = Painter()
+        # Pictures that went in, that came out again, and that were left out.
+        self.taken = self._made = self.left_out = 0
+
+    def show(self, cards: list[Bitmap]) -> None:
+        """Show these cards from the next picture on."""
+        self._painter.load(cards, *self._toned.shape[:2])
+
+    def turn(self, dial: Dial) -> None:
+        """Show a dial from the next picture on."""
+        self._painter.turn(dial)
+
+    @property
+    def inside(self) -> int:
+        """How many pictures went in and have not come out yet."""
+        return self.taken - self._made
+
+    def refresh(self) -> None:
+        """Make the next picture a keyframe; the first one is always one."""
+        raise NotImplementedError
+
+    def set_bitrate(self, kbps: int) -> None:
+        """Change the bitrate."""
+        raise NotImplementedError
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what there may be news about."""
+        raise NotImplementedError
+
+    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
+        """Move on what is finished; yield what is encoded."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        """Give all memory back."""
+        raise NotImplementedError
+
+
+class Encoder(Encoding):
+    """The chip's encoder."""
+
+    def __init__(self, path: str, toned: Toned, *, fps: int, kbps: int) -> None:
+        """Get ready for the pictures of a picture processor."""
+        _need(_encoder_mb(toned.shape))
+        super().__init__(toned)
+        self._fd = os.open(path, _OPEN)
+        self._result = Queue(self._fd, CAPTURE)
+        self._painted = Queue(self._fd, OUTPUT, DMABUF)
+        self._size = self._set_up(toned.shape, fps, kbps)
+        self._result.allocate(CODED_BUFFERS)
+        self._painted.allocate(len(toned.maps))
+        for index in range(self._result.count):
+            self._result.put(index)
+        self._painted.start()
+        self._result.start()
+
+    def _set_up(self, shape: Shape, fps: int, kbps: int) -> int:
+        """Ask for this video; return how many bytes a picture has."""
+        width, height, line = shape
+        self._result.set_format(H264, width=width, height=height, size=CODED_SIZE)
+        fmt = self._painted.set_format(YU12, width=width, height=height, line=line)
+        if fmt.planes[0].line != line or fmt.width != width or fmt.height != height:
+            msg = f"the video chip does not encode {width}x{height}"
+            raise ChipError(msg)
+        rate = Rate(queue=OUTPUT, numerator=1, denominator=fps)
+        fcntl.ioctl(self._fd, SET_RATE, rate)
+        for control, value in (
+            (BITRATE, kbps * 1000),
+            (PROFILE, HIGH),
+            (LEVEL, LEVEL_4),
+            (KEY_PERIOD, 2 * fps),
+            (REPEAT_HEADERS, 1),
+        ):
+            fcntl.ioctl(self._fd, SET_CONTROL, Control(id=control, value=value))
+        return int(fmt.planes[0].size)
+
+    def refresh(self) -> None:
+        """Make the next picture a keyframe; the first one is always one."""
+        if self._made:
+            # Without it the next one comes by itself, after 2 s at most.
+            with contextlib.suppress(OSError):
+                control = Control(id=FORCE_KEYFRAME, value=1)
+                fcntl.ioctl(self._fd, SET_CONTROL, control)
+
+    def set_bitrate(self, kbps: int) -> None:
+        """Change the bitrate; the chip takes half a second to get there."""
+        # Without it the video goes on as it was.
+        with contextlib.suppress(OSError):
+            control = Control(id=BITRATE, value=kbps * 1000)
+            fcntl.ioctl(self._fd, SET_CONTROL, control)
+
+    def paint(self, index: int, ms: int) -> None:
+        """Write the cards into a picture and encode it."""
+        self._painter.paint(self._planes[index], ms)
+        size, dmabuf = self._size, self._toned.dmabufs[index]
+        self._painted.put(index, size, ms, dmabuf=dmabuf, size=size)
+        self.taken += 1
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what the chip may have news about.
+
+        Only pictures that come out: buffers that went in are taken back when
+        they are needed. That halves the work here.
+        """
+        if self._toned.busy:
+            poll.register(self._toned.fd, select.POLLIN)
+        if self._result.queued:
+            poll.register(self._fd, select.POLLIN)
+
+    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
+        """Move on what is finished; yield an encoded picture if there is one.
+
+        It is only good until the iterator goes on.
+        """
+        if _news(ready, self._toned.fd) and (toned := self._toned.take()):
+            if self.inside < MOST_INSIDE:
+                self.paint(*toned)
+            else:
+                self._toned.free(toned[0])
+                self.left_out += 1
+        if _news(ready, self._fd) and (done := self._result.take()):
+            # The encoder works in order: only the last one can still be in use.
+            while self._painted.queued > 1 and (old := self._painted.take()):
+                self._toned.free(old.buffer)
+            self._made += 1
+            data = self._result.maps[done.buffer][: done.used]
+            yield Coded(done.ms, bool(done.flags & KEYFRAME), data)
+            self._result.put(done.buffer)
+
+    def close(self) -> None:
+        """Give all memory back."""
+        self._painted.stop()
+        self._result.stop()
+        self._planes.clear()
+        self._result.maps.clear()
+        os.close(self._fd)
+
+
+class SoftEncoder(Encoding):
+    """The processor as an encoder, for a size the chip has no memory for.
+
+    That is the smallest one, if the chip makes both others. For 360x480 it
+    takes 1 ms to read a picture out of the chip's memory and 6.5 to encode it,
+    and up to twice as long next to all the rest. With 30 pictures per second
+    that was 11 % of a Pi 4, so it only makes 15. A thread does both, so the
+    other sizes do not wait for it.
+    """
+
+    soft = True
+
+    def __init__(self, toned: Toned, *, fps: int, kbps: int) -> None:
+        """Start the thread."""
+        super().__init__(toned)
+        self._fps, self._kbps = min(fps, SOFT_FPS), kbps
+        self._last_ms = -SOFT_GAP_MS
+        self._fresh = False
+        self._jobs: SimpleQueue[tuple[int, int] | None] = SimpleQueue()
+        # Pictures that are read, videos that are ready, and what went wrong.
+        self._read: deque[int] = deque()
+        self._coded: deque[Coded] = deque()
+        self._failed: Exception | None = None
+        self._bell = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def refresh(self) -> None:
+        """Make the next picture a keyframe; the first one is always one."""
+        self._fresh = True
+
+    def set_bitrate(self, kbps: int) -> None:
+        """Change the bitrate from the next picture on."""
+        self._kbps = kbps
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what there may be news about."""
+        if self._toned.busy:
+            poll.register(self._toned.fd, select.POLLIN)
+        poll.register(self._bell, select.POLLIN)
+
+    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
+        """Move on what is finished; yield what is encoded."""
+        if _news(ready, self._toned.fd) and (toned := self._toned.take()):
+            index, ms = toned
+            wanted = ms - self._last_ms >= SOFT_GAP_MS
+            if wanted:
+                self._last_ms = ms
+            if wanted and self.inside < MOST_WAITING:
+                self._painter.paint(self._planes[index], ms)
+                self.taken += 1
+                self._jobs.put(toned)
+            else:
+                self._toned.free(index)
+                self.left_out += wanted
+        if ready.get(self._bell):
+            os.eventfd_read(self._bell)
+        while self._read:
+            self._toned.free(self._read.popleft())
+        while self._coded:
+            self._made += 1
+            yield self._coded.popleft()
+        if self._failed:
+            msg = f"the processor does not encode: {self._failed}"
+            raise ChipError(msg)
+
+    def close(self) -> None:
+        """End the thread, which may be in the middle of a picture."""
+        self._jobs.put(None)
+        self._thread.join(STALL_S)
+        self._planes.clear()
+        # A thread that still runs must not write to whatever gets this number.
+        bell, self._bell = self._bell, -1
+        os.close(bell)
+
+    # ------------------------------------------------------------- thread ---
+
+    def _run(self) -> None:
+        try:
+            self._encode()
+        except Exception as err:  # noqa: BLE001 - whatever PyAV says
+            self._failed = err
+            os.eventfd_write(self._bell, 1)
+
+    def _encode(self) -> None:
+        # Home Assistant has it for its own streams. It takes a while to load.
+        import av  # noqa: PLC0415
+
+        width, height, _ = self._toned.shape
+        codec: Any = av.CodecContext.create("libx264", "w")
+        codec.width, codec.height, codec.pix_fmt = width, height, "yuv420p"
+        codec.time_base = Fraction(1, self._fps)
+        codec.framerate = Fraction(self._fps)
+        codec.thread_count = 1
+        codec.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "forced-idr": "1",
+            "g": str(2 * self._fps),
+        }
+        kbps = number = 0
+        while job := self._jobs.get():
+            index, ms = job
+            frame = av.VideoFrame(width, height, "yuv420p")
+            frame.pts = number
+            number += 1
+            for plane, new in zip(frame.planes, self._planes[index], strict=True):
+                lines = np.frombuffer(plane, np.uint8).reshape(-1, plane.line_size)
+                shown = min(plane.width, new.shape[1])
+                lines[: len(new), :shown] = new[:, :shown]
+            self._read.append(index)
+            if self._fresh:
+                self._fresh = False
+                frame.pict_type = av.video.frame.PictureType.I
+            if self._kbps != kbps:
+                kbps = self._kbps
+                # It follows only together with the upper limit.
+                codec.bit_rate = codec.max_bit_rate = kbps * 1000
+                codec.rc_buffer_size = kbps * 1000 // 2
+            for packet in codec.encode(frame):
+                self._coded.append(Coded(ms, packet.is_keyframe, bytes(packet)))
+            os.eventfd_write(self._bell, 1)
+
+
+def _news(ready: dict[int, int], part: int) -> int:
+    """Return what a part of the chip has news about."""
+    news = ready.get(part, 0)
+    if news & select.POLLERR:
+        msg = "the video chip reports an error"
+        raise ChipError(msg)
+    return news
+
+
+class Source:
+    """Where the pictures come from, before any of them is shown."""
+
+    # What they are like, once that is known, and whose memory they are in.
+    shape: Shape | None = None
+    count = 0
+    memory = MMAP
+    # Whether the video is behind the camera and is shown in fast motion.
+    behind = False
+    # Pictures that went in and came out again, and those of them that did not
+    # go on, because the video was behind or they were broken.
+    taken = done = 0
+    left_out = 0
+    # Pictures that are neither shown nor left out yet, but already went on.
+    waiting: Callable[[], int] = staticmethod(lambda: 0)
+
+    def decode(self, coded: Coded) -> None:
+        """Take a picture that comes in."""
+        raise NotImplementedError
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what the chip may have news about."""
+
+    def work(self, ready: dict[int, int]) -> Iterator[Picture]:
+        """Move on what is finished; yield what is to be shown."""
+        raise NotImplementedError
+
+    def free(self, index: int) -> None:
+        """Take back the memory of a picture."""
+        raise NotImplementedError
+
+
+class Filtered(Source):
+    """Pictures that ffmpeg has decoded and filtered.
+
+    The night picture needs filters the chip does not have, so the processor
+    does that.
+    """
+
+    count = TONED_BUFFERS
+
+    def __init__(self, shape: Shape, *, buffered: bool = False) -> None:
+        """Get ready for pictures of this size.
+
+        ``buffered``: the first one is older, those after it are of now.
+        """
+        self.shape = shape
+        self.behind = buffered
+        self._first = True
+        # The memory of the picture processor that takes them.
+        self.maps: list[memoryview] = []
+        self._unused = list(range(self.count))
+        self._new: list[Picture] = []
+
+    def decode(self, coded: Coded) -> None:
+        """Take a picture, or leave it out if the encoder does not keep up."""
+        self.behind, self._first = self.behind and self._first, False
+        if not self._unused or not self.maps:
+            self.left_out += 1
+            return
+        assert self.shape is not None  # noqa: S101 - from the start
+        width, height, line = self.shape
+        index = self._unused.pop()
+        for plane, new in zip(
+            _planes(self.maps[index], height, line),
+            _planes(coded.data, height, width),
+            strict=True,
+        ):
+            plane[:, : new.shape[1]] = new
+        self._new.append(Picture(index, coded.ms))
+
+    def work(self, ready: dict[int, int]) -> Iterator[Picture]:  # noqa: ARG002
+        """Yield what came."""
+        while self._new:
+            yield self._new.pop(0)
+
+    def free(self, index: int) -> None:
+        """Take back the memory of a picture."""
+        self._unused.append(index)
+
+
+class Decoder(Source):
+    """The decoder, for the camera's own video.
+
+    There is never more than one: the chip's own memory (76 MB, unless the
+    owner changes that) has no room for a second one with pictures this high.
+    It would never answer, and end only with a restart of the whole Pi.
+    """
+
+    memory = DMABUF
+
+    def __init__(self, path: str, *, catch_up: bool = False) -> None:
         """Get ready for coded pictures; the rest waits for their size.
 
-        With a ``height``, larger pictures are made that small. ``catch_up``
-        shows the video in fast motion while it is behind.
+        ``catch_up`` shows the video in fast motion while it is behind.
         """
-        if height and not tone:
-            tone = AS_IT_IS
-        self._toner = Toner(tone) if tone else None
-        self._height = height
+        _need(DECODER_MB)
         self._catch_up = catch_up
         self._most = MAX_STORED if catch_up else MAX_WAITING
-        self._fps = fps
-        self._kbps = kbps
-        self._decoder = os.open(decoder, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-        self._encoder = os.open(encoder, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-        self._painter = Painter()
-        self._cards: list[Bitmap] = []
-        self._size = (0, 0)
-        self._planes: list[tuple[Plane, ...]] = []
+        self._fd = os.open(path, _OPEN)
         self._dmabufs: list[int] = []
-        # The decoder's own, for the toner.
-        self._raw: list[int] = []
-        self._picture_size = 0
         self._waiting: deque[Coded] = deque()
         self._synced = False
-        # Whether the video is behind, and when it last showed a picture then.
-        self.behind = False
+        # When the video last showed a picture while it was behind.
         self._shown_at = float("-inf")
-        # Pictures that went in and came out again.
-        self._taken = 0
-        self.made = 0
-        # Those that did not, because the video was behind or they were broken.
-        self.left_out = 0
 
-        fcntl.ioctl(self._decoder, SUBSCRIBE, Subscription(event=SOURCE_CHANGE))
-        self._coded = Queue(self._decoder, OUTPUT)
+        fcntl.ioctl(self._fd, SUBSCRIBE, Subscription(event=SOURCE_CHANGE))
+        self._coded = Queue(self._fd, OUTPUT)
         self._coded.set_format(H264, size=CODED_SIZE)
         self._coded.allocate(CODED_BUFFERS)
         self._coded.start()
         self._unused = list(range(self._coded.count))
-        self._pictures = Queue(self._decoder, CAPTURE)
-        self._painted = Queue(self._encoder, OUTPUT, DMABUF)
-        self._result = Queue(self._encoder, CAPTURE)
+        self._pictures = Queue(self._fd, CAPTURE)
 
     @property
-    def busy(self) -> bool:
-        """Whether pictures went in that have not come out yet."""
-        return self._taken > self.made
-
-    @property
-    def _inside(self) -> int:
+    def _late(self) -> int:
         """How many pictures came and have not left yet."""
-        return len(self._waiting) + self._taken - self.made
-
-    def show(self, cards: list[Bitmap]) -> None:
-        """Show these cards from the next picture on."""
-        self._cards = cards
-        self._painter.load(cards, *self._size)
-
-    def turn(self, dial: Dial) -> None:
-        """Show a dial that turns with every picture."""
-        self._painter.turn(dial)
-
-    def refresh(self) -> None:
-        """Make the next picture a keyframe; the first one is always one."""
-        if self.made:
-            # Without it the next one comes by itself, after 2 s at most.
-            with contextlib.suppress(OSError):
-                control = Control(id=FORCE_KEYFRAME, value=1)
-                fcntl.ioctl(self._encoder, SET_CONTROL, control)
-
-    def set_bitrate(self, kbps: int) -> None:
-        """Change the bitrate; the chip takes half a second to get there."""
-        self._kbps = kbps
-        if self._result.count:
-            # Without it the video goes on as it was.
-            with contextlib.suppress(OSError):
-                control = Control(id=BITRATE, value=kbps * 1000)
-                fcntl.ioctl(self._encoder, SET_CONTROL, control)
+        return len(self._waiting) + self.taken - self.done + self.waiting()
 
     def decode(self, coded: Coded) -> None:
         """Take a picture of the camera; the video starts at a keyframe."""
@@ -1253,12 +1921,12 @@ class Chip:
             if len(self._waiting) > self._most:
                 msg = "the video chip does not keep up"
                 raise ChipError(msg)
-        self.behind |= self._catch_up and self._inside >= BEHIND
+        self.behind |= self._catch_up and self._late >= BEHIND
 
     def _feed(self) -> None:
         while self._waiting and self._put(self._waiting[0]):
             self._waiting.popleft()
-        self.behind &= self._inside > CAUGHT_UP
+        self.behind &= self._late > CAUGHT_UP
 
     def _put(self, coded: Coded) -> bool:
         """Give a picture to the decoder, unless all buffers are in use."""
@@ -1273,66 +1941,34 @@ class Chip:
         index = self._unused.pop()
         self._coded.maps[index][:size] = coded.data
         self._coded.put(index, size, coded.ms)
-        self._taken += 1
+        self.taken += 1
         return True
 
     def watch(self, poll: select.poll) -> None:
-        """Say what the chip may have news about.
-
-        Only pictures that come out: buffers that went in are taken back when
-        they are needed. That halves the work here.
-        """
+        """Say what the chip may have news about."""
         # A side without any buffer reports an error for ever: leave it out.
         if self._coded.queued or self._pictures.queued:
-            poll.register(self._decoder, select.POLLIN | select.POLLPRI)
-        if self._toner and self._toner.busy:
-            poll.register(self._toner.fd, select.POLLIN)
-        if self._result.queued:
-            poll.register(self._encoder, select.POLLIN)
+            poll.register(self._fd, select.POLLIN | select.POLLPRI)
 
-    def work(self, ready: dict[int, int]) -> Iterator[Coded]:
-        """Move on what is finished; yield an encoded picture if there is one.
-
-        It is only good until the iterator goes on.
-        """
-        decoder, encoder = ready.get(self._decoder, 0), ready.get(self._encoder, 0)
-        toner = ready.get(self._toner.fd, 0) if self._toner else 0
-        if (decoder | encoder | toner) & select.POLLERR:
-            msg = "the video chip reports an error"
-            raise ChipError(msg)
-        if decoder & select.POLLPRI:
-            self._take_event()
-        if decoder:
-            self._feed()
-        if decoder & select.POLLIN and (done := self._pictures.take()):
-            self._decoded(done)
-        if toner:
-            self._toned()
-        if encoder & select.POLLIN and (done := self._result.take()):
-            # The encoder works in order: only the last one can still be in use.
-            while self._painted.queued > 1 and (old := self._painted.take()):
-                self._free(old.buffer)
-            self.made += 1
-            data = self._result.maps[done.buffer][: done.used]
-            yield Coded(done.ms, bool(done.flags & KEYFRAME), data)
-            self._result.put(done.buffer)
-
-    def _take_event(self) -> None:
-        event = Event()
-        fcntl.ioctl(self._decoder, TAKE_EVENT, event)
-        if event.event == SOURCE_CHANGE:
-            self._size_known()
-
-    def _decoded(self, done: Done) -> None:
+    def work(self, ready: dict[int, int]) -> Iterator[Picture]:
+        """Move on what is finished; yield a picture if there is one."""
+        if not (news := _news(ready, self._fd)):
+            return
+        if news & select.POLLPRI:
+            event = Event()
+            fcntl.ioctl(self._fd, TAKE_EVENT, event)
+            if event.event == SOURCE_CHANGE:
+                self._size_known()
+        self._feed()
+        if not news & select.POLLIN or (done := self._pictures.take()) is None:
+            return
+        self.done += 1
         if done.flags & BROKEN or not done.used or self._passed_over():
             self._pictures.put(done.buffer)
-            self._taken -= 1
             self.left_out += 1
-        elif self._toner:
-            size = len(self._pictures.maps[done.buffer])
-            self._toner.put(done.buffer, done.ms, self._raw[done.buffer], size)
-        else:
-            self._paint(done.buffer, done.ms)
+            return
+        size = len(self._pictures.maps[done.buffer])
+        yield Picture(done.buffer, done.ms, self._dmabufs[done.buffer], size)
 
     def _passed_over(self) -> bool:
         """Whether a picture was only decoded because later ones build on it."""
@@ -1342,101 +1978,39 @@ class Chip:
         self._shown_at = now
         return False
 
-    def _toned(self) -> None:
-        assert self._toner is not None  # noqa: S101 - it said so
-        if done := self._toner.take():
-            self._paint(*done)
-        for index in self._toner.used():
-            self._pictures.put(index)
-
-    def _free(self, index: int) -> None:
-        if self._toner:
-            self._toner.free(index)
-        else:
-            self._pictures.put(index)
-
-    def _paint(self, index: int, ms: int) -> None:
-        self._painter.paint(self._planes[index], ms)
-        self._painted.put(
-            index,
-            self._picture_size,
-            ms,
-            dmabuf=self._dmabufs[index],
-            size=self._picture_size,
-        )
+    def free(self, index: int) -> None:
+        """Take back the memory of a picture."""
+        self._pictures.put(index)
 
     def _size_known(self) -> None:
-        """Set up everything that depends on the size of the pictures."""
+        """Get memory for the pictures."""
         if self._pictures.count:
             msg = "the camera changed the size of its pictures"
             raise ChipError(msg)
         coded = self._pictures.format()
         shown = Selection(queue=CAPTURE - 8, target=VISIBLE)
-        fcntl.ioctl(self._decoder, GET_SELECTION, shown)
+        fcntl.ioctl(self._fd, GET_SELECTION, shown)
         width, height = shown.width or coded.width, shown.height or coded.height
         line = -(-coded.planes[0].line // LINE_ALIGN) * LINE_ALIGN
         fmt = self._pictures.set_format(
             YU12, width=coded.width, height=coded.height, line=line
         )
-        line, size = fmt.planes[0].line, fmt.planes[0].size
-        raw = Shape(width, height, line)
-        shape = self._smaller(raw)
-        self._set_up_encoder(*shape)
-        if fmt.height != height or (raw == shape and self._picture_size > size):
+        if fmt.height != height:
             msg = f"the video chip cannot pass on pictures of {width}x{height}"
             raise ChipError(msg)
-
         needed = Control(id=MIN_PICTURES)
-        fcntl.ioctl(self._decoder, GET_CONTROL, needed)
+        fcntl.ioctl(self._fd, GET_CONTROL, needed)
         self._pictures.allocate(needed.value + SPARE_PICTURES)
-        memories = self._pictures.maps
-        self._dmabufs = [self._pictures.export(i) for i in range(len(memories))]
-        if self._toner:
-            self._raw = self._dmabufs
-            memories, self._dmabufs = self._toner.set_up(
-                raw, shape, self._pictures.count
-            )
-        self._painted.allocate(len(memories))
-        self._result.allocate(CODED_BUFFERS)
-        self._planes = [_planes(m, shape.line, shape.height) for m in memories]
-        for index in range(self._pictures.count):
+        self.count = self._pictures.count
+        self._dmabufs = [self._pictures.export(i) for i in range(self.count)]
+        for index in range(self.count):
             self._pictures.put(index)
-        for index in range(self._result.count):
-            self._result.put(index)
         self._pictures.start()
-        self._painted.start()
-        self._result.start()
-        self._size = (shape.width, shape.height)
-        self._painter.load(self._cards, *self._size)
-
-    def _smaller(self, raw: Shape) -> Shape:
-        """Return what is made of the camera's pictures."""
-        if not 0 < self._height < raw.height:
-            return raw
-        width = round(raw.width * self._height / raw.height / 2) * 2
-        return Shape(width, self._height, -(-width // LINE_ALIGN) * LINE_ALIGN)
-
-    def _set_up_encoder(self, width: int, height: int, line: int) -> None:
-        self._result.set_format(H264, width=width, height=height, size=CODED_SIZE)
-        fmt = self._painted.set_format(YU12, width=width, height=height, line=line)
-        self._picture_size = fmt.planes[0].size
-        if fmt.planes[0].line != line or fmt.width != width or fmt.height != height:
-            msg = f"the video chip does not encode {width}x{height}"
-            raise ChipError(msg)
-        rate = Rate(queue=OUTPUT, numerator=1, denominator=self._fps)
-        fcntl.ioctl(self._encoder, SET_RATE, rate)
-        for control, value in (
-            (BITRATE, self._kbps * 1000),
-            (PROFILE, HIGH),
-            (LEVEL, LEVEL_4),
-            (KEY_PERIOD, 2 * self._fps),
-            (REPEAT_HEADERS, 1),
-        ):
-            fcntl.ioctl(self._encoder, SET_CONTROL, Control(id=control, value=value))
+        self.shape = Shape(width, height, fmt.planes[0].line)
 
 
-def _planes(memory: memoryview, line: int, height: int) -> tuple[Plane, ...]:
-    """Return brightness and the two colours of a picture in the chip's memory."""
+def _planes(memory: bytes | memoryview, height: int, line: int) -> tuple[Plane, ...]:
+    """Return brightness and the two colours of a picture in memory."""
     data = np.frombuffer(memory, np.uint8)
     luma, chroma = line * height, line // 2 * (height // 2)
     half = (height // 2, line // 2)
@@ -1456,16 +2030,148 @@ def _die_with_parent() -> None:
 
 
 def _spawn(
-    command: Sequence[str], stdin: int, stdout: int | None = None
+    command: Sequence[str], stdin: int, stdout: int | None = None, keep: int = -1
 ) -> subprocess.Popen[bytes]:
     return subprocess.Popen(  # noqa: S603
         command,
+        pass_fds=() if keep < 0 else (keep,),
         preexec_fn=_die_with_parent,  # noqa: PLW1509
         # Room for a whole keyframe, so that neither side waits for the other.
         pipesize=PIPE_SIZE,
         stdin=stdin,
         stdout=stdout,
     )
+
+
+def _tell(what: dict[str, object]) -> None:
+    """Report something to who runs this program."""
+    print(PACE + json.dumps(what), file=sys.stderr, flush=True)  # noqa: T201
+
+
+class Viewer:
+    """Somebody who watches: one ffmpeg sends the video, another the sound."""
+
+    def __init__(self, join: Join) -> None:
+        """Start both; the video begins with the next keyframe."""
+        self._programs = [
+            _spawn(command, subprocess.PIPE)
+            for command in (join.video, join.sound)
+            if command
+        ]
+        self._pipes = []
+        for program in self._programs:
+            assert program.stdin is not None  # noqa: S101
+            # Nobody may hold up the others. There is room for more than a second.
+            os.set_blocking(program.stdin.fileno(), False)
+            self._pipes.append(program.stdin)
+        self._writer = FlvWriter()
+        self._start: int | None = None
+        # What is still to be told: that a picture was sent, and one of now.
+        self._news = ["first", "live"]
+
+    def show(self, coded: Coded, *, live: bool) -> str | None:
+        """Send a picture; return news if there are any."""
+        if self._start is None and coded.key:
+            self._start = coded.ms
+        if self._start is None:
+            return None
+        parts = self._writer.wrap(coded._replace(ms=coded.ms - self._start))
+        if not parts:
+            return None
+        self._write(0, b"".join(parts))
+        if self._news and (live or self._news[0] == "first"):
+            return self._news.pop(0)
+        return None
+
+    def hear(self, samples: bytes) -> None:
+        """Send sound."""
+        if len(self._pipes) > 1:
+            self._write(1, samples)
+
+    def _write(self, pipe: int, data: bytes) -> None:
+        if os.write(self._pipes[pipe].fileno(), data) < len(data):
+            msg = "does not keep up"
+            raise BlockingIOError(msg)
+
+    def end(self) -> None:
+        """Send what is on its way, and nothing more."""
+        for pipe in self._pipes:
+            pipe.close()
+
+    def stop(self) -> None:
+        """Send nothing more, at once."""
+        self.end()
+        for program in self._programs:
+            program.terminate()
+
+    def wait(self) -> None:
+        """Wait until all is sent."""
+        for program in self._programs:
+            program.wait()
+
+
+class Audience:
+    """Everybody who watches the video."""
+
+    def __init__(self) -> None:
+        """Start with nobody."""
+        self._viewers: dict[int, Viewer] = {}
+        # Whether the video is made for nobody as well: to try the chip.
+        self.always = False
+
+    @property
+    def wanted(self) -> bool:
+        """Whether the video is needed."""
+        return self.always or bool(self._viewers)
+
+    def join(self, join: Join) -> None:
+        """Send the video to one more."""
+        try:
+            self._viewers[join.number] = Viewer(join)
+        except OSError as err:
+            self._lost(join.number, err)
+
+    def leave(self, number: int) -> None:
+        """Send it to one less."""
+        if viewer := self._viewers.pop(number, None):
+            viewer.stop()
+
+    def show(self, coded: Coded, *, live: bool) -> None:
+        """Send everybody a picture; ``live`` if it is the one of now."""
+        for number, viewer in list(self._viewers.items()):
+            try:
+                news = viewer.show(coded, live=live)
+            except OSError as err:
+                self._lost(number, err)
+                continue
+            if news:
+                _tell({"news": news, "to": number})
+
+    def hear(self, samples: bytes) -> None:
+        """Send everybody the sound."""
+        for number, viewer in list(self._viewers.items()):
+            try:
+                viewer.hear(samples)
+            except OSError as err:
+                self._lost(number, err)
+
+    def _lost(self, number: int, err: OSError) -> None:
+        """Go on for the others when a viewer's ffmpeg failed."""
+        self.leave(number)
+        _tell({"gone": number, "why": f"{type(err).__name__}: {err.strerror or err}"})
+
+    def disappoint(self, err: Exception) -> None:
+        """Send everybody away: the chip cannot make this size as well."""
+        for number in list(self._viewers):
+            self.leave(number)
+            _tell({"gone": number, "why": str(err), "room": False})
+
+    def end(self) -> None:
+        """Let everybody see the last pictures."""
+        for viewer in self._viewers.values():
+            viewer.end()
+        for viewer in self._viewers.values():
+            viewer.wait()
 
 
 class Pacer:
@@ -1556,7 +2262,7 @@ class Pace:
         if (came := self._came.pop(ms, None)) is not None:
             self._times["took"].append(now - came)
 
-    def report(self, left_out: int) -> str | None:
+    def report(self, left_out: int) -> dict[str, object] | None:
         """Return the report if it is time for one.
 
         Each way has the number of pictures and the milliseconds between two
@@ -1578,97 +2284,328 @@ class Pace:
         # Pictures that never came out would stay for ever.
         self._came = {ms: at for ms, at in self._came.items() if now - at < STALL_S}
         self._begin(now)
-        return PACE + json.dumps(out)
+        return out
+
+
+class Level:
+    """The video in one size, for those who watch it."""
+
+    def __init__(self, height: int, place: tuple[int, int], *, fast: bool) -> None:
+        """``place`` is the picture processor and which of its two results.
+
+        ``fast``: the video may be in fast motion.
+        """
+        self.height = height
+        self.place = place
+        self.audience = Audience()
+        self.encoder: Encoding | None = None
+        self.kbps = 0
+        self._cards: list[Bitmap] = []
+        self._dial: Dial | None = None
+        self._fast = fast
+        self._begin()
+
+    def _begin(self) -> None:
+        self.pace = Pace()
+        self._pacer = Pacer()
+        self._clock = Clock() if self._fast else None
+        # Pictures that wait for their time, with the camera's own time.
+        self.held: deque[tuple[float, int, Coded]] = deque()
+        # When a picture went in, if none came out since. The chip may keep one
+        # until it gets the next: only silence after new ones is a hang, a pause
+        # of the camera is none.
+        self._asked: float | None = None
+
+    def join(self, join: Join) -> None:
+        """Send this size to one more."""
+        if not self.audience.wanted:
+            self._begin()
+        self.told(Bitrate(join.kbps))
+        self.audience.join(join)
+        # It starts with a keyframe: now, not in two seconds.
+        self.told(Refresh())
+
+    def start(self, encoder: Encoding) -> None:
+        """Make this size from now on."""
+        self.encoder = encoder
+        encoder.show(self._cards)
+        if self._dial:
+            encoder.turn(self._dial)
+
+    def stop(self) -> None:
+        """Do not make it any more."""
+        if self.encoder:
+            self.encoder.close()
+            self.encoder = None
+        self.held.clear()
+        self._asked = None
+
+    def told(self, message: Message) -> None:
+        """Do what a message says, now or once it is made."""
+        encoder = self.encoder
+        match message:
+            case Refresh():
+                if encoder:
+                    encoder.refresh()
+            case Bitrate():
+                self.kbps = message.kbps
+                if encoder:
+                    encoder.set_bitrate(message.kbps)
+            case Dial():
+                self._dial = message
+                if encoder:
+                    encoder.turn(message)
+            case list():
+                self._cards = message
+                if encoder:
+                    encoder.show(message)
+
+    def work(self, ready: dict[int, int], *, behind: bool) -> int:
+        """Move on what is finished; return how many pictures that makes."""
+        if self.encoder is None:
+            return 0
+        already = len(self.held)
+        now = time.monotonic()
+        before = self.encoder.taken
+        for coded in self.encoder.work(ready):
+            self._asked = None
+            if behind:
+                # At once, and none of these says how long the chip takes.
+                self._pacer, due = Pacer(), now
+            else:
+                due = self._pacer.due(coded.ms, now)
+            ms = self._clock.time(coded.ms, due) if self._clock else coded.ms
+            shown = Coded(ms, coded.key, bytes(coded.data))
+            self.held.append((due, coded.ms, shown))
+        new = self.encoder.taken > before and self.encoder.inside
+        if self._asked is None and new:
+            self._asked = now
+        if self._asked is not None and now - self._asked >= STALL_S:
+            msg = "the video chip does not answer"
+            raise ChipError(msg)
+        return len(self.held) - already
+
+    def send(self, now: float, *, live: bool) -> None:
+        """Send what is due."""
+        while self.held and self.held[0][0] <= now:
+            _, ms, coded = self.held.popleft()
+            self.audience.show(coded, live=live)
+            self.pace.went(ms)
+
+    def report(self, left_out: int) -> None:
+        """Say how the video flows, every few seconds."""
+        if self.encoder is None:
+            return
+        if report := self.pace.report(left_out + self.encoder.left_out):
+            soft = self.encoder.soft
+            _tell({"height": self.height, **report, "by_processor": soft})
 
 
 class Relay:
-    """Carries video from one ffmpeg through the chip to the other."""
+    """Carries video from the camera's ffmpeg through the chip to who watches."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
-        chip: Chip,
+        source: Source,
+        levels: Sequence[Level],
         camera: IO[bytes],
-        sender: IO[bytes],
-        cards: IO[bytes],
+        messages: Messages,
+        *,
+        fps: int,
+        tone: Tone = AS_IT_IS,
+        reader: FlvReader | RawReader | None = None,
+        sound: IO[bytes] | None = None,
         start: IO[bytes] | None = None,
     ) -> None:
-        """``cards`` brings messages for ``read_cards``, ``start`` the buffer."""
-        self._chip = chip
+        """``messages`` come while it runs, and ``start`` brings the buffer."""
+        self._source = source
+        self._levels = {level.height: level for level in levels}
+        self._fps = fps
+        self._tone = tone
+        self._toners: dict[int, Toner] = {}
+        # How many picture processors still need a picture.
+        self._needed: dict[int, int] = {}
+        source.waiting = self._waiting
         self._start = start
         self._stored = TsReader()
         self._splice = Splice() if start else None
-        self._clock = Clock() if start else None
-        # What the owner of this program wants to know the moment it happens.
-        self._news = ["first", "live"]
-        self.camera_came = False
-        self._sender = sender.fileno()
-        self._reader = FlvReader()
-        self._writer = FlvWriter()
-        self._message = bytearray()
-        self._pace = Pace()
-        self._pacer = Pacer()
-        # Pictures that wait for their time.
-        self._held: deque[tuple[float, int, bytes]] = deque()
+        self.camera_came = self.shown = False
+        self._reader = reader or FlvReader()
+        self._messages = messages
         # What still comes in, and who takes it.
-        self._camera, self._cards = camera.fileno(), cards.fileno()
+        self._camera, self._sound = camera.fileno(), sound
         # The buffer comes first: it is older than what the camera sends.
         self._inputs = {start.fileno(): self._buffered} if start else {}
-        self._inputs |= {self._camera: self._video, self._cards: self._show}
-        # When the last picture came out, and when the first one went in after
-        # it. The chip may keep a picture until it gets the next: only silence
-        # after new ones is a hang, a pause of the camera is none.
+        self._inputs |= {self._camera: self._video, messages.fileno: self._told}
+        if sound:
+            self._inputs[sound.fileno()] = self._heard_sound
+        # When the last picture came out, and when one went into the decoder, if
+        # none came out since (see ``Level``).
         self._heard = time.monotonic()
         self._asked: float | None = None
+        # What has news in this round, by the number of its device.
+        self._ready: dict[int, int] = {}
+        self._follow()
+
+    def _waiting(self) -> int:
+        """Return how many pictures the slowest of the encoders has."""
+        return max((e.inside for e in self._encoders()), default=0)
+
+    def _encoders(self) -> list[Encoding]:
+        return [each.encoder for each in self._levels.values() if each.encoder]
 
     def run(self) -> None:
         """Run until the camera's video ends."""
         while True:
             ended = self._camera not in self._inputs
             poll = select.poll()
-            self._chip.watch(poll)
+            self._source.watch(poll)
+            for encoder in self._encoders():
+                encoder.watch(poll)
             for source in self._inputs:
                 poll.register(source, select.POLLIN)
             wait = DRAIN_S if ended else STALL_S
-            if self._held:
-                wait = max(0.0, self._held[0][0] - time.monotonic())
-            ready = dict(poll.poll(wait * 1000))
+            due = [level.held[0][0] for level in self._levels.values() if level.held]
+            if due:
+                wait = max(0.0, min(due) - time.monotonic())
+            ready = self._ready = dict(poll.poll(wait * 1000))
             for source in [each for each in self._inputs if each in ready]:
                 if source in self._inputs and not self._inputs[source]():
                     self._inputs.pop(source, None)
-            self._take(ready)
+            self._work(ready)
             now = time.monotonic()
-            self._send(now)
+            for level in self._levels.values():
+                level.send(now, live=not self._source.behind)
+                level.report(self._source.left_out)
             if self._asked is not None and now - self._asked >= STALL_S:
                 msg = "the video chip does not answer"
                 raise ChipError(msg)
-            if report := self._pace.report(self._chip.left_out):
-                print(report, file=sys.stderr, flush=True)  # noqa: T201
-            if ended and not self._held and now - self._heard >= DRAIN_S:
+            if ended and not due and now - self._heard >= DRAIN_S:
                 return
 
-    def _show(self) -> int:
-        block = os.read(self._cards, PIPE_SIZE)
-        self._message += block
-        while self._message:
-            if self._message.startswith(KEYFRAME_MESSAGE):
-                del self._message[: len(KEYFRAME_MESSAGE)]
-                self._chip.refresh()
-            elif self._message.startswith(_BITRATE_MESSAGE):
-                end = len(_BITRATE_MESSAGE) + _KBPS.size
-                if len(self._message) < end:
-                    break
-                (kbps,) = _KBPS.unpack_from(self._message, len(_BITRATE_MESSAGE))
-                del self._message[:end]
-                self._chip.set_bitrate(kbps)
-            elif self._message.startswith(_DIAL_MESSAGE):
-                if (dial := read_dial(self._message)) is None:
-                    break
-                self._chip.turn(dial)
-            elif (cards := read_cards(self._message)) is not None:
-                self._chip.show(cards)
+    # ------------------------------------------------- what is to be made ---
+
+    def _told(self) -> int:
+        count = self._messages.read()
+        self._follow()
+        return count
+
+    def _follow(self) -> None:
+        """Do what the messages say."""
+        for height, message in self._messages:
+            match message:
+                case Join():
+                    self._levels[message.height].join(message)
+                case Leave():
+                    for level in self._levels.values():
+                        level.audience.leave(message.number)
+                case _:
+                    self._levels[height].told(message)
+        self._arrange()
+
+    def _arrange(self) -> None:
+        """Make the sizes that somebody watches, and no others."""
+        raw = self._source.shape
+        if raw is None:
+            return
+        for level in self._levels.values():
+            if level.encoder and not level.audience.wanted:
+                self._stop(level)
+        for level in self._levels.values():
+            if not level.audience.wanted:
+                continue
+            try:
+                if level.encoder is None:
+                    self._make(level, raw, soft=not self._on_chip(level, raw))
+                elif level.encoder.soft and self._free_for(level, raw) >= 0:
+                    # Whoever needed the chip's memory is gone.
+                    self._stop(level)
+                    self._make(level, raw)
+            except (ChipError, OSError) as err:
+                if not self._encoders():
+                    raise
+                # The others go on.
+                level.audience.disappoint(err)
+
+    @staticmethod
+    def _free_for(level: Level, raw: Shape) -> float:
+        """Return what is left of the chip's memory if it makes this size too."""
+        free = free_mb()
+        needed = _encoder_mb(_smaller(raw, level.height)) + SPARE_MB
+        return 0 if free is None else free - needed
+
+    def _on_chip(self, level: Level, raw: Shape) -> bool:
+        """Whether the chip encodes this size as well; make room if that helps.
+
+        The processor could not keep up with a large one, but it can take over
+        a small one from the chip.
+        """
+        if (left := self._free_for(level, raw)) >= 0:
+            return True
+        on_chip = [
+            each
+            for each in self._levels.values()
+            if each.encoder and not each.encoder.soft
+        ]
+        smaller = []
+        for each in on_chip:
+            shape = _smaller(raw, each.height)
+            if left < 0 and each.height < level.height and _small(shape):
+                smaller.append(each)
+                left += _encoder_mb(shape)
+        if left < 0:
+            # A large one is left to the chip, which says why it cannot be made.
+            return not (on_chip and _small(_smaller(raw, level.height)))
+        for each in smaller:
+            self._stop(each)
+            self._make(each, raw, soft=True)
+        return True
+
+    def _stop(self, level: Level) -> None:
+        # What opens next may get the number of what closes here, and has no news
+        # yet. Whatever else has some says so again in the next round.
+        self._ready.clear()
+        processor, out = level.place
+        level.stop()
+        self._toners[processor].close(out)
+
+    def _make(self, level: Level, raw: Shape, *, soft: bool = False) -> None:
+        processor, out = level.place
+        if (toner := self._toners.get(processor)) is None:
+            source = self._source
+            shapes = [
+                _smaller(raw, each.height)
+                for each in self._levels.values()
+                if each.place[0] == processor
+            ]
+            toner = Toner(toners()[processor], self._tone, raw, source, shapes)
+            self._toners[processor] = toner
+            if isinstance(source, Filtered):
+                source.maps = toner.maps
+        toned = toner.open(out)
+        try:
+            encoder: Encoding
+            if soft:
+                encoder = SoftEncoder(toned, fps=self._fps, kbps=level.kbps)
             else:
-                break
-        return len(block)
+                path = find_devices(ENCODER)[0]
+                encoder = Encoder(path, toned, fps=self._fps, kbps=level.kbps)
+        except BaseException:
+            toner.close(out)
+            raise
+        level.start(encoder)
+
+    # ------------------------------------------------------ what comes in ---
+
+    def _heard_sound(self) -> int:
+        assert self._sound is not None  # noqa: S101
+        samples = os.read(self._sound.fileno(), PIPE_SIZE)
+        # Finished pictures of a buffer come with its sound: that is of the past.
+        old = isinstance(self._source, Filtered) and self._source.behind
+        if samples and not old:
+            for level in self._levels.values():
+                level.audience.hear(samples)
+        return len(samples)
 
     def _video(self) -> int:
         count = os.readinto(self._camera, self._reader.room)
@@ -1684,9 +2621,12 @@ class Relay:
         return count
 
     def _decode(self, coded: Coded) -> None:
-        self._pace.came(coded.ms)
-        self._chip.decode(coded)
-        if self._asked is None and self._chip.busy:
+        for level in self._levels.values():
+            if level.audience.wanted:
+                level.pace.came(coded.ms)
+        before = self._source.taken
+        self._source.decode(coded)
+        if self._asked is None and self._source.taken > before:
             self._asked = time.monotonic()
 
     def _buffered(self) -> int:
@@ -1708,74 +2648,181 @@ class Relay:
             self._start.close()
             self._start = None
 
-    def _take(self, ready: dict[int, int]) -> None:
-        for coded in self._chip.work(ready):
-            now = self._heard = time.monotonic()
-            self._asked = None
-            if self._chip.behind:
-                # At once, and none of these says how long the chip takes.
-                self._pacer, due = Pacer(), now
-            else:
-                due = self._pacer.due(coded.ms, now)
-            ms = self._clock.time(coded.ms, due) if self._clock else coded.ms
-            if parts := self._writer.wrap(coded._replace(ms=ms)):
-                self._held.append((due, coded.ms, b"".join(parts)))
+    # ------------------------------------------------- what the chip does ---
 
-    def _send(self, now: float) -> None:
-        while self._held and self._held[0][0] <= now:
-            _, ms, data = self._held.popleft()
-            os.write(self._sender, data)
-            self._pace.went(ms)
-            if self._news and (self._news[0] == "first" or not self._chip.behind):
-                news = {"news": self._news.pop(0)}
-                print(PACE + json.dumps(news), file=sys.stderr, flush=True)  # noqa: T201
+    def _work(self, ready: dict[int, int]) -> None:
+        """Move on what is finished in each part of the chip."""
+        self._ready = ready
+        source = self._source
+        known, done = source.shape, source.done
+        for picture in source.work(ready):
+            self._needed[picture.number] = len(self._toners)
+            for toner in self._toners.values():
+                toner.put(picture)
+            if not self._toners:
+                source.free(picture.number)
+        if source.done > done:
+            self._heard, self._asked = time.monotonic(), None
+        if source.shape is not known:
+            self._arrange()
+        for level in self._levels.values():
+            try:
+                came = level.work(ready, behind=source.behind)
+            except ChipError as err:
+                self._go_on_without(level, err)
+                continue
+            if came:
+                self._heard, self.shown = time.monotonic(), True
+        self._give_back()
+
+    def _go_on_without(self, level: Level, err: ChipError) -> None:
+        """Give up one size if there are others; raise if it is the last one."""
+        if level.audience.always or len(self._encoders()) == 1:
+            raise err
+        level.audience.disappoint(err)
+        self._arrange()
+
+    def _give_back(self) -> None:
+        """Free the pictures that every picture processor is done with."""
+        for toner in self._toners.values():
+            for number in toner.used():
+                self._needed[number] -= 1
+                if not self._needed[number]:
+                    self._source.free(number)
+
+
+def _smaller(raw: Shape, height: int) -> Shape:
+    """Return what a picture of this height is like; never a larger one."""
+    height = min(height, raw.height)
+    width = round(raw.width * height / raw.height / 2) * 2
+    return Shape(width, height, -(-width // LINE_ALIGN) * LINE_ALIGN)
+
+
+def _start_camera(
+    command: Sequence[str], stdin: int = subprocess.DEVNULL
+) -> tuple[subprocess.Popen[bytes], IO[bytes] | None]:
+    """Start the camera's ffmpeg; return it and where its sound comes out."""
+    if SOUND not in command:
+        return _spawn(command, stdin, subprocess.PIPE), None
+    ears, mouth = os.pipe()
+    command = [f"pipe:{mouth}" if part == SOUND else part for part in command]
+    try:
+        camera = _spawn(command, stdin, subprocess.PIPE, keep=mouth)
+    finally:
+        os.close(mouth)
+    return camera, os.fdopen(ears, "rb", 0)
+
+
+def _set_up(
+    options: argparse.Namespace,
+) -> tuple[Source, list[Level], FlvReader | RawReader]:
+    """Return what the pictures come from, what is made of them, and who reads."""
+    # Where each size is made. At night there is one picture processor for all,
+    # because the pictures are in its memory.
+    places = [(0, 0), (0, 1)] if options.raw else [(0, 0), (1, 0), (1, 1)]
+    levels = [
+        Level(height, place, fast=bool(options.start))
+        for height, place in zip(options.heights, places, strict=False)
+    ]
+    if options.always:
+        levels[0].audience.always = True
+        levels[0].kbps = options.always
+    if options.raw:
+        width, height = options.raw
+        line = -(-width // LINE_ALIGN) * LINE_ALIGN
+        shape = Shape(width, height, line)
+        source: Source = Filtered(shape, buffered=options.buffered)
+        return source, levels, RawReader(width, height, options.fps)
+    path = find_devices(DECODER)[0]
+    return Decoder(path, catch_up=bool(options.start)), levels, FlvReader()
+
+
+def _alone() -> None:
+    """Wait until no other of these programs runs; this lasts until the end."""
+    lock = os.open(__file__, os.O_RDONLY | os.O_CLOEXEC)
+    end = time.monotonic() + LOCK_S
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() > end:
+                msg = "the video chip already makes another video"
+                raise ChipError(msg) from None
+            time.sleep(0.05)
+        else:
+            return
 
 
 def main(argv: Sequence[str]) -> int:
-    """Run the two ffmpegs and the chip between them."""
+    """Run the ffmpegs and the chip between them."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--fps", type=int, required=True)
-    parser.add_argument("--kbps", type=int, required=True)
-    parser.add_argument("--tone", type=lambda text: Tone(**json.loads(text)))
-    parser.add_argument("--height", type=int, default=0)
+    # What can be made, the largest first.
+    parser.add_argument("--heights", type=_numbers, required=True)
+    # Make the largest with this bitrate also if nobody watches: a test.
+    parser.add_argument("--always", type=int, default=0)
+    parser.add_argument(
+        "--tone", type=lambda text: Tone(**json.loads(text)), default=AS_IT_IS
+    )
     # A pipe with the video buffer from its last keyframe on.
     parser.add_argument("--start", type=lambda fd: os.fdopen(int(fd), "rb", 0))
-    options, commands = parser.parse_known_args(argv)
-    middle = commands.index("--", 1)
-    decoder, encoder = find_device(DECODER), find_device(ENCODER)
-    if decoder is None or encoder is None:
+    # The camera's ffmpeg sends finished pictures of this size.
+    parser.add_argument("--raw", type=_numbers)
+    options, command = parser.parse_known_args(argv)
+    command = command[command.index("--") + 1 :]
+    if not present():
         print("no video chip", file=sys.stderr)  # noqa: T201
         return 1
+    options.buffered = bool(options.raw and options.start)
     # ffmpeg takes a second to connect: start it before anything else.
-    camera = _spawn(commands[1:middle], subprocess.DEVNULL, subprocess.PIPE)
-    sender = _spawn(commands[middle + 1 :], subprocess.PIPE)
+    if options.buffered:
+        with options.start as buffer:
+            camera, sound = _start_camera(command, buffer.fileno())
+        options.start = None
+    else:
+        camera, sound = _start_camera(command)
     assert camera.stdout is not None  # noqa: S101
-    assert sender.stdin is not None  # noqa: S101
+    messages = Messages(sys.stdin.buffer)
     try:
-        chip = Chip(
-            decoder,
-            encoder,
-            fps=options.fps,
-            kbps=options.kbps,
-            tone=options.tone,
-            height=options.height,
-            catch_up=bool(options.start),
-        )
+        # And then those for who watches.
+        messages.read()
+        _alone()
+        source, levels, reader = _set_up(options)
         relay = Relay(
-            chip, camera.stdout, sender.stdin, sys.stdin.buffer, options.start
+            *(source, levels, camera.stdout, messages),
+            fps=options.fps,
+            tone=options.tone,
+            reader=reader,
+            sound=sound,
+            start=options.start,
         )
         relay.run()
-        sender.stdin.close()
-        sender.wait()
-    except (ChipError, OSError, ValueError) as err:
-        print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
+        for level in levels:
+            level.audience.end()
+            if level.encoder and level.encoder.soft:
+                level.stop()  # Python must not end in the middle of its work
+    except BaseException as err:
+        # What ffmpeg says about the closed pipes would hide the reason.
+        camera.kill()
+        camera.wait()
+        if not isinstance(err, (ChipError, OSError, ValueError)):
+            raise
+        at = traceback.extract_tb(err.__traceback__)[-1]
+        where = "" if isinstance(err, ChipError) else f" ({at.name}, line {at.lineno})"
+        print(f"{type(err).__name__}: {err}{where}", file=sys.stderr)  # noqa: T201
         return 1
-    if options.start and not relay.camera_came:
+    if not relay.camera_came:
+        print("no video came", file=sys.stderr)  # noqa: T201
         return NO_CAMERA
-    if not chip.made:
+    if not relay.shown:
         print("no video came out", file=sys.stderr)  # noqa: T201
         return 1
     return 0
+
+
+def _numbers(text: str) -> list[int]:
+    """Read numbers with an x between them."""
+    return [int(part) for part in text.split("x")]
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ Home Assistant also notices UniFi devices in your network. The console then show
 
 The search fails if the console is in another network and is not the router, or if a firewall blocks port `12445`. In that case, enter its address as **Host**.
 
-If the console gets a new IP address, the integration follows once UniFi Access stops answering at the old one, and updates the address of the camera too. It does not touch your entry if you entered a host name or a port other than `12445`.
+If the console gets a new IP address, the integration follows once UniFi Access has not answered at the old one for about 20 minutes, and updates the address of the camera too. It does not touch your entry if you entered a host name or a port other than `12445`. It waits that long because your token opens the Door: while the console restarts, another device in your network could pretend to be it. If you do not want to wait, change the address under **Reconfigure**.
 
 ## Camera
 

@@ -86,6 +86,7 @@ _TEXTS: Final = {
         "watch": "Apple Watch",
         "auto": "Automatic",
         "asked": "{place}: {quality}, asked for {size}",
+        "viewers": "Shown on {count} devices",
         "flow": "Smoothness",
         "missing": "{fps} fps, {count} pictures missing",
         "lost": "{count} packets lost",
@@ -111,6 +112,7 @@ _TEXTS: Final = {
         "watch": "Apple Watch",
         "auto": "Automatisch",
         "asked": "{place}: {quality}, angefragt {size}",
+        "viewers": "Auf {count} Geräten zu sehen",
         "flow": "Bildfluss",
         "missing": "{fps} fps, {count} Bilder fehlen",
         "lost": "{count} Pakete verloren",
@@ -260,7 +262,9 @@ class InfoCards:
             # Called the same in every language, as in UniFi Protect.
             title += f": {facts.channel.capitalize()}"
         more = ""
-        if facts.asked and facts.connection and facts.quality:
+        if facts.viewers > 1:
+            more = self._texts["viewers"].format(count=facts.viewers)
+        elif facts.asked and facts.connection and facts.quality:
             more = self._texts["asked"].format(
                 place=self._texts[facts.connection],
                 quality=self._texts.get(facts.quality, facts.quality.capitalize()),

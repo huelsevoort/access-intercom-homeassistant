@@ -98,7 +98,7 @@ Home Assistant often runs on a small computer, so the integration normally copie
 
 We measured this in a cloud container with a test stream of 6.8 Mbps. On a Raspberry Pi with a real Intercom, the numbers will differ. The first two rows count the work inside Home Assistant and leave out FFmpeg, which copies the video in its own process.
 
-The video buffer runs while recording is on in Apple Home, and motion detection runs if you turn it on. Without them, video is read only when somebody needs a picture.
+The video buffer runs while recording is on in Apple Home, and motion detection runs if you turn it on. In the dark, and only with the night picture on, a second buffer keeps the last seconds of the Medium channel (`night_video_buffer` in the diagnostics). Without them, video is read only when somebody needs a picture.
 
 Rings by webhook arrived in under a second on a real console with Access 4.3.
 
@@ -135,7 +135,27 @@ We measured each of them twice. In the run with 59 %, FFmpeg took 25 % to read t
 
 In a real live view with cards from the Medium channel, watched on a Mac through a VPN, the Raspberry Pi sent 30 pictures per second. Between two pictures were 33 ms in the middle, up to 43 ms for 95 % of them, and 79 ms at most. The Mac reported 2 lost packets in a minute, asked for a new keyframe 4 times and got 3 of them at once.
 
-A live view through the chip starts with the video buffer that recordings use (`hap/prebuffer.py`). The chip shows the last keyframe at once. Then it decodes everything that came since and shows only about 15 pictures per second of it, which lets it decode about 70 per second, until it has caught up. A video counts as behind once 15 pictures are on their way through the chip. The chip takes in many pictures before it works on them, so the program counts those too. Meanwhile, FFmpeg connects to the Intercom. As both videos have the same pictures, the program changes over at one that is in both, so nothing is missing and nothing comes twice. We measured this on a Raspberry Pi 4 with an artificial video of 1200x1600: the first picture leaves the chip after 0.1 seconds, and it catches up with 5 seconds in 2.1 to 2.4 seconds. The buffer has the High channel only. For a Medium view, the chip's picture processor makes it smaller, which takes 6 ms per picture.
+At night, FFmpeg filters the picture on the processor and hands it to the same program. That writes the cards into it and lets the chip encode it, so the night picture also gets a new keyframe on request, a bitrate that follows the connection, and any number of viewers. FFmpeg decodes the video one picture at a time here. Its usual way, several at once, would make each picture a quarter of a second later.
+
+A live view through the chip starts with the video buffer that recordings use (`hap/prebuffer.py`). The chip shows the last keyframe at once. Then it decodes everything that came since and shows only about 15 pictures per second of it, which lets it decode about 70 per second, until it has caught up. A video counts as behind once 15 pictures are on their way through the chip. The chip takes in many pictures before it works on them, so the program counts those too. Meanwhile, FFmpeg connects to the Intercom. As both videos have the same pictures, the program changes over at one that is in both, so nothing is missing and nothing comes twice. We measured this on a Raspberry Pi 4 with an artificial video of 1200x1600: the first picture leaves the chip after 0.1 seconds, and it catches up with 5 seconds in 2.1 to 2.4 seconds. By day the buffer has the High channel only. Medium and Low are made of it by the chip's picture processors, which takes 6 ms per picture.
+
+The night picture starts from a buffer of its own, with the Medium channel. FFmpeg reads the keyframe and all that came since from it, decodes that as fast as it can, but filters only the first picture and those less than 0.6 seconds old. So the first picture comes after about half a second, and the video is live right after it.
+
+If several devices watch, one program makes the video for all of them (`hap/shared_video.py`). It decodes the High channel once. The Pi 4 has two picture processors with two results each, so the same decoded picture becomes High, Medium and Low, each with its own cards, its own encoder and its own bitrate. A picture processor makes its second result only together with the first, so if somebody watches Low but nobody Medium, it makes both and one is thrown away. A quality is made only while somebody watches it, and it can come and go without interrupting the others. If the chip does not keep up with one of them, only that one leaves out pictures, so the video is never late.
+
+There is never a second decoder. The chip has 76 MB of memory of its own on a Raspberry Pi 4, also with Home Assistant OS, and that is not enough for two decoders with pictures of this size: the second one never answers, and only a restart of the whole Raspberry Pi helps. So only one of these programs runs at a time, and it asks the chip's firmware how much memory is left before it starts the decoder or another encoder. We measured what each part takes, on a Raspberry Pi 4 with 55 MB free:
+
+| Part | The chip's memory |
+| --- | --- |
+| Decoder with the picture processors, High | 18 to 20 MB |
+| Encoder for High, 1200x1600 | 21 MB |
+| Encoder for 960x1280 | 15 MB |
+| Encoder for 720x960 | 9 MB |
+| Encoder for Low, 360x480 | 5 MB |
+
+So High fits next to 720x960, but not next to the 960x1280 of the camera's Medium channel. That is why Medium has 720x960 pixels when the chip makes it by day. The processor cannot help with 960x1280: next to High it made only 5 to 6 of 30 pictures per second. But it can make Low (libx264 through PyAV, which Home Assistant has for its streams): 1 ms to read a picture out of the chip's memory and 6.5 ms to encode it, on a thread of its own. Next to all the rest it takes up to twice as long, so the processor makes only 15 pictures per second. If somebody watches Medium and Low and High comes later, the processor takes Low over at a keyframe, and the chip gets it back once there is room.
+
+The program gives the finished video to one FFmpeg for each device, which encrypts and sends it, and the camera's sound to a second one, because every device has its own key and its own sound format. A device that joins starts at a keyframe the chip makes for it. If the FFmpeg of one device gets stuck, only that one is started again, and the others notice nothing.
 
 ## Device page
 

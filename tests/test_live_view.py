@@ -19,7 +19,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pylibsrtp
 import pytest
 
-from custom_components.unifi_access_intercom.hap import chip, ffmpeg, live_view
+from custom_components.unifi_access_intercom.hap import (
+    chip,
+    ffmpeg,
+    live_view,
+    shared_video,
+)
 from custom_components.unifi_access_intercom.hap import overlay as drawing
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
@@ -27,7 +32,7 @@ from custom_components.unifi_access_intercom.hap.live import (
     Reception,
     TalkbackReceiver,
 )
-from custom_components.unifi_access_intercom.hap.live_view import LiveShared, LiveView
+from custom_components.unifi_access_intercom.hap.live_view import LiveView
 from custom_components.unifi_access_intercom.hap.look import Look
 from custom_components.unifi_access_intercom.hap.overlay import (
     Card,
@@ -43,6 +48,7 @@ from custom_components.unifi_access_intercom.hap.quality import (
     Quality,
     is_outside,
 )
+from custom_components.unifi_access_intercom.hap.shared_video import LiveShared
 
 from .test_hap import HIGH, LOW, MEDIUM, calls, fake_ffmpeg, until
 from .test_hap_live import KEY, free_udp_port, notes, pids, running, runs
@@ -174,6 +180,7 @@ async def test_diagnostics_say_how_the_video_arrives(
         "other_network": False,
         "audio_packet_ms": 20,
         "video": "copy",
+        "viewers": 1,
         "restarts": 0,
         "received": {
             "reports": 2,
@@ -195,7 +202,7 @@ async def test_diagnostics_say_how_the_video_arrives(
         "pictures_missed": None,
         "chip": [],
     }
-    said = shown._video(30, (360, 480))
+    said = shown._facts(30, (360, 480))
     assert (said.fps, said.missing, said.lost) == (30, None, 9)
 
 
@@ -510,14 +517,35 @@ async def test_the_cards_follow_the_channel_that_is_sent(
     assert seen[-1] == "medium"
 
 
-# Stands in for chip.py: notes its arguments and what comes on stdin.
-CHIP = """
+# Reads what Home Assistant says as chip.py does.
+READ = f"""
 import json, os, sys
+sys.path.insert(0, {str(Path(chip.__file__).parent)!r})
+import chip
+args = sys.argv[1:]
+messages = chip.Messages(sys.stdin.buffer)
+def tell(what):
+    print("pace " + json.dumps(what), file=sys.stderr, flush=True)
+def flows(height, what):
+    report = {{"seconds": 5.0, "out": [150], "missing": 0, "left_out": 0}}
+    tell({{"height": height, **report, **what}})
+def joined(message):
+    flows(message.height, {{"joined": [message.height, message.kbps]}})
+"""
+
+
+# Stands in for chip.py: notes its arguments and how many cards it is to show.
+CHIP = f"""{READ}
+cards = height = None
+while cards is None and messages.read():
+    for _, message in messages:
+        cards = len(message) if isinstance(message, list) else cards
+        height = message.height if isinstance(message, chip.Join) else height
+report = {{"seconds": 5.0, "out": [148], "missing": 2, "left_out": 1}}
+tell({{"height": height, **report}})
+print("pace nonsense", file=sys.stderr, flush=True)
 with open(os.environ["CHIP_LOG"], "a") as log:
-    data = sys.stdin.buffer.read1()
-    told = '{"seconds": 5.0, "out": [148], "missing": 2, "left_out": 1}'
-    print(f"pace {told}\\npace nonsense", file=sys.stderr, flush=True)
-    log.write(json.dumps([sys.argv[1:], len(data)]) + "\\n")
+    log.write(json.dumps([args, cards, height]) + "\\n")
 if code := os.environ.get("CHIP_CODE"):
     sys.exit(int(code))
 sys.stdin.buffer.read()
@@ -557,28 +585,76 @@ async def test_each_connection_gets_the_channel_the_owner_chose(
     assert (f"({connection})" in notes[-1]) is (connection != "home")
 
 
-async def test_a_view_that_stays_small_leaves_the_chip_to_others(
-    view: Open, shared: LiveShared, fake_ffmpeg: Path, chip_log: Path
+async def test_every_quality_is_made_by_the_chip_at_the_same_time(
+    view: Open,
+    shared: LiveShared,
+    fake_ffmpeg: Path,
+    chip_log: Path,
+    notes: list[str],
 ) -> None:
-    shared.quality = LiveQuality(away=Quality.LOW)
-    for small in (view(**WATCH), view(**MOBILE)):
-        assert await small.start()
-        assert not shared.encoder.active
-    await until(lambda: len(calls(fake_ffmpeg)) == 2)
-    assert all(LOW in used and "-vf" not in used for used in calls(fake_ffmpeg))
-    assert not chip_log.exists()
-    # At night such a picture is filtered like any other.
-    shared.encoder = EncoderSlot(lambda: True)
-    night = view(**WATCH)
-    assert await night.start()
-    assert shared.encoder.active
-    await night.stop()
-    # Without the Low channel nothing is small.
-    shared.encoder = EncoderSlot(lambda: False, always=True)
-    shared.encoder.chip = True
-    shared.sources = lambda: Sources(HIGH, MEDIUM)
-    assert await view(**WATCH).start()
-    assert shared.encoder.active
+    chip_log.with_name("chip.py").write_text(ECHO)
+    shared.quality = LiveQuality(Quality.HIGH, Quality.MEDIUM)
+    views = [view(**asked) for asked in (WATCH, PHONE, MOBILE)]
+    for shown, name in zip(views, ("low", "high", "medium"), strict=True):
+        assert await shown.start()
+        assert f"from the {name} (info cards) (video chip) channel" in notes[-1]
+        assert shown.facts()["channel"] == name
+        assert shown.facts()["viewers"] == 1
+    assert not calls(fake_ffmpeg)
+    assert shared.video
+    assert [level.viewers for level in shared.video.levels] == [1, 1, 1]
+    # Each has its own bitrate, and its own cards.
+    assert [each.facts()["kbps"] for each in views] == [540, 2000, 1000]
+    await until(lambda: all(each.facts()["chip"] for each in views))
+    for shown, size in zip(views, ((360, 480), (1200, 1600), (720, 960)), strict=True):
+        joined: Any = shown.facts()["chip"]
+        assert [told["joined"] for told in joined] == [[size[1], shown.facts()["kbps"]]]
+        assert shown._level
+        assert shown._level.facts().size == size
+    # One that is not needed any more ends, the others go on.
+    low = shared.video.levels[-1]
+    await views[0].stop()
+    assert low.viewers == 0
+    assert views[0].facts()["channel"] == "low"
+    assert [level.viewers for level in shared.video.levels] == [1, 1, 0]
+    again = view(**WATCH)
+    assert await again.start()
+    assert again._level is not low
+
+
+async def test_a_size_without_room_is_replaced_by_one_that_is_there(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str], ended: MagicMock
+) -> None:
+    full = """
+def joined(message):
+    if message.height == 480:
+        why = "no memory"
+        tell({"gone": message.number, "why": why, "room": False})
+"""
+    chip_log.with_name("chip.py").write_text(READ + full + LISTEN)
+    shared.quality = LiveQuality(Quality.HIGH, Quality.MEDIUM)
+    phone, mobile, watch = view(**PHONE), view(**MOBILE), view(**WATCH)
+    for shown in (phone, mobile, watch):
+        assert await shown.start()
+    video = shared.video
+    assert video
+    await until(lambda: watch.facts()["restarts"])
+    assert "No room for the low channel as well: no memory" in notes
+    await until(lambda: watch.facts()["viewers"] == 2)
+    assert watch.facts()["channel"] == "medium"
+    # It stays there, and a third one goes there right away.
+    assert await watch.resize({"width": 1920, "height": 1080})
+    other = view(**WATCH)
+    assert await other.start()
+    for shown in (watch, other):
+        assert shown.facts()["channel"] == "medium"
+    assert (watch.facts()["restarts"], other.facts()["restarts"]) == (1, 0)
+    assert (shared.counters.failed, shared.encoder.paused) == (0, False)
+    ended.assert_not_called()
+    # A size that ends may leave room for it.
+    assert [level.full for level in video.levels] == [False, False, True]
+    await phone.stop()
+    assert [level.full for level in video.levels] == [False] * 3
 
 
 async def test_high_goes_through_the_chip_but_not_at_night(
@@ -588,7 +664,7 @@ async def test_high_goes_through_the_chip_but_not_at_night(
     drawn = view(height=360)
     assert await drawn.start()
     await until(lambda: chip_log.exists() and chip_log.read_text())
-    assert HIGH in json.loads(chip_log.read_text())[0]
+    assert json.loads(chip_log.read_text())[2] == 1600
     await drawn.stop()
     # The processor filters the night picture, and full size is too much for it.
     shared.encoder = EncoderSlot(lambda: True)
@@ -647,22 +723,16 @@ async def test_a_view_right_after_a_restart_waits_for_the_chip(
     assert chip_log.exists()
 
 
-# Says so when it is asked for a keyframe; reads what comes as chip.py does.
-ECHO = f"""
-import sys
-sys.path.insert(0, {str(Path(chip.__file__).parent)!r})
-import chip
-data, asked = bytearray(), 0
-while block := sys.stdin.buffer.read1():
-    data += block
-    while data:
-        if data.startswith(chip.KEYFRAME_MESSAGE):
-            del data[:len(chip.KEYFRAME_MESSAGE)]
-            asked += 1
-            print('pace {{"keyframe": %d}}' % asked, file=sys.stderr, flush=True)
-        elif chip.read_cards(data) is None:
-            break
+# Says what it was.
+LISTEN = """
+while messages.read():
+    for height, message in messages:
+        if isinstance(message, chip.Join):
+            joined(message)
+        elif isinstance(message, (chip.Refresh, chip.Bitrate)):
+            flows(height, {type(message).__name__: [*message]})
 """
+ECHO = READ + LISTEN
 
 
 @pytest.fixture
@@ -682,8 +752,8 @@ def chip_log(
 
 
 @pytest.mark.parametrize(
-    ("height", "source", "asked"),
-    [(1600, HIGH, {}), (360, MEDIUM, {}), (1600, HIGH, {"a_packet_time": b"\x3c"})],
+    ("height", "shows", "asked"),
+    [(1600, 1600, {}), (360, 960, {}), (1600, 1600, {"a_packet_time": b"\x3c"})],
 )
 async def test_the_chip_draws_cards_into_the_full_picture(
     view: Open,
@@ -691,7 +761,7 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     notes: list[str],
     chip_log: Path,
     height: int,
-    source: str,
+    shows: int,
     asked: dict[str, Any],
 ) -> None:
     shown = view(height=height, **asked)
@@ -703,40 +773,26 @@ async def test_the_chip_draws_cards_into_the_full_picture(
     assert (shown.facts()["fps"], shown.facts()["pictures_missed"]) == (29.6, None)
     await shown.stop()
     assert not shared.encoder.active
-    args, cards = json.loads(chip_log.read_text())
     # It starts with little, and with less when away.
-    assert args[:4] == ["--fps", "30", "--kbps", "1000" if asked else "2000"]
-    assert "--start" not in args
-    assert source in args
-    assert cards > 1000
+    assert shown.facts()["kbps"] == (1000 if asked else 2000)
+    args, cards, made = json.loads(chip_log.read_text())
+    assert args[:5] == ["--fps", "30", "--heights", "1600x960x480", "--"]
+    # Every size is made of the largest one.
+    assert HIGH in args
+    assert (cards, made) == (1, shows)
 
 
-# Says what the buffer has, then that a picture was sent; notes the bitrates.
-STARTED = f"""
-import json, os, struct, sys
-sys.path.insert(0, {str(Path(chip.__file__).parent)!r})
-import chip
-args = sys.argv[1:]
-stored = os.read(int(args[args.index("--start") + 1]), 1 << 20)
-def tell(what):
-    print("pace " + json.dumps(what), file=sys.stderr, flush=True)
-report = {{"seconds": 5.0, "out": [150], "missing": 1, "left_out": 42}}
-tell({{"news": "first"}})
-tell(report)
-tell({{"news": "live"}})
-tell(report)
-report |= {{"missing": 1, "left_out": 2}}
-tell({{"stored": len(stored), "args": args[:args.index("--")], **report}})
-data = bytearray()
-while block := sys.stdin.buffer.read1():
-    data += block
-    while data:
-        if data.startswith(chip.bitrate_message(0)[:2]) and len(data) > 5:
-            tell({{"kbps": struct.unpack_from("<I", data, 2)[0]}})
-            del data[:6]
-        elif chip.read_cards(data) is None:
-            break
-"""
+# Says what the buffer has, then that a picture was sent.
+STARTED = f"""{READ}
+def joined(message):
+    who, height = message.number, message.height
+    stored = os.read(int(args[args.index("--start") + 1]), 1 << 20)
+    tell({{"news": "first", "to": who}})
+    flows(height, {{"missing": 1, "left_out": 42}})
+    tell({{"news": "live", "to": who}})
+    flows(height, {{"missing": 1, "left_out": 42}})
+    flows(height, {{"stored": len(stored), "missing": 1, "left_out": 2}})
+{LISTEN}"""
 
 
 @pytest.mark.parametrize("height", [1600, 720])
@@ -756,45 +812,39 @@ async def test_a_view_starts_with_the_video_buffer(
     assert not shown.facts()["from_buffer"]  # it is empty
     await shown.stop()
 
+    # Every size is made of the buffer's High.
     shared.buffer.feed(keyframe)
-    if height != 1600:
-        # Without the picture processor, Medium has to come from the camera.
-        shown = view(height=height)
-        assert await shown.start()
-        assert not shown.facts()["from_buffer"]
-        await shown.stop()
-        shared.encoder.scales = True
     shown = view(height=height)
     assert await shown.start()
-    most = 6000 if height == 1600 else 3840
+    most = 6000 if height == 1600 else 2160
 
     def facts() -> Any:
         return shown.facts()
 
-    await until(lambda: facts()["chip"][-1:] == [{"kbps": most}])
+    def rates() -> list[int]:
+        return [told["Bitrate"][0] for told in facts()["chip"] if "Bitrate" in told]
+
+    await until(lambda: rates()[-1:] == [most])
     assert facts()["kbps"] == most
     assert facts()["from_buffer"]
     assert list(facts()["seconds_until"]) == ["first", "live"]
     assert 0 < facts()["seconds_until"]["first"] < 10
-    told, *rates = facts()["chip"][2:]
-    assert told["stored"] == 188
+    assert facts()["chip"][2]["stored"] == 188
     # Those that the start in fast motion left out do not count.
     assert facts()["pictures_missed"] == 3
-    said = shown._video(15, (1200, 1600))
+    assert shown._level
+    said = shown._level.facts()
     assert (said.fps, said.missing, said.lost, said.kbps) == (30, 3, None, most)
     assert (said.asked, said.connection, said.quality) == (
         (640, height),
         "home",
         "auto",
     )
-    # Medium is made of the buffer's High.
-    smaller = told["args"][4:-2]
-    assert smaller == ([] if height == 1600 else ["--height", "1280"])
-    assert [rate["kbps"] for rate in rates] == ([4000, most] if most > 4000 else [most])
+    assert rates() == ([4000, most] if most > 4000 else [most])
     assert shared.buffer.pull.watched
     await shown.stop()
     assert not shared.buffer.pull.watched
-    shown._told("first")  # one more on its way
+    shown.told("first")  # one more on its way
 
 
 @pytest.mark.usefixtures("chip_log")
@@ -925,7 +975,7 @@ async def test_the_chip_makes_a_keyframe_on_request(
         asks(2)
         await until(lambda: facts()["received"]["keyframe_requests"] == 2)
         assert facts()["keyframes_on_request"] == 1
-        monkeypatch.setattr(live_view, "REFRESH_S", 0)
+        monkeypatch.setattr(shared_video, "REFRESH_S", 0)
         # The first one can still be on its way.
         assert shown._reception
         shown._reception.round_trip_ms = (60_000, 60_000, 60_000)
@@ -935,7 +985,9 @@ async def test_the_chip_makes_a_keyframe_on_request(
         shown._reception.round_trip_ms = (0, 0, 0)
         asks(1)
         await until(lambda: facts()["keyframes_on_request"] == 2)
-    await until(lambda: facts()["chip"] == [{"keyframe": n} for n in (1, 2)])
+    await until(
+        lambda: ["Refresh" in told for told in facts()["chip"]][1:] == [True] * 2
+    )
     await shown.stop()
     shown._refresh()  # one more on its way
     assert facts()["keyframes_on_request"] == 2
@@ -964,3 +1016,275 @@ async def test_a_broken_chip_never_costs_the_live_view(
     else:  # it is the camera that has nothing more to send
         await until(lambda: ended.called)
         assert not shared.encoder.paused
+
+
+async def test_a_chip_that_had_worked_gets_one_more_try(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    ended: MagicMock,
+    notes: list[str],
+) -> None:
+    fails = """
+def joined(message):
+    tell({"news": "live", "to": message.number})
+    if message.height == 1600:
+        sys.exit("the reason")
+"""
+    chip_log.with_name("chip.py").write_text(READ + fails + LISTEN)
+    shared.quality = LiveQuality(Quality.HIGH, Quality.MEDIUM)
+    other = view(**MOBILE)
+    assert await other.start()
+    await until(lambda: other.facts()["seconds_until"])
+    shown = view(**PHONE)
+    assert await shown.start()
+    # At first all of them start again, then they get the camera's own video.
+    await until(lambda: shared.encoder.paused)
+    failed = [note for note in notes if "Encoding failed" in note]
+    assert failed == [
+        "Encoding failed, trying again",
+        "Encoding failed, going on with the normal picture",
+    ]
+    assert "Live view ffmpeg ended (1): the reason" in notes
+    await until(lambda: other.facts()["video"] == shown.facts()["video"] == "copy")
+    assert shared.encoder.failures == 2
+    ended.assert_not_called()
+
+
+async def test_a_chip_that_hangs_costs_only_the_cards(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    notes: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A program that waits for the chip inside of the kernel cannot be killed."""
+    slot = shared.encoder = EncoderSlot(lambda: False, always=True)
+    slot.chip = True
+    first = view()
+    assert await first.start()
+    await until(chip_log.exists)
+    freed = asyncio.Event()
+    stop = ffmpeg.stop_process
+
+    async def hang(proc: asyncio.subprocess.Process, grace: float) -> None:
+        await freed.wait()
+        await stop(proc, grace)
+
+    monkeypatch.setattr(shared_video, "stop_process", hang)
+    monkeypatch.setattr(shared_video, "STUCK_S", 0.05)
+    await first.stop()
+    assert notes[-1] == "The video chip hangs"
+    # Nobody else may use it, so the next one gets the camera's own video.
+    second = view()
+    assert await second.start()
+    assert second.facts()["video"] == "copy"
+    await second.stop()
+    assert slot.active
+    owner = slot._owner
+    assert isinstance(owner, shared_video.SharedVideo)
+    assert owner._process is not None
+    await stop(owner._process)
+    await until(lambda: not slot.active)
+    assert notes[-1] == "The video chip is free again"
+
+
+async def test_devices_share_what_the_chip_makes(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    notes: list[str],
+    ended: MagicMock,
+) -> None:
+    chip_log.with_name("chip.py").write_text(ECHO)
+    shared.quality = LiveQuality(Quality.MEDIUM, Quality.MEDIUM)
+    first, second = view(**PHONE), view(**MOBILE)
+    assert await first.start()
+    assert first.facts()["kbps"] == 2000
+    assert await second.start()
+    assert shared.video
+    level: Any = shared.video.level_for(1280)
+    assert "(info cards) (video chip) (2 viewers)" in notes[-1]
+
+    def said() -> list[Any]:
+        return [told.get("joined") or told["Bitrate"] for told in level.pace]
+
+    # What arrives everywhere is right for all.
+    await until(lambda: said() == [[960, 2000], [960, 1000]])
+    assert first.facts()["kbps"] == second.facts()["kbps"] == 1000
+    about = level.facts()
+    assert (about.viewers, about.asked, about.connection) == (2, None, None)
+    # The one that opened it can go.
+    await first.stop()
+    assert first.facts()["viewers"] == 2
+    assert shared.encoder.active
+    about = level.facts()
+    assert (about.viewers, about.asked, about.connection) == (1, (1280, 720), "away")
+    # Nobody has to go twice.
+    await level.leave(1)
+    await second.stop()
+    assert not shared.encoder.active
+    assert not shared.video
+    assert not level.refresh(-60)
+    ended.assert_not_called()
+
+
+async def test_devices_can_come_and_go_while_the_chip_starts(
+    view: Open, shared: LiveShared, chip_log: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chip_log.with_name("chip.py").write_text(ECHO)
+    go_on = asyncio.Event()
+    create = asyncio.create_subprocess_exec
+    started = 0
+
+    async def slow(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        nonlocal started
+        started += 1
+        await go_on.wait()
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow)
+    first, second, third = view(**PHONE), view(**PHONE), view(**PHONE)
+    starting = [asyncio.create_task(each.start()) for each in (first, second)]
+    await until(lambda: started)
+    leaving = asyncio.create_task(first.stop())
+    await asyncio.sleep(0)
+    go_on.set()
+    assert await asyncio.gather(*starting) == [False, True]
+    await leaving
+    assert (started, second.facts()["viewers"]) == (1, 2)
+    # One that opens while the last one goes waits until the chip is free.
+    video = shared.video
+    assert video
+    leaving = asyncio.create_task(second.stop())
+    await asyncio.sleep(0)
+    assert video.closing
+    assert not video.closed.is_set()
+    assert await third.start()
+    assert video.closed.is_set()
+    await leaving
+    assert started == 2
+    assert third.facts()["video"] == "chip"
+
+
+async def test_a_device_that_gets_nothing_starts_again_without_the_others(
+    view: Open, shared: LiveShared, chip_log: Path, ended: MagicMock
+) -> None:
+    gone = """
+def joined(message):
+    if message.number > 1:
+        tell({"gone": message.number, "why": "no route"})
+"""
+    chip_log.with_name("chip.py").write_text(READ + gone + LISTEN)
+    first, second = view(**PHONE), view(**PHONE)
+    assert await first.start()
+    assert await second.start()
+    # It tries that twice.
+    await until(lambda: ended.called)
+    ended.assert_called_once_with()
+    assert (first.facts()["restarts"], second.facts()["restarts"]) == (0, 2)
+    video = shared.video
+    assert video
+    assert video.level_for(1280).viewers == 1
+    assert shared.counters.failed == 3
+    assert not shared.encoder.paused
+    video._report('{"gone": 9, "why": "it left before"}')
+    assert shared.counters.failed == 3
+
+
+async def test_devices_share_the_night_picture(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
+) -> None:
+    dark = False
+    slot = shared.encoder = EncoderSlot(lambda: dark, always=True)
+    slot.chip = slot.chip_night = True
+    shared.look = lambda: Look(denoise=50)
+
+    async def args(**config: Any) -> tuple[LiveView, list[str]]:
+        chip_log.unlink(missing_ok=True)
+        shown = view(**config)
+        assert await shown.start()
+        await until(lambda: chip_log.exists() and chip_log.read_text())
+        return shown, json.loads(chip_log.read_text())[0]
+
+    by_day, used = await args(height=720)
+    assert "--raw" not in used
+    # The chip shows one video: who comes after dusk sees what the others see.
+    dark = True
+    late = view(height=720)
+    assert await late.start()
+    assert late.facts()["video"] == "chip"
+    for each in (by_day, late):
+        await each.stop()
+    first, used = await args(height=360)
+    assert used[:6] == ["--fps", "15", "--heights", "1280x480", "--raw", "960x1280"]
+    assert MEDIUM in used
+    assert "fps=15,scale=960:1280," in (filters := used[used.index("-vf") + 1])
+    assert "hqdn3d=12:0:12:0" in filters
+    assert "--tone" not in used
+    assert "(info cards) (night picture) (video chip)" in notes[-1]
+    second = view(height=1600)
+    assert await second.start()
+    assert "(night picture) (video chip) (2 viewers)" in notes[-1]
+    for shown in (first, second):
+        facts = shown.facts()
+        assert (facts["video"], facts["channel"]) == ("chip_night", "medium")
+        assert (facts["viewers"], facts["pictures_missed"]) == (2, None)
+    # A small one is worth more than by day: there is always grain.
+    watch = view(**WATCH)
+    assert await watch.start()
+    assert (watch.facts()["channel"], watch.facts()["kbps"]) == ("low", 1500)
+    for each in (first, second, watch):
+        await each.stop()
+
+    # From High the processor can only make a smaller one.
+    shared.sources = lambda: Sources(HIGH, None, LOW)
+    shown, used = await args(height=1600)
+    assert HIGH in used
+    assert used[3:6] == ["1024x480", "--raw", "768x1024"]
+    assert shown.facts()["channel"] == "high"
+
+
+async def test_the_night_picture_starts_with_its_own_buffer(
+    view: Open, shared: LiveShared, chip_log: Path
+) -> None:
+    chip_log.with_name("chip.py").write_text(STARTED)
+    shared.encoder = EncoderSlot(lambda: True)
+    shared.encoder.chip_night = True
+    keyframe = bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff")
+    # The other one holds a channel that is too large for the processor.
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shared.buffer.feed(keyframe)
+    shared.night_buffer = TsPrebuffer(MEDIUM, 12)
+
+    async def from_buffer() -> bool:
+        shown = view()
+        assert await shown.start()
+        buffered = bool(shown.facts()["from_buffer"])
+        if buffered:
+            await until(lambda: "live" in str(shown.facts()["seconds_until"]))
+        await shown.stop()
+        return buffered
+
+    assert not await from_buffer()
+    shared.night_buffer.feed(keyframe)
+    assert await from_buffer()
+    assert not shared.night_buffer.pull.watched
+    assert not shared.night_buffer._replays
+    # Without the medium channel it has nothing to offer.
+    shared.sources = lambda: Sources(HIGH, None, LOW)
+    assert not await from_buffer()
+
+
+async def test_the_night_picture_needs_no_cards(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
+) -> None:
+    chip_log.with_name("chip.py").write_text(ARGS)
+    shared.encoder = EncoderSlot(lambda: True)
+    shared.encoder.chip_night = True
+    shared.cards = lambda _view, _at, _facts: []
+    shown = view()
+    assert await shown.start()
+    assert "(night picture) (video chip)" in notes[-1]
+    assert "(info cards)" not in notes[-1]
+    assert shared.encoder.active

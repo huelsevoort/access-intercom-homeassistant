@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import itertools
 import json
 import os
 import socket
 import threading
 from collections.abc import AsyncGenerator, Generator
+from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -29,6 +31,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.discovery_flow import DiscoveryKey
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 from pyhap.client import HAPClient
 from pyhap.client.identity import ClientIdentity
 from pyhap.loader import get_loader
@@ -1001,9 +1004,10 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         assert diagnostics["night_picture"] == {
             "dark": True,
             "active": True,
-            "hardware_encoder": False,
             "video_chip": False,
             "video_chip_look": False,
+            "video_chip_night": False,
+            "video_chip_free_mb": None,
             "views": 1,
             "failures": 0,
             "day_detail": {
@@ -1071,6 +1075,54 @@ async def test_live_quality_depends_on_the_network(
     assert acc.status.live.newest is not None
     assert acc.status.live.newest.facts()["other_network"]
     await acc.stop_stream(session)
+
+
+async def test_the_medium_channel_is_buffered_in_the_dark(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    fake_ffmpeg_path: Path,
+) -> None:
+    homekit = await setup(
+        hass, homekit_entry(port=free_port(), options={CONF_NIGHT_PICTURE: True})
+    )
+    buffer = homekit._night_buffer
+    assert buffer is not None
+    recorder = homekit.doorbells[SUBENTRY_ID].server.accessory.recorder
+
+    minutes = itertools.count(1)
+
+    async def runs(elevation: float = -20) -> bool:
+        with night_time(elevation):
+            now = dt_util.utcnow() + timedelta(minutes=next(minutes), seconds=1)
+            async_fire_time_changed(hass, now)
+            await hass.async_block_till_done()
+        return buffer.running
+
+    homekit.protect.sources = Sources(RTSPS_URL, "medium.mp4", "low.mp4")
+    assert not await runs()  # the hub does not record
+    await recorder.set_armed(True)
+    assert not await runs(elevation=5)
+    assert await runs()
+
+    def reads() -> list[Any]:
+        commands = calls(fake_ffmpeg_path)
+        return [c for c in commands if "medium.mp4" in c and "mpegts" in c]
+
+    await until(reads)
+    # Its sound is heard live.
+    assert "-pes_payload_size" in reads()[0]
+    await until(lambda: buffer.flowing)
+    state: Any = homekit.as_diagnostics()["night_video_buffer"]
+    assert state["bytes"]
+    # Dawn does not end a live view.
+    buffer.pull.watched = 1
+    assert await runs(elevation=5)
+    buffer.pull.watched = 0
+    assert not await runs(elevation=5)
+    assert await runs()
+    await homekit.async_stop()
+    assert not buffer.running
 
 
 async def test_night_previews_get_the_days_detail(
