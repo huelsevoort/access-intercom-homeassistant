@@ -39,6 +39,57 @@ def test_stays_below_what_did_not_arrive() -> None:
     assert [view.adapt(0) for _ in range(9)][-1] == 6000
 
 
+def test_a_smaller_picture_is_better_than_a_large_one_with_few_bits() -> None:
+    view = Bandwidth(2000, 6000)
+    # The start is low on purpose.
+    assert not any(view.too_little(2160) for _ in range(9))
+    for _ in range(3):
+        view.adapt(0)
+    seconds = 0
+    while not view.too_little(2160):
+        view.adapt(20 if view.kbps > 2500 else 0)
+        seconds += 1
+    assert seconds < 20
+    assert view.kbps < 2160 * 1.25
+    view.resize(2160)
+    assert view.kbps <= 2160
+    # What it gets there is enough, so it stays.
+    for _ in range(9):
+        view.adapt(0)
+        assert not view.too_little(540)
+    # A short dip is no reason.
+    view.adapt(100)
+    view.adapt(0)
+    assert not view.too_little(1500)
+    # The smallest picture needs less than any other.
+    view.resize(540)
+    assert [view.adapt(100) for _ in range(20)][-1] == 180
+
+
+def test_a_larger_picture_is_tried_less_often_each_time() -> None:
+    view = Bandwidth(540, 540)
+
+    def seconds() -> int:
+        """Return after how many seconds a larger one is worth a try."""
+        for second in range(1, 1000):
+            view.adapt(0)
+            if view.plenty():
+                return second
+        return 0
+
+    assert seconds() == 10
+    waits = []
+    for _ in range(7):
+        view.resize(2160)
+        # It starts anew, quickly.
+        assert view.adapt(0) == 1080
+        view.adapt(90)
+        view.resize(540)
+        assert not view.plenty()
+        waits.append(seconds())
+    assert waits == [20, 40, 80, 160, 320, 320, 320]
+
+
 def test_a_controller_that_never_reports_gets_everything() -> None:
     view = Bandwidth(1000, 6000)
     assert [view.adapt(None) for _ in range(3)] == [2000, 4000, 6000]

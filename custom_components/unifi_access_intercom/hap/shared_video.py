@@ -27,10 +27,12 @@ from .chip import (
     KEYFRAME_MESSAGE,
     NO_CAMERA,
     Join,
+    Move,
     bitrate_message,
     for_level,
     join_message,
     leave_message,
+    move_message,
 )
 from .encoder_slot import EncoderSlot
 from .ffmpeg import (
@@ -65,6 +67,8 @@ _LOGGER = logging.getLogger(__name__)
 CHANNELS: Final = ("low", "medium", "high")
 # Reports of ``chip.py`` that are kept, one every 5 s.
 PACES: Final = 12
+# Live views that diagnostics still know: the newest and those before it.
+RECENT: Final = 4
 # A keyframe is large: not more of them than this, however often one is wanted.
 REFRESH_S: Final = 0.5
 # The program ends within 2 s, or is killed. If it is still there after this many
@@ -81,8 +85,8 @@ class LiveCounters:
     failed: int = 0
     abandoned: int = 0
     talkback_packets: int = 0
-    # The newest one, open or not.
-    newest: LiveView | None = None
+    # The last ones, open or not; the newest comes first.
+    recent: deque[LiveView] = field(default_factory=lambda: deque(maxlen=RECENT))
 
 
 async def _no_talkback() -> tuple[str, int]:
@@ -167,7 +171,8 @@ class Level:
         self.channel = channel
         self.height = height
         self._loop = asyncio.get_running_loop()
-        self._watchers: dict[int, tuple[Watcher, Senders]] = {}
+        # Who came from another level has its senders already.
+        self._watchers: dict[int, tuple[Watcher, Senders | None]] = {}
         # The most that watched at the same time.
         self.most = 0
         # Whether the chip has no room for it next to the others.
@@ -219,6 +224,20 @@ class Level:
         Then ``opened`` says whether there is a video.
         """
         number = self._video.next_number()
+        self._add(number, watcher, senders)
+        return number
+
+    def take(self, number: int, other: Level) -> None:
+        """Send this to somebody who watches another level, without a gap."""
+        self._add(number, other.release(number), None)
+
+    def release(self, number: int) -> Watcher:
+        """Give up somebody who gets another level as soon as that is made."""
+        watcher, _ = self._watchers.pop(number)
+        self._video.spawn(self._go_on())
+        return watcher
+
+    def _add(self, number: int, watcher: Watcher, senders: Senders | None) -> None:
         self._watchers[number] = watcher, senders
         self.most = max(self.most, len(self._watchers))
         if self._opening is None:
@@ -226,7 +245,6 @@ class Level:
         elif self._opening.done() and self._welcome(number):
             # It starts with a keyframe, which is one for all.
             self._refreshed_at = self._loop.time()
-        return number
 
     async def opened(self) -> bool:
         """Wait for it. False: nothing to draw, the camera's own video will do.
@@ -253,14 +271,21 @@ class Level:
         """Have it sent to one more; False if the program does not run."""
         self.kbps = self._carried()
         _, senders = self._watchers[number]
-        join = Join(number, self.height, self.kbps, *senders)
-        return self._video.write(join_message(join))
+        if senders is None:
+            message = move_message(Move(number, self.height, self.kbps))
+        else:
+            message = join_message(Join(number, self.height, self.kbps, *senders))
+        return self._video.write(message)
 
     async def leave(self, number: int) -> None:
         """Send it to one less; after the last one it is not made any more."""
         if self._watchers.pop(number, None) is None:
             return
         self._video.write(leave_message(number))
+        await self._go_on()
+
+    async def _go_on(self) -> None:
+        """Go on for those who are left; end if there are none."""
         if self._watchers:
             self.adapt()
             return
@@ -395,6 +420,16 @@ class SharedVideo:
         levels = [each for each in self.levels if not each.full] or self.levels
         high_enough = (e for e in reversed(levels) if HEIGHTS[e.rank] >= height)
         return next(high_enough, levels[0])
+
+    def beside(self, level: Level) -> tuple[Level | None, Level | None]:
+        """Return the next smaller and the next larger one, if there is room."""
+        at = self.levels.index(level)
+        larger = self.levels[at - 1] if at else None
+        smaller = next(iter(self.levels[at + 1 :]), None)
+        return (
+            None if smaller is None or smaller.full else smaller,
+            None if larger is None or larger.full else larger,
+        )
 
     def next_number(self) -> int:
         """Return a number for somebody who joins."""

@@ -193,6 +193,9 @@ _JOIN_MESSAGE: Final = _COUNT.pack(0xFFFC)
 _LEAVE_MESSAGE: Final = _COUNT.pack(0xFFFB)
 # The next message is for the pictures of this height.
 _LEVEL_MESSAGE: Final = _COUNT.pack(0xFFFA)
+# And somebody who watches gets another size.
+_MOVE_MESSAGE: Final = _COUNT.pack(0xFFF9)
+_MOVE: Final = struct.Struct("<3I")
 
 
 class Refresh(NamedTuple):
@@ -227,6 +230,15 @@ class Join(NamedTuple):
     sound: Sequence[str]
 
 
+class Move(NamedTuple):
+    """Somebody who watches is to get another size."""
+
+    number: int
+    # As in ``Join``.
+    height: int
+    kbps: int
+
+
 def bitrate_message(kbps: int) -> bytes:
     """Change the bitrate."""
     return _BITRATE_MESSAGE + _NUMBER.pack(kbps)
@@ -246,6 +258,11 @@ def join_message(join: Join) -> bytes:
 def leave_message(number: int) -> bytes:
     """Send nothing more to somebody."""
     return _LEAVE_MESSAGE + _NUMBER.pack(number)
+
+
+def move_message(move: Move) -> bytes:
+    """Send somebody another size, from its next keyframe on."""
+    return _MOVE_MESSAGE + _MOVE.pack(*move)
 
 
 def _read_number(data: bytearray, message: bytes) -> int | None:
@@ -341,7 +358,33 @@ def read_dial(data: bytearray) -> Dial | None:
     return Dial(x, y, size, turns)
 
 
-type Message = Join | Leave | Refresh | Bitrate | Dial | list[Bitmap]
+type Message = Join | Move | Leave | Refresh | Bitrate | Dial | list[Bitmap]
+
+
+def _plain(
+    start: bytes, layout: struct.Struct, kind: Callable[..., Message]
+) -> Callable[[bytearray], Message | None]:
+    """Return what takes a message of numbers off the front, as those above do."""
+
+    def read(data: bytearray) -> Message | None:
+        end = len(start) + layout.size
+        if len(data) < end:
+            return None
+        message = kind(*layout.unpack_from(data, len(start)))
+        del data[:end]
+        return message
+
+    return read
+
+
+_READERS: Final[dict[bytes, Callable[[bytearray], Message | None]]] = {
+    KEYFRAME_MESSAGE: _plain(KEYFRAME_MESSAGE, struct.Struct(""), Refresh),
+    _BITRATE_MESSAGE: _plain(_BITRATE_MESSAGE, _NUMBER, Bitrate),
+    _LEAVE_MESSAGE: _plain(_LEAVE_MESSAGE, _NUMBER, Leave),
+    _MOVE_MESSAGE: _plain(_MOVE_MESSAGE, _MOVE, Move),
+    _JOIN_MESSAGE: read_join,
+    _DIAL_MESSAGE: read_dial,
+}
 
 
 class Messages:
@@ -371,21 +414,10 @@ class Messages:
         return len(block)
 
     def _next(self) -> Message | None:
-        data = self._data
-        if data.startswith(KEYFRAME_MESSAGE):
-            del data[: len(KEYFRAME_MESSAGE)]
-            return Refresh()
-        if data.startswith(_BITRATE_MESSAGE):
-            kbps = _read_number(data, _BITRATE_MESSAGE)
-            return None if kbps is None else Bitrate(kbps)
-        if data.startswith(_LEAVE_MESSAGE):
-            number = _read_number(data, _LEAVE_MESSAGE)
-            return None if number is None else Leave(number)
-        if data.startswith(_JOIN_MESSAGE):
-            return read_join(data)
-        if data.startswith(_DIAL_MESSAGE):
-            return read_dial(data)
-        return read_cards(data)
+        for start, read in _READERS.items():
+            if self._data.startswith(start):
+                return read(self._data)
+        return read_cards(self._data)
 
     def __iter__(self) -> Iterator[tuple[int, Message]]:
         """Go through what was said, once."""
@@ -695,16 +727,20 @@ def _headers(avcc: bytes) -> bytes:
 
 
 class FlvWriter:
-    """Wraps the encoder's pictures for ffmpeg."""
+    """Wraps the encoder's pictures for ffmpeg.
+
+    Every keyframe keeps its SPS and PPS, because another encoder may take over in
+    the middle of the video: ffmpeg would go on with those of the file header.
+    """
 
     def __init__(self) -> None:
         """Start with the file header."""
-        self._config = b""
+        self._began = False
 
     def wrap(self, coded: Coded) -> list[bytes | memoryview]:
         """Return a picture as FLV, in parts; nothing before the first keyframe."""
         if not coded.key and coded.data[:4] == START_CODE:
-            if not self._config:
+            if not self._began:
                 return []
             # The rest is one piece: ffmpeg finds further start codes itself.
             size = len(coded.data) - 4
@@ -713,22 +749,16 @@ class FlvWriter:
         nals = [nal for nal in _split(bytes(coded.data)) if nal]
         headers = {nal[0] & 0x1F: nal for nal in nals if nal[0] & 0x1F in (_SPS, _PPS)}
         out: list[bytes | memoryview] = []
-        if len(headers) == 2:  # noqa: PLR2004 - an SPS and a PPS
+        if len(headers) == 2 and not self._began:  # noqa: PLR2004 - SPS and PPS
             sps, pps = headers[_SPS], headers[_PPS]
             config = b"\1" + sps[1:4] + b"\xff\xe1" + len(sps).to_bytes(2) + sps
             config += b"\1" + len(pps).to_bytes(2) + pps
-            if config != self._config:
-                # Another encoder may take over in the middle of the video.
-                out = [] if self._config else [_FLV_HEADER]
-                out += _tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config)
-                self._config = config
-        if not self._config:
+            out = [_FLV_HEADER]
+            out += _tag(coded.ms, bytes((_AVC_KEY, 0, 0, 0, 0)), config)
+            self._began = True
+        if not self._began:
             return []
-        body = b"".join(
-            len(nal).to_bytes(4) + nal
-            for nal in nals
-            if nal[0] & 0x1F not in (_SPS, _PPS)
-        )
+        body = b"".join(len(nal).to_bytes(4) + nal for nal in nals)
         frame = _AVC_KEY if coded.key else _AVC_INTER
         return out + _tag(coded.ms, bytes((frame, 1, 0, 0, 0)), body)
 
@@ -2164,18 +2194,34 @@ class Viewer:
             self._pipes.append(program.stdin)
         self._writer = FlvWriter()
         self._start: int | None = None
+        # The last picture: when the camera took it, and the time it was given.
+        self._last = 0, -1
+        # Whether the next one is the first of another size.
+        self._moved = False
         # What is still to be told: that a picture was sent, and one of now.
         self._news = ["first", "live"]
 
-    def show(self, coded: Coded, *, live: bool) -> str | None:
-        """Send a picture; return news if there are any."""
-        if self._start is None and coded.key:
-            self._start = coded.ms
+    def move(self) -> None:
+        """Get ready for pictures of another size; the first is a keyframe."""
+        self._moved = True
+
+    def show(self, coded: Coded, taken: int, *, live: bool) -> str | None:
+        """Send a picture ``taken`` at that time; return news if there are any."""
         if self._start is None:
-            return None
-        parts = self._writer.wrap(coded._replace(ms=coded.ms - self._start))
+            if not coded.key:
+                return None
+            self._start = coded.ms
+        elif self._moved:
+            # Each size has a clock of its own, so go by that of the camera.
+            before, shown = self._last
+            self._start = coded.ms - shown - (taken - before)
+        self._moved = False
+        # A smaller size is made faster, so its first ones may be older.
+        ms = max(self._last[1] + 1, coded.ms - self._start)
+        parts = self._writer.wrap(coded._replace(ms=ms))
         if not parts:
             return None
+        self._last = taken, ms
         self._write(0, b"".join(parts))
         if self._news and (live or self._news[0] == "first"):
             return self._news.pop(0)
@@ -2217,13 +2263,20 @@ class Audience:
     def __init__(self) -> None:
         """Start with nobody."""
         self._viewers: dict[int, Viewer] = {}
+        # Those who get the video from its next keyframe on, and who sends them
+        # another one until then.
+        self._coming: dict[int, Audience] = {}
         # Whether the video is made for nobody as well: to try the chip.
         self.always = False
 
     @property
     def wanted(self) -> bool:
         """Whether the video is needed."""
-        return self.always or bool(self._viewers)
+        return self.always or bool(self._viewers or self._coming)
+
+    def __contains__(self, number: int) -> bool:
+        """Whether somebody gets this video now."""
+        return number in self._viewers
 
     def join(self, join: Join) -> None:
         """Send the video to one more."""
@@ -2232,21 +2285,45 @@ class Audience:
         except OSError as err:
             self._lost(join.number, err)
 
+    def expect(self, number: int, other: Audience) -> None:
+        """Take somebody over from another audience at the next keyframe."""
+        self._coming[number] = other
+
+    def forget(self, number: int) -> None:
+        """Do not take somebody over any more."""
+        self._coming.pop(number, None)
+
+    def _take_over(self) -> bool:
+        """Send the video to those who waited for it; False if nobody did."""
+        coming, self._coming = self._coming, {}
+        for number, other in coming.items():
+            if viewer := other._viewers.pop(number, None):  # noqa: SLF001
+                viewer.move()
+                self._viewers[number] = viewer
+        return bool(coming)
+
     def leave(self, number: int) -> None:
         """Send it to one less."""
+        self.forget(number)
         if viewer := self._viewers.pop(number, None):
             viewer.stop()
 
-    def show(self, coded: Coded, *, live: bool) -> None:
-        """Send everybody a picture; ``live`` if it is the one of now."""
+    def show(self, coded: Coded, taken: int, *, live: bool) -> bool:
+        """Send everybody a picture; ``live`` if it is the one of now.
+
+        ``taken`` is the camera's time. True if it is the first one for somebody
+        who had another size before.
+        """
+        moved = coded.key and self._take_over()
         for number, viewer in list(self._viewers.items()):
             try:
-                news = viewer.show(coded, live=live)
+                news = viewer.show(coded, taken, live=live)
             except OSError as err:
                 self._lost(number, err)
                 continue
             if news:
                 _tell({"news": news, "to": number})
+        return moved
 
     def hear(self, samples: bytes) -> None:
         """Send everybody the sound."""
@@ -2263,9 +2340,13 @@ class Audience:
 
     def disappoint(self, err: Exception) -> None:
         """Send everybody away: the chip cannot make this size as well."""
-        for number in list(self._viewers):
-            self.leave(number)
+        for number, audience in {
+            **dict.fromkeys(self._viewers, self),
+            **self._coming,
+        }.items():
+            audience.leave(number)
             _tell({"gone": number, "why": str(err), "room": False})
+        self._coming.clear()
 
     def end(self) -> None:
         """Let everybody see the last pictures."""
@@ -2417,12 +2498,15 @@ class Level:
         # of the camera is none.
         self._asked: float | None = None
 
-    def join(self, join: Join) -> None:
-        """Send this size to one more."""
+    def join(self, new: Join | Move, other: Level | None = None) -> None:
+        """Send this size to one more, or to one who gets that of ``other``."""
         if not self.audience.wanted:
             self._begin()
-        self.told(Bitrate(join.kbps))
-        self.audience.join(join)
+        self.told(Bitrate(new.kbps))
+        if isinstance(new, Join):
+            self.audience.join(new)
+        elif other:
+            self.audience.expect(new.number, other.audience)
         # It starts with a keyframe: now, not in two seconds.
         self.told(Refresh())
 
@@ -2486,12 +2570,14 @@ class Level:
             raise ChipError(msg)
         return len(self.held) - already
 
-    def send(self, now: float, *, live: bool) -> None:
-        """Send what is due."""
+    def send(self, now: float, *, live: bool) -> bool:
+        """Send what is due; True if somebody had another size before."""
+        moved = False
         while self.held and self.held[0][0] <= now:
             _, ms, coded = self.held.popleft()
-            self.audience.show(coded, live=live)
+            moved |= self.audience.show(coded, ms, live=live)
             self.pace.went(ms)
+        return moved
 
     def report(self, left_out: int) -> None:
         """Say how the video flows, every few seconds."""
@@ -2575,14 +2661,21 @@ class Relay:
                     self._inputs.pop(source, None)
             self._work(ready)
             now = time.monotonic()
-            for level in self._levels.values():
-                level.send(now, live=not self._source.behind)
-                level.report(self._source.left_out)
+            self._send(now)
             if self._asked is not None and now - self._asked >= STALL_S:
                 msg = "the video chip does not answer"
                 raise ChipError(msg)
             if ended and not due and now - self._heard >= DRAIN_S:
                 return
+
+    def _send(self, now: float) -> None:
+        """Send what is due."""
+        live, moved = not self._source.behind, False
+        for level in self._levels.values():
+            moved |= level.send(now, live=live)
+            level.report(self._source.left_out)
+        if moved:  # perhaps nobody watches the other size any more
+            self._arrange()
 
     # ------------------------------------------------- what is to be made ---
 
@@ -2597,12 +2690,27 @@ class Relay:
             match message:
                 case Join():
                     self._levels[message.height].join(message)
+                case Move():
+                    self._move(message)
                 case Leave():
                     for level in self._levels.values():
                         level.audience.leave(message.number)
                 case _:
                     self._levels[height].told(message)
         self._arrange()
+
+    def _move(self, move: Move) -> None:
+        """Send somebody another size, once that has a keyframe."""
+        new = self._levels[move.height]
+        for level in self._levels.values():
+            level.audience.forget(move.number)
+        for level in self._levels.values():
+            if move.number not in level.audience:
+                continue
+            if level is new:  # it was to get another one, but has not yet
+                level.told(Bitrate(move.kbps))
+            else:
+                new.join(move, level)
 
     def _arrange(self) -> None:
         """Make the sizes that somebody watches, and no others."""

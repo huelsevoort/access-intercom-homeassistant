@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable, Coroutine
 from typing import Any, Final
 
@@ -50,6 +51,8 @@ UNHEARD_S: Final = 3600.0
 CHECK_S: Final = 10.0
 # How often the bitrate follows how the video arrives.
 ADAPT_S: Final = 1.0
+# Changes of the size that diagnostics show.
+CHANGES: Final = 8
 
 
 class LiveView:
@@ -93,6 +96,8 @@ class LiveView:
         # When the first picture was sent and when the video was the one of now,
         # in seconds since the controller asked for it.
         self._moments: dict[str, float] = {}
+        # Which channel it got when, for as long as the picture may change.
+        self._channels: deque[tuple[float, str]] = deque(maxlen=CHANGES)
         self._restarts = 0
         self._started = self._loop.time()
         self._heard_at: float | None = None
@@ -109,7 +114,7 @@ class LiveView:
 
     async def start(self) -> bool:
         """Start sending; False if that failed, then nothing is left behind."""
-        self._shared.counters.newest = self
+        self._shared.counters.recent.appendleft(self)
         await self._shared.encoder.ready()
         if self._stopped:  # in the meantime
             return False
@@ -126,18 +131,22 @@ class LiveView:
     async def resize(self, config: dict[str, Any]) -> bool:
         """Keep the running stream unless a bigger picture is now needed.
 
-        iOS upgrades the size ~10 s into a session. A new stream is only started
-        when the picture grows, and the old one stops first: both use the same
-        ports. ``config`` holds only what changes, so it goes on top of the
-        first. False if there is no live view any more.
+        iOS upgrades the size ~10 s into a session. The chip can change it on the
+        way. Any other stream has to start anew, and the old one stops first: both
+        use the same ports. ``config`` holds only what changes, so it goes on top
+        of the first. False if there is no live view any more.
         """
         if self._stopped:  # it is just ending itself
             return False
+        before = self._wanted()
         self._config.update(config)
+        wanted = self._wanted()
         if self._level and self._making.on_chip:
-            wanted = self._level.video.level_for(self._height()).rank
-        else:
-            wanted = self._shared.sources().rank(self._source_for())
+            if self._rank < before:  # the connection carries no more
+                return True
+            level = self._level.video.level_for(self._height())
+            if wanted > self._rank and self._change(level):
+                return True
         if wanted <= self._rank or self._restarts >= MAX_RESTARTS:
             return True
         self._restarts += 1
@@ -167,7 +176,10 @@ class LiveView:
         return {
             "asked_for": self._asked_for(),
             "asked_for_kbps": tlv_int(self._config.get("v_max_bitrate"), 0),
+            "open": not self._stopped,
             "channel": CHANNELS[self._rank],
+            # When it got which one, in seconds since it was opened.
+            "channels": list(self._channels),
             "connection": str(self._connection),
             "other_network": self._shared.quality.is_other(
                 str(self._config.get("address", ""))
@@ -181,6 +193,8 @@ class LiveView:
             "from_buffer": level is not None and level.video.from_buffer,
             "seconds_until": self._moments,
             "kbps": level.kbps if level else None,
+            # What this connection alone would get.
+            "carries_kbps": self._bandwidth.kbps if self._bandwidth else None,
             "fps": level.fps if level else None,
             "pictures_missed": level.facts().missing if level else None,
             "chip": list(level.pace) if level else [],
@@ -207,6 +221,12 @@ class LiveView:
 
     def _source_for(self) -> str:
         return self._shared.sources().for_height(self._height())
+
+    def _wanted(self) -> int:
+        """Return the rank of the channel that was asked for."""
+        if self._level and self._making.on_chip:
+            return self._level.video.level_for(self._height()).rank
+        return self._shared.sources().rank(self._source_for())
 
     async def _begin(self) -> bool:
         """Start sending the right size, made by whoever can."""
@@ -280,6 +300,27 @@ class LiveView:
         self._moments.setdefault(news, seconds)
         if news == "first" and self._adapting is None and not self._stopped:
             self._adapting = self._loop.call_later(ADAPT_S, self._adapt)
+
+    def _fit(self, bandwidth: Bandwidth, level: Level) -> None:
+        """Change to a size that suits what the connection carries."""
+        smaller, larger = level.video.beside(level)
+        if smaller and bandwidth.too_little(smaller.full_kbps):
+            self._change(smaller)
+        elif larger and larger.rank <= self._wanted() and bandwidth.plenty():
+            self._change(larger)
+
+    def _change(self, level: Level) -> bool:
+        """Show another size from its next keyframe on; False if there is none."""
+        old, number, bandwidth = self._level, self._number, self._bandwidth
+        if old is None or number is None or bandwidth is None:
+            return False
+        if "first" not in self._moments or old.find(number) is not self:
+            return False  # it just starts, or ends
+        bandwidth.resize(level.full_kbps)
+        self._level, self._rank = level, level.rank
+        level.take(number, old)
+        self._tell()
+        return True
 
     def video_ended(self, *, again: bool) -> None:
         """Go on with another video if that may help."""
@@ -374,6 +415,8 @@ class LiveView:
         if self._connection is not Connection.HOME:
             size += f" ({self._connection})"
         channel = CHANNELS[self._rank]
+        seconds = round(self._loop.time() - self._started, 1)
+        self._channels.append((seconds, channel))
         how = " (info cards)" if self._cards else ""
         if self._making in (Making.NIGHT, Making.CHIP_NIGHT):
             how += " (night picture)"
@@ -449,6 +492,7 @@ class LiveView:
         lost = self._reception.take_loss() if self._reception else None
         if self._number is not None and self._bandwidth and self._level:
             self._bandwidth.adapt(lost)
+            self._fit(self._bandwidth, self._level)
             self._level.adapt()
 
     def _heard(self) -> None:

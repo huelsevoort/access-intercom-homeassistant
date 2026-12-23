@@ -17,7 +17,7 @@ import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
-from itertools import count, cycle, pairwise
+from itertools import count, cycle, groupby, pairwise
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -574,12 +574,12 @@ def test_one_video_for_everybody(
     pictures = coded_pictures(video())
     keys = [index for index, coded in enumerate(pictures) if coded.key]
     assert keys == [0, 12]
-    audience.show(pictures[0], live=False)
+    audience.show(pictures[0], pictures[0].ms, live=False)
     audience.hear(b"ab")
-    audience.show(pictures[1], live=True)
+    audience.show(pictures[1], pictures[1].ms, live=True)
     audience.join(watcher(2, second, other))
     for coded in pictures[2:14]:
-        audience.show(coded, live=True)
+        audience.show(coded, coded.ms, live=True)
     audience.hear(b"cd")
     audience.end()
     assert sound.read_bytes() == b"abcd"
@@ -611,14 +611,14 @@ def test_who_leaves_or_fails_costs_nobody_else_the_video(
     programs = [p for v in audience._viewers.values() for p in v._programs]
     programs[-1].wait()
     audience.hear(b"sound")
-    audience.show(pictures[0], live=True)
+    audience.show(pictures[0], pictures[0].ms, live=True)
     audience.leave(2)
     audience.leave(2)
     with contextlib.suppress(BlockingIOError):
         while True:
             os.write(audience._viewers[4]._pipes[0].fileno(), bytes(1 << 16))
     for coded in pictures[1:]:
-        audience.show(coded, live=True)
+        audience.show(coded, coded.ms, live=True)
     assert list(audience._viewers) == [3]
     audience.end()
     for program in programs:
@@ -683,6 +683,27 @@ def test_a_controller_that_is_gone_does_not_end_the_way() -> None:
     way.wait()
 
 
+def unpacked(packets: Sequence[bytes]) -> bytes:
+    """Return the H.264 that came in these RTP packets (RFC 6184)."""
+    out = bytearray()
+    for packet in packets:
+        data = packet[12:]
+        kind = data[0] & 0x1F
+        if kind == 24:  # several small ones
+            at = 1
+            while at < len(data):
+                size = int.from_bytes(data[at : at + 2])
+                out += chip.START_CODE + data[at + 2 : at + 2 + size]
+                at += 2 + size
+        elif kind == 28:  # a part of a large one
+            if data[1] & 0x80:
+                out += chip.START_CODE + bytes((data[0] & 0xE0 | data[1] & 0x1F,))
+            out += data[2:]
+        else:
+            out += chip.START_CODE + data
+    return bytes(out)
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
 def test_a_controller_gets_every_packet(
     controller: socket.socket, monkeypatch: pytest.MonkeyPatch
@@ -701,30 +722,40 @@ def test_a_controller_gets_every_packet(
     address, port, video_, _ = chip_viewer(config, restarts=1, ffmpeg=real)
     viewer = chip.Viewer(chip.Join(1, 128, 6000, address, port, video_, []))
     for coded in coded_pictures(video()):
-        viewer.show(coded, live=True)
+        viewer.show(coded, coded.ms, live=True)
+    # The rest is smaller, and its times are its own.
+    viewer.move()
+    for coded in coded_pictures(video((48, 64), start=7000)):
+        taken = coded.ms - 7000 + 400 + FRAMES * 40
+        viewer.show(coded, taken, live=True)
     viewer.end()
     viewer.wait()
     controller.setblocking(False)
     srtp = pylibsrtp.Session(
         pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_INBOUND)
     )
-    numbers, ends = [], 0
+    packets = []
     with contextlib.suppress(BlockingIOError):
         while data := controller.recv(2048):
             if data[1] in RTCP_TYPES:
                 continue
-            packet = srtp.unprotect(data)
-            numbers.append(int.from_bytes(packet[2:4]))
-            ends += packet[1] >> 7
+            packets.append(srtp.unprotect(data))
+    numbers = [int.from_bytes(packet[2:4]) for packet in packets]
     assert numbers == list(range(RTP_SEQ_STEP, RTP_SEQ_STEP + len(numbers)))
-    assert ends == FRAMES
+    # The last packet of each picture is marked, and says when it is shown.
+    times = [int.from_bytes(each[4:8]) for each in packets if each[1] >> 7]
+    assert {(b - a) % (1 << 32) for a, b in pairwise(times)} == {40 * 90}
+    decoder: Any = av.CodecContext.create("h264", "r")
+    stream = decoder.parse(unpacked(packets)) + decoder.parse(b"") + [None]
+    shown = [frame for each in stream for frame in decoder.decode(each)]
+    assert [each.height for each in shown] == [128] * FRAMES + [64] * FRAMES
 
 
-def written(name: Path) -> None:
+def written(name: Path, count: int = 12) -> None:
     """Wait until somebody has everything: who leaves is stopped at once."""
     for _ in range(200):
         with contextlib.suppress(av.FFmpegError):
-            if len(frames(name.read_bytes())) >= 12:
+            if len(frames(name.read_bytes())) >= count:
                 return
         time.sleep(0.05)
 
@@ -750,8 +781,7 @@ class Program:
             self.relay._decode(picture)
             for _ in range(3):
                 work(self.relay, self.kernel)
-                for level in self.relay._levels.values():
-                    level.send(float("inf"), live=True)
+                self.relay._send(float("inf"))
 
     def end(self) -> None:
         for level in self.relay._levels.values():
@@ -815,6 +845,73 @@ def test_every_size_is_made_while_somebody_watches(
     assert int(shown[0][-1][1][80, 40]) < 20
     assert int(shown[3][-1][1][40, 20]) > 190
     assert not [line for line in news(capfd) if "gone" in line]
+
+
+def sizes(name: Path) -> list[tuple[int, int]]:
+    """When somebody got which size: times and heights."""
+    return [(ms, planes.shape[0] * 2 // 3) for ms, planes in frames(name.read_bytes())]
+
+
+def test_somebody_gets_another_size_without_a_gap(
+    kernel: FakeKernel, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    program = Program(kernel, 128, 64)
+    names = [tmp_path / name for name in ("weak", "strong")]
+    weak, strong = (watcher(i + 1, n) for i, n in enumerate(names))
+    program.tell(chip.join_message(weak), chip.join_message(strong))
+    program.feed(0, 6)
+    program.tell(chip.move_message(chip.Move(1, 64, 540)))
+    program.feed(6, 12)
+    large, small = kernel.opened["encoder"]
+    assert small.controls[chip.BITRATE] == 540_000
+    assert large.fd in kernel.devices
+    program.tell(chip.move_message(chip.Move(1, 128, 5000)))
+    program.feed(12, 16)
+    assert small.fd not in kernel.devices
+    assert large.controls[chip.BITRATE] == 5_000_000
+    # The last one of a size takes it along.
+    program.tell(chip.leave_message(2), chip.move_message(chip.Move(1, 64, 540)))
+    program.feed(16, 24)
+    assert large.fd not in kernel.devices
+    program.end()
+    got = sizes(names[0])
+    times = [ms for ms, _ in got]
+    # The first one of a new size may show the same as the last of the old one.
+    assert times[-1] == (FRAMES - 1) * 40
+    assert {b - a for a, b in pairwise(times)} <= {40, 1, 39}
+    changes = [height for height, _ in groupby(height for _, height in got)]
+    assert changes == [128, 64, 128, 64]
+    # Nobody else notices.
+    others = sizes(names[1])
+    assert others == [(i * 40, 128) for i in range(len(others))]
+    assert len(others) >= 15
+    assert not [line for line in news(capfd) if "gone" in line]
+
+
+def test_who_waits_for_another_size_may_change_their_mind(
+    kernel: FakeKernel, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    program = Program(kernel, 128, 64)
+    stays, leaves = tmp_path / "stays", tmp_path / "leaves"
+    program.tell(chip.join_message(watcher(1, stays)))
+    program.tell(chip.join_message(watcher(2, leaves)))
+    program.feed(0, 4)
+    to_small = [chip.move_message(chip.Move(number, 64, 540)) for number in (1, 2)]
+    back = chip.move_message(chip.Move(1, 128, 3000))
+    program.tell(*to_small, back, chip.leave_message(2))
+    # Nobody has that number.
+    program.tell(chip.move_message(chip.Move(9, 64, 540)))
+    assert len(kernel.opened["encoder"]) == 1
+    assert kernel.opened["encoder"][0].controls[chip.BITRATE] == 3_000_000
+    program.feed(4, 24)
+    written(stays, FRAMES)
+    # The chip has no room for the other size.
+    kernel.odd = 16
+    program.tell(to_small[0])
+    program.end()
+    assert sizes(stays) == [(i * 40, 128) for i in range(FRAMES)]
+    (told,) = [line for line in news(capfd) if "gone" in line]
+    assert (told["gone"], told["room"]) == (1, False)
 
 
 def test_the_second_size_of_a_picture_processor_goes_on_without_the_first(
