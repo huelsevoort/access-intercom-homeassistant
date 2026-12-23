@@ -41,7 +41,8 @@ PREBUFFER_MS: Final = 4000
 # the advertised 4 s, clips started with the person already at the door. With
 # the way to the keyframe before, it is 5 to 10 s. Not more: Scrypted, which also
 # sends up to 10 s, notes that hubs hang up on too much of it at once.
-# The owner can choose another time.
+# The owner can choose another time. Tried with 10 s: the hub took it all, but
+# of 28 s Apple Home showed 20, and cut now the beginning, now the end.
 REPLAY_S: Final = 5.0
 # A recording never runs longer than this, even if the hub keeps asking.
 MAX_RECORDING_S: Final = 180.0

@@ -105,7 +105,7 @@ On the page of the integration, select the gear (**Configure**). If you have add
 | Motion sensitivity | 50 | From 1 to 100. A higher number reacts to smaller things in the picture. At 50, a person at the other end of a yard is large enough. |
 | Motion zones and events | Whole picture, no events | Where motion counts and what it sets off, see [Motion zones and events](#motion-zones-and-events). Saving there turns motion detection on. |
 | Motion stays on for | 20 s | How long motion stays on after the last movement (5 to 120 s). A longer time makes recordings in Apple Home longer. |
-| Recordings begin before the event by | 5 s | How far recordings go back, at least (0 to 10 s). Video can only begin at certain points, so it is up to 5 seconds more. |
+| Recordings begin before the event by | 5 s | How far recordings go back, at least (0 to 10 s). Video can only begin at certain points, so it is up to 5 seconds more. The Home hub accepts 10 s, but Apple Home shortens recordings itself, at the beginning or the end, so 5 s is usually best. |
 | Night picture | Off | Makes the picture in Apple Home brighter in the dark. Takes a lot of processor time, see [Night picture](homekit.md#night-picture). |
 | Live view quality | Automatic | How large the live view is, separately for at home and away, see [Live view quality](homekit.md#live-view-quality) |
 | Picture settings | Off | Brightness, contrast, colours and more for day and night, by hand or automatic, see [Picture settings](homekit.md#picture-settings) |

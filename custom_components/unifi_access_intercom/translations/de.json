@@ -425,7 +425,7 @@
           "motion_detection": "Beobachtet den kleinen Kanal der Intercom auf Bewegung: fügt einen Bewegungsmelder hinzu und lässt HomeKit-Klingeln auch ohne Klingeln aufnehmen. Kostet etwas CPU.",
           "motion_sensitivity": "Höher reagiert auf kleinere Änderungen im Bild.",
           "motion_hold_s": "Nach der letzten Bewegung. Eine längere Zeit macht Aufnahmen in Apple Home länger und ergibt weniger, dafür längere Clips.",
-          "recording_lead_s": "Mindestens so lange. Das Video kann nur an bestimmten Stellen beginnen, deshalb sind es bis zu 5 Sekunden mehr.",
+          "recording_lead_s": "Mindestens so lange. Das Video kann nur an bestimmten Stellen beginnen, deshalb sind es bis zu 5 Sekunden mehr. Apple Home kürzt Aufnahmen selbst, mehr als 5 Sekunden sind deshalb selten zu sehen.",
           "night_picture": "Entrauscht die HomeKit-Live-Ansicht und die Vorschaubilder bei Dunkelheit und hellt sie auf. Solange jemand zusieht, kostet die Live-Ansicht auf einem Raspberry Pi 4 etwa zwei CPU-Kerne. Dort bekommt es jedes Gerät, das zusieht. Auf anderen Rechnern bekommt es nur eine Live-Ansicht gleichzeitig. HKSV-Aufnahmen bleiben unverändert. Nach ein bis zwei Tagen zeigen Vorschaubilder nachts auch feine Kanten von Dächern, Zäunen und Pflaster, die tagsüber gelernt wurden, außer dort, wo etwas davor ist. Diese Kanten sind kein Beweis dafür, was nachts dort war."
         }
       },
