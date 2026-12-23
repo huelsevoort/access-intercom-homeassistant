@@ -1002,7 +1002,10 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         # Only one view at a time; the next one is copied.
         assert await acc.start_stream(second, LIVE_CONFIG)
         assert RTSPS_URL in await newest(2)
-        assert homekit.pictures._night_live()
+        assert homekit._night_live()
+        for asks in (homekit.pictures, homekit.look, homekit.day_detail):
+            assert asks is not None
+            assert asks._night_live == homekit._night_live
         diagnostics = homekit.as_diagnostics()
         assert diagnostics["night_picture"] == {
             "dark": True,
@@ -1024,7 +1027,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
         }
         await acc.stop_stream(first)
         assert not homekit.encoder.active
-        assert not homekit.pictures._night_live()
+        assert not homekit._night_live()
         await acc.stop_stream(second)
         # A small view is filtered on the low channel.
         assert await acc.start_stream(first, {**LIVE_CONFIG, "height": 360})

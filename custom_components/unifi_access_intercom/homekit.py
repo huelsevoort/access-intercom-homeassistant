@@ -321,6 +321,7 @@ class HomeKitDoorbells:
             self.pictures.to_learn_from,
             night_filter=bool(subentries)
             and bool(self.entry.options.get(CONF_NIGHT_PICTURE, False)),
+            night_live=self._night_live,
             door=entry_crop(self.entry),
         )
         self._unsubs.append(
@@ -382,9 +383,7 @@ class HomeKitDoorbells:
             if self.protect.configured
             else None,
             dark=lambda: self.encoder is not None and self.encoder.dark,
-            night_live=lambda: (
-                self.encoder is not None and self.encoder.active and self.encoder.dark
-            ),
+            night_live=self._night_live,
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,
@@ -427,6 +426,7 @@ class HomeKitDoorbells:
                 self._sun_elevation,
                 pictures.to_learn_from,
                 partial(async_dispatcher_send, self.hass, learning_signal(self.entry)),
+                night_live=self._night_live,
             )
             await self.day_detail.async_start()
 
@@ -437,6 +437,10 @@ class HomeKitDoorbells:
 
     def _is_dark(self) -> bool:
         return self._sun_elevation() < DARK_SUN_ELEVATION
+
+    def _night_live(self) -> bool:
+        """Whether somebody watches the night picture, which takes most of the CPU."""
+        return self.encoder is not None and self.encoder.active and self.encoder.dark
 
     async def _async_follow_night(self, _now: datetime | None = None) -> None:
         """Keep the last seconds of the medium channel ready while it is dark.

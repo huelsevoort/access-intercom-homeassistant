@@ -147,18 +147,21 @@ class PictureLook:
         take: Callable[[int], Awaitable[tuple[bytes, bool]]],
         *,
         night_filter: bool,
+        night_live: Callable[[], bool] = lambda: False,
         door: Crop | None = None,
     ) -> None:
         """``take`` returns a picture without a look, and if it is a night one.
 
         ``night_filter`` says whether pictures get the night look in the dark,
-        ``door`` which part of the picture matters most.
+        ``night_live`` whether a live view has it now, ``door`` which part of
+        the picture matters most.
         """
         self._hass = hass
         self.settings = settings
         self._is_dark = is_dark
         self._take = take
         self._night_filter = night_filter
+        self._night_live = night_live
         self._door = door or DOOR
         self._found: dict[Period, Look] = {}
         self._samples: dict[Period, tuple[float, bytes]] = {}
@@ -204,7 +207,9 @@ class PictureLook:
         auto = self.settings.of(period).mode is Mode.AUTO
         taken = self._samples.get(period)
         age = dt_util.utcnow().timestamp() - taken[0] if taken else SAMPLE_S
-        if self._busy or not (auto or age >= SAMPLE_S):
+        # Each look costs a live night picture a few of its pictures.
+        often = auto and not self._night_live()
+        if self._busy or not (often or age >= SAMPLE_S):
             return
         self._busy = True
         try:
