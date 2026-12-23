@@ -47,6 +47,7 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     tlv_int,
     url_host,
 )
+from custom_components.unifi_access_intercom.hap.look import Look
 from custom_components.unifi_access_intercom.hap.motion import (
     MotionDetector,
     spot_for_sensitivity,
@@ -1020,29 +1021,34 @@ def test_the_first_picture_of_a_live_night_picture_is_soon_forgotten() -> None:
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
-def test_the_night_picture_of_the_high_channel_keeps_fine_detail() -> None:
+def test_the_night_picture_of_the_high_channel_is_only_denoised() -> None:
     """The real filter, which gets its pictures from the video chip."""
-    command = fine_night_command(HIGH, heights=[128], gain_db=0)
+    look = Look(denoise=50)
+    command = fine_night_command(HIGH, heights=[128], gain_db=0, look=look)
     assert command[command.index("--raw") + 1] == "96x128"
+    assert command[command.index("--tone") + 1] == look.tone_for_chip(night=True)
     camera = command[command.index("--") + 1 :]
     assert HIGH in camera
     assert "copy" in camera
-    filters = json.loads(command[command.index("--filter") + 1])
-    # Something rough that does not move, in the dark.
-    rough = np.full((192, 96), 128, np.uint8)
-    rough[:128] = np.random.default_rng(1).integers(22, 27, (128, 96))
-
-    def detail(look: str) -> float:
-        filters[filters.index("-vf") + 1] = look
-        out = subprocess.run(  # noqa: S603
-            filters, input=rough.tobytes() * 20, check=True, capture_output=True
-        ).stdout
-        # One for each: the program gives them the camera's times.
-        shown = np.frombuffer(out, np.uint8).reshape(20, 192, 96)
-        return float(shown[-1, :128].std())
-
-    fine = detail(filters[filters.index("-vf") + 1])
-    assert fine > 2 * detail(night_look(live=True))
+    # Something rough that does not move, and grain that is new in every picture.
+    rng = np.random.default_rng(1)
+    still = np.full((30, 192, 96), 128, np.int16)
+    still[:, :128] = rng.integers(80, 100, (128, 96))
+    grain = still.copy()
+    grain[:, :128] += rng.integers(-15, 16, (30, 128, 96), np.int16)
+    out = subprocess.run(  # noqa: S603
+        json.loads(command[command.index("--filter") + 1]),
+        input=grain.astype(np.uint8).tobytes(),
+        check=True,
+        capture_output=True,
+    ).stdout
+    # One for each: the program gives them the camera's times.
+    shown = np.frombuffer(out, np.uint8).reshape(30, 192, 96)[-1, :128]
+    before, after = (
+        np.abs(p - still[0, :128]).mean() for p in (grain[-1, :128], shown)
+    )
+    assert after < before / 2
+    assert abs(float(shown.mean()) - 90) < 1
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")

@@ -1269,18 +1269,23 @@ def with_filter(program: str = BRIGHTER, wait: float = 0) -> tuple[str, ...]:
 def test_the_chip_decodes_what_ffmpeg_filters(
     run: Any, kernel: FakeKernel, monkeypatch: pytest.MonkeyPatch, height: int
 ) -> None:
-    """The night picture of the high channel: smaller, then filtered, then cards."""
+    """The night picture of the high channel.
+
+    The chip makes it smaller and brighter, once. Then come the filter and the cards.
+    """
     monkeypatch.setattr(chip, "MOST_FILTERED", FRAMES)
     card = chip.cards_message([bitmap(at=(0, height // 2))])
     large = video((384, 512), grey=100)
-    code, out = run(large, card, *with_filter(), "--heights", str(height))
+    options = ("--tone", Look(brightness=30).tone_for_chip() or "")
+    code, out = run(large, card, *with_filter(), *options, "--heights", str(height))
     assert code == 0
     pictures = frames(out)
+    bright = 20 + 16 + 219 * Look(brightness=30).tone((100 - 16) / 219)
     # They keep the camera's own times.
     assert [ms for ms, _ in pictures] == [i * 40 for i in range(FRAMES)]
     for _, shown in pictures:
         assert shown.shape == (height * 3 // 2, height * 3 // 4)
-        assert abs(int(shown[height // 4, 20]) - 120) < 4
+        assert abs(int(shown[height // 4, 20]) - bright) < 4
         assert abs(int(shown[height // 2 + 10, 20]) - 16) < 4
     assert len(kernel.opened["decoder"]) == 1
 

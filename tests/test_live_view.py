@@ -484,7 +484,7 @@ async def test_with_cards(
     assert "scale=-2:1024" in await filters()
 
     shared.look = lambda: Look(denoise=50)
-    assert "hqdn3d=12:9:12:9" in await filters()
+    assert "hqdn3d=12:0:12:0" in await filters()
 
     # Cards that cannot be drawn never cost the picture.
     monkeypatch.setattr(drawing, "place_cards", MagicMock(side_effect=OSError))
@@ -1290,7 +1290,7 @@ async def test_devices_share_the_night_picture(
     assert used[:6] == ["--fps", "15", "--heights", "1280x480", "--raw", "960x1280"]
     assert MEDIUM in used
     assert "fps=15,scale=960:1280," in (filters := used[used.index("-vf") + 1])
-    assert "hqdn3d=12:9:12:9" in filters
+    assert "hqdn3d=12:0:12:0" in filters
     assert "--tone" not in used
     assert "(info cards) (night picture) (video chip)" in notes[-1]
     second = view(height=1600)

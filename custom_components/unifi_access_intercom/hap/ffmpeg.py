@@ -21,7 +21,14 @@ from typing import Final, NamedTuple
 
 from .chip import HERE, PACE, PORT, SOUND
 from .crop import Crop
-from .look import LIMIT, NEUTRAL, Look
+from .look import (
+    LIMIT,
+    NEUTRAL,
+    NIGHT_BLACK,
+    NIGHT_COLOUR,
+    NIGHT_EXPONENT,
+    Look,
+)
 from .redact import redact
 
 SRTP_SUITE: Final = "AES_CM_128_HMAC_SHA1_80"
@@ -233,8 +240,9 @@ NIGHT_MAX_KBPS: Final = 4000
 # moves), smooth the colour stripes, lift the shadows, then take the rest of
 # the grain, which shows only now. The lift is in 10 bit against banding.
 # Values tuned on a real night recording of the Intercom.
-_NIGHT_LIFT: Final = "pow(max((val-64)/876-0.015,0)/0.985,0.4)"
-_NIGHT_COLOUR: Final = 1.5
+_NIGHT_LIFT: Final = (
+    f"pow(max((val-64)/876-{NIGHT_BLACK},0)/{1 - NIGHT_BLACK:g},{NIGHT_EXPONENT})"
+)
 # How strongly that filter denoises: within a picture (brightness, colour) and
 # over time (the same). It leans on what it has seen, which is nothing when a live
 # view starts: the first picture stayed visible for seconds, and the camera
@@ -242,26 +250,27 @@ _NIGHT_COLOUR: Final = 1.5
 # more within the picture, from the picture with this number on. That is free.
 # Values tuned on three minutes of a real night, at three starts.
 _DENOISE: Final = (2, 4, 15, 25)
-# The high channel is good enough to smooth less within a picture. On three
-# minutes of a real night that left 73 % of its fine detail, instead of 15 % of
-# the medium channel, with hardly more grain.
-_DENOISE_FINE: Final = (0.5, 4, 15, 25)
 _STARTING: Final[dict[int, tuple[float, float, float, float]]] = {
     0: (12, 4, 1, 1.7),
     2: (8, 4, 2, 3.3),
     4: (5, 4, 4, 6.7),
     6: (3, 4, 4, 6.7),
     8: (2, 4, 8, 13),
+    16: _DENOISE,
 }
-_STARTED: Final = 16
+# If the video chip has lifted the shadows already, the grain is larger. But then
+# 8 bit are enough, and the processor only has to denoise. It does so twice, which
+# leaves less grain than once and strongly. It learns no faster at the start, as
+# the high channel has no such blocks. Tuned on three minutes of a real night.
+_DENOISE_FINE: Final = ((1, 20, 30, 60), (1, 20, 30, 10))
 
 
-def _denoise_from_start(usual: tuple[float, ...]) -> str:
+def _denoise_from_start() -> str:
     """Return the filter that denoises over time, for a video that starts now."""
     names = "luma_spatial", "chroma_spatial", "luma_tmp", "chroma_tmp"
     changes: list[str] = []
-    last = usual
-    for number, values in [*_STARTING.items(), (_STARTED, usual)]:
+    last: tuple[float, ...] = _DENOISE
+    for number, values in _STARTING.items():
         orders = ",".join(
             f"hqdn3d@time {name} {value}"
             for name, value, old in zip(names, values, last, strict=True)
@@ -271,35 +280,36 @@ def _denoise_from_start(usual: tuple[float, ...]) -> str:
         changes.append(f"{max(0, number - 0.5) / NIGHT_FPS:.3f} {orders}")
         last = values
     # An FFmpeg that cannot change the filter goes on with the usual values.
-    return f"sendcmd=c='{';'.join(changes)}',hqdn3d@time={_options(usual)}"
+    usual = ":".join(map(str, _DENOISE))
+    return f"sendcmd=c='{';'.join(changes)}',hqdn3d@time={usual}"
 
 
-def _options(values: Sequence[float]) -> str:
-    return ":".join(f"{value:g}" for value in values)
+def _denoise_fine(look: Look) -> str:
+    """Return all that ffmpeg does to pictures which the video chip has lifted."""
+    more = 1 + look.denoise / LIMIT
+    return ",".join(
+        "hqdn3d=" + ":".join(f"{value * more:g}" for value in strength)
+        for strength in _DENOISE_FINE
+    )
 
 
-def night_look(
-    look: Look = NEUTRAL, *, still: bool = False, live: bool = False, fine: bool = False
-) -> str:
+def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False) -> str:
     """Return the night picture's filters, with the owner's look in them.
 
     A Pi 4 has hardly any time left for more in a ``live`` view. So the look
     only changes what the filters do anyway, and sharpening is left out there:
     it would take a third longer. A ``still`` has no other pictures to average
-    with and is smoothed in itself. ``fine``: it is made of the high channel.
+    with and is smoothed in itself.
     """
     more = 1 + look.denoise / LIMIT
-    usual = _DENOISE_FINE if fine else _DENOISE
-    first = f"hqdn3d={_options(usual)}"
-    # The colours take 6 also where nothing is said.
-    grain = (2 if fine else 8, 6, 8, 6)
-    last = f"hqdn3d={_options([value * more for value in grain])}"
+    first = f"hqdn3d={':'.join(map(str, _DENOISE))}"
+    last = f"hqdn3d={8 * more:g}:0:{8 * more:g}:0"
     if live:
-        first = _denoise_from_start(usual)
+        first = _denoise_from_start()
     elif still:
         first, last = "hqdn3d=8:8:0:0", f"nlmeans=s={5 * more:g}:p=7:r=11"
     u, v = (
-        f"{512 + 4 * move:g}+(val-512)*{_NIGHT_COLOUR * look.colour:g}"
+        f"{512 + 4 * move:g}+(val-512)*{NIGHT_COLOUR * look.colour:g}"
         for move in look.typical_cast
     )
     level = f"64+876*{look.tone_expression(_NIGHT_LIFT)}"
@@ -534,7 +544,8 @@ def fine_night_command(  # noqa: PLR0913
 ) -> list[str]:
     """Return a night picture of the high channel, which the chip decodes.
 
-    ffmpeg only filters, the rest is as in ``chip_command``.
+    It also makes it smaller and lifts the shadows, with the owner's look, and
+    ffmpeg only denoises. The rest is as in ``chip_command``.
     """
     camera, more = _coded_camera(source, gain_db, ffmpeg, hasty=hasty, start=start)
     return _fine_night(camera, heights, ffmpeg, look, more)
@@ -552,9 +563,12 @@ def _fine_night(
         *(ffmpeg, *QUIET, "-probesize", "32", "-analyzeduration", "0"),
         *("-f", "rawvideo", "-pixel_format", "yuv420p"),
         *("-video_size", _numbers(size), "-framerate", str(NIGHT_FPS), "-i", "pipe:0"),
-        *("-vf", night_look(look, live=True, fine=True), *NIGHT_OUTPUT),
+        *("-vf", _denoise_fine(look)),
+        *NIGHT_OUTPUT,
     ]
-    return _night(camera, size, heights, ["--filter", json.dumps(filters), *more])
+    tone = look.tone_for_chip(night=True)
+    chip = ["--filter", json.dumps(filters), "--tone", tone, *more]
+    return _night(camera, size, heights, chip)
 
 
 def _in_time(began: float) -> str:

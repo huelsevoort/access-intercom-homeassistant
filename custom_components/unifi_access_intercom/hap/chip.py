@@ -20,9 +20,9 @@ then decodes what came since faster than it was taken, until the picture is the
 one of now, and goes over to the camera's own video (``Splice``).
 
 The night picture needs filters that the chip does not have. ffmpeg has them, and
-gets the pictures from the chip, already decoded and smaller (``--filter``)::
+gets the pictures from the chip, decoded, smaller and brighter (``--filter``)::
 
-    ffmpeg (camera) -> decoder -> size -> ffmpeg (filters) -> size -> cards -> ...
+    ffmpeg (camera) -> decoder -> size, tone -> ffmpeg (filters) -> size -> ...
 
 Without that, ffmpeg does all of it on the processor and hands over finished
 pictures (``--raw`` alone). It then reads the buffer itself.
@@ -2097,15 +2097,24 @@ class Decoder(Source):
 class Cleaned(Filtered):
     """The camera's own video, filtered by ffmpeg but decoded by the chip.
 
-    To decode the full size and make it smaller takes the processor of a Pi 4
-    1.1 cores, more than the filters of the night picture. The chip does both on
-    the side. A thread writes to ffmpeg, because no pipe takes a whole picture.
+    To decode the full size, make it smaller and lift the shadows takes the
+    processor of a Pi 4 more than a core. The chip does all of that on the side,
+    so ffmpeg only denoises. A thread writes to it, because no pipe takes a whole
+    picture.
     """
 
     def __init__(
-        self, decoder: Decoder, small: Shape, ffmpeg: subprocess.Popen[bytes], fps: int
+        self,
+        decoder: Decoder,
+        small: Shape,
+        ffmpeg: subprocess.Popen[bytes],
+        fps: int,
+        tone: Tone = AS_IT_IS,
     ) -> None:
-        """``ffmpeg`` takes and gives pictures of the size ``small``."""
+        """``ffmpeg`` takes and gives pictures of the size ``small``.
+
+        They get their ``tone`` before that.
+        """
         super().__init__(small)
         if small.line != small.width:
             msg = f"ffmpeg cannot filter pictures {small.width} wide here"
@@ -2113,6 +2122,7 @@ class Cleaned(Filtered):
         # Encoders may only take what memory the decoder has left.
         self.shape = None
         self._small = small
+        self._tone = tone
         self._decoder = decoder
         self._scaler: Toner | None = None
         self._scaled: Toned | None = None
@@ -2162,7 +2172,7 @@ class Cleaned(Filtered):
         pictures = list(self._decoder.work(ready))
         if self._scaler is None and self._decoder.shape:
             self._scaler = Toner(
-                *(toners()[1], AS_IT_IS, self._decoder.shape, self._decoder),
+                *(toners()[1], self._tone, self._decoder.shape, self._decoder),
                 [self._small],
             )
             self._scaled = self._scaler.open(0)
@@ -3130,7 +3140,8 @@ def _set_up(
             return source, levels, RawReader(width, height, options.fps)
     source = decoder = Decoder(find_devices(DECODER)[0], catch_up=bool(options.start))
     if cleaner:
-        source = Cleaned(decoder, shape, cleaner, options.fps)
+        source = Cleaned(decoder, shape, cleaner, options.fps, options.tone)
+        options.tone = AS_IT_IS  # once is enough
     return source, levels, FlvReader()
 
 

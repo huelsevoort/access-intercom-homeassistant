@@ -134,6 +134,31 @@ def test_the_chip_comes_close_with_one_curve(look: Look) -> None:
     assert np.abs(colours - 128 - away * look.colour).max() < 3.5
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize("look", [Look(), Look(brightness=30, contrast=20, denoise=40)])
+def test_the_chip_lifts_the_night_like_the_previews(look: Look) -> None:
+    tone = json.loads(look.tone_for_chip(night=True))
+    at = np.minimum(np.arange(33) * 2048, 65535)
+    levels = bytes(level for level in range(16, 232, 8) for _ in range(16))
+    colours = bytes(level for level in range(115, 142) for _ in range(8))
+    out = subprocess.run(  # noqa: S603
+        [
+            *("ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p"),
+            *("-s", f"{len(levels)}x16", "-i", "-", "-vf", ffmpeg.night_look(look)),
+            *("-f", "rawvideo", "-"),
+        ],
+        input=levels * 16 + colours * 16,
+        check=True,
+        capture_output=True,
+    ).stdout
+    grey = np.interp(np.arange(16, 232, 8) * 257, at, tone["curve"]) / 257
+    line = out[len(levels) * 8 :]
+    assert np.abs(grey - [*line[8 : len(levels) : 16]]).max() < 3
+    away = tone["middle"] + tone["gain"] * np.arange(-5, 6)
+    colour = np.interp(away * 257, at, tone["curve"]) / 257
+    assert np.abs(colour - 128 - 1.5 * np.arange(-5, 6)).max() < 3
+
+
 @pytest.mark.parametrize(
     "look",
     [
