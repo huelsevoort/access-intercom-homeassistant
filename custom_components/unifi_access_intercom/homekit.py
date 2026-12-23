@@ -22,7 +22,7 @@ from functools import partial
 from http import HTTPStatus
 from ipaddress import ip_interface
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import pyqrcode
 from aiohttp import web
@@ -154,9 +154,9 @@ def persist_file(hass: HomeAssistant, entry_id: str, subentry_id: str) -> str:
     )
 
 
-def night_vision_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, bool]]:
-    """Where it is kept whether Apple Home has turned the night picture off."""
-    return Store(hass, 1, f"{DOMAIN}.{entry_id}.homekit.night_vision")
+def settings_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+    """Where it is kept what was set in the camera's settings in Apple Home."""
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.homekit.settings")
 
 
 def homekit_firmware(raw: str | None) -> str | None:
@@ -258,8 +258,9 @@ class HomeKitDoorbells:
         self.info_cards = InfoCards(hass, entry)
         self._unsubs: list[Callable[[], None]] = []
         self._door_open: bool | None = None
-        self._night_vision = night_vision_store(hass, entry.entry_id)
+        self._settings = settings_store(hass, entry.entry_id)
         self._night_off = False
+        self._muted: set[str] = set()
         self._prebuffer: TsPrebuffer | None = None
         self._night_buffer: TsPrebuffer | None = None
         self._note = coordinator.journal.note("homekit")
@@ -333,6 +334,11 @@ class HomeKitDoorbells:
                         self.hass, self._async_follow_night, NIGHT_CHECK
                     )
                 )
+        stored = await self._settings.async_load() or {}
+        self._night_off = bool(stored.get("night_off"))
+        self._muted = set(stored.get("muted", ())) & {
+            subentry.subentry_id for subentry in subentries
+        }
         self.pictures = self._camera_picture()
         self.look = PictureLook(
             self.hass,
@@ -440,8 +446,6 @@ class HomeKitDoorbells:
                 self.hass, self.encoder.probe(), "homekit video encoder probe"
             )
         if night and self.encoder is not None:
-            stored = await self._night_vision.async_load()
-            self._night_off = bool(stored and stored.get("off"))
             self.encoder.night_off = self._night_off
             self.day_detail = DayDetail(
                 self.hass,
@@ -474,9 +478,23 @@ class HomeKitDoorbells:
         self._night_off = not on
         if self.encoder is not None:
             self.encoder.night_off = self._night_off
-        self._night_vision.async_delay_save(lambda: {"off": self._night_off}, 1)
+        self._save_settings()
         for doorbell in self.doorbells.values():
             doorbell.server.accessory.set_night_vision(on)
+
+    @callback
+    def _set_muted(self, subentry_id: str, muted: bool) -> None:  # noqa: FBT001
+        """Remember whether a doorbell is silenced; it obeys by itself."""
+        if muted:
+            self._muted.add(subentry_id)
+        else:
+            self._muted.discard(subentry_id)
+        self._save_settings()
+
+    def _save_settings(self) -> None:
+        self._settings.async_delay_save(
+            lambda: {"night_off": self._night_off, "muted": sorted(self._muted)}, 1
+        )
 
     def _night_live(self) -> bool:
         """Whether somebody watches the night picture, which takes most of the CPU."""
@@ -589,6 +607,7 @@ class HomeKitDoorbells:
             look=self._look_now,
             night_buffer=self._night_buffer,
             quality=await self._async_live_quality(),
+            on_mute=partial(self._set_muted, subentry_id),
             on_controller=partial(self._handle_controller, subentry_id),
             note=self._note,
         )
@@ -618,6 +637,7 @@ class HomeKitDoorbells:
         )
         await self.hass.async_add_executor_job(server.setup)
         server.accessory.set_night_vision(not self._night_off)
+        server.accessory.set_muted(subentry_id in self._muted)
         try:
             await server.async_start()
         except OSError as err:
@@ -906,7 +926,7 @@ class HomeKitDoorbells:
         """State of the doorbells, without codes, keys or addresses."""
         now = dt_util.utcnow().timestamp()
         doorbells = []
-        for doorbell in self.doorbells.values():
+        for subentry_id, doorbell in self.doorbells.items():
             acc = doorbell.server.accessory
             status = acc.status
             lives = (view.facts() for view in status.live.recent)
@@ -926,6 +946,7 @@ class HomeKitDoorbells:
                         if status.last_controller_at
                         else None
                     ),
+                    "silenced": subentry_id in self._muted,
                     "rings": status.rings,
                     "rings_redelivered": status.rings_redelivered,
                     "rings_undelivered": status.rings_undelivered,

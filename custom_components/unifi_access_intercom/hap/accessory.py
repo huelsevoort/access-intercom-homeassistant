@@ -74,10 +74,11 @@ STREAM_IID: Final = 1000
 # A controller starts a live view right after it was set up, or never.
 UNSTARTED_S: Final = 60.0
 # The numbers of the second lock and the door contact (``Numbers``), as if they
-# were streams, and of the night vision setting.
+# were streams, and of single settings added to a service.
 HOLD_ID: Final = 10
 CONTACT_ID: Final = 11
 NIGHT_VISION_IID: Final = 900
+MUTE_IID: Final = 901
 # A Door is released for some seconds only (10 at the first real one). That is
 # no unlocked Door, and Apple Home would report each release twice.
 LASTING_S: Final = 30.0
@@ -124,6 +125,8 @@ class DoorbellHooks:
     # Turn the night picture on or off in the camera's settings; None: no such
     # setting.
     night_vision: Callable[[bool], None] | None = None
+    # Remember whether Apple Home silenced this doorbell.
+    on_mute: Callable[[bool], None] = lambda _muted: None
     # Open a Protect talkback session; None until an API key is set.
     open_talkback: SessionOpener | None = None
     # Gain for the Intercom's microphone, live and recorded.
@@ -185,7 +188,7 @@ class _LockTarget(CharacteristicDelegate):
         await self._on_set(int(value))
 
 
-class _NightVision(CharacteristicDelegate):
+class _Setting(CharacteristicDelegate):
     """Answer reads with the stored value; hand writes to the host."""
 
     def __init__(self, on_set: Callable[[bool], None]) -> None:
@@ -196,7 +199,7 @@ class _NightVision(CharacteristicDelegate):
         return context.characteristic.value
 
     async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
-        """Turn the night picture on or off."""
+        """Pass the new setting on."""
         self._on_set(bool(value))
 
 
@@ -219,6 +222,12 @@ class Numbers(IIDManager):
         if obj.display_name == "NightVision":
             return NIGHT_VISION_IID
         service = obj if isinstance(obj, Service) else obj.service
+        if (
+            obj.display_name == "Mute"
+            and service
+            and service.display_name == "Doorbell"
+        ):
+            return MUTE_IID
         own = service.unique_id if service else None
         if isinstance(own, int) and own:
             number = own * STREAM_IID + self._own[own]
@@ -339,6 +348,9 @@ class IntercomDoorbell(Camera):
         self._add_hold()
         self._add_contact()
         self._night_vision = self._add_night_vision()
+        self._mute = self._add_char(bell, "Mute").configure_char(
+            "Mute", value=False, delegate=_Setting(self.hooks.on_mute)
+        )
         # In the order of their numbers, as they were before there were more.
         self.services.sort(key=lambda s: self.iid_manager.get_iid(s) or 0)
         self._motion_timers: dict[str, asyncio.TimerHandle] = {}
@@ -374,6 +386,14 @@ class IntercomDoorbell(Camera):
             delegate=_LockTarget(self._set_hold),
         )
 
+    def _add_char(self, service: Service, name: str) -> Service:
+        """Add something to a service that has its numbers already."""
+        char = self.driver.loader.get_char(name)
+        service.add_characteristic(char)
+        char.broker = self
+        self.iid_manager.assign(char)
+        return service
+
     def _add_contact(self) -> None:
         self._contact = None
         if self.hooks.contact_name is not None:
@@ -386,12 +406,8 @@ class IntercomDoorbell(Camera):
         service = self.get_service("CameraOperatingMode")
         if self.hooks.night_vision is None or service is None:
             return None
-        char = self.driver.loader.get_char("NightVision")
-        service.add_characteristic(char)
-        char.broker = self
-        self.iid_manager.assign(char)
-        return service.configure_char(
-            "NightVision", value=True, delegate=_NightVision(self.hooks.night_vision)
+        return self._add_char(service, "NightVision").configure_char(
+            "NightVision", value=True, delegate=_Setting(self.hooks.night_vision)
         )
 
     @property
@@ -412,10 +428,15 @@ class IntercomDoorbell(Camera):
     # ----------------------------------------------------------- events ---
 
     def ring(self) -> None:
-        """Ring for this doorbell's Call target: notify and count as motion."""
+        """Ring for this doorbell's Call target: notify and count as motion.
+
+        If it is silenced in Apple Home, only the recording begins.
+        """
         self.status.rings += 1
-        self._bell.set_value(0)
         self.pulse_motion("ring")
+        if self._mute.value:
+            return
+        self._bell.set_value(0)
         if not self._bell_listeners():
             if self._redeliver is not None:
                 self._redeliver.cancel()
@@ -551,6 +572,10 @@ class IntercomDoorbell(Camera):
         """Follow the Door's position; unknown changes nothing."""
         if self._contact is not None and opened is not None:
             self._contact.set_value(CONTACT_OPEN if opened else CONTACT_CLOSED)
+
+    def set_muted(self, muted: bool) -> None:  # noqa: FBT001
+        """Silence it, as it was before a restart."""
+        self._mute.set_value(muted)
 
     def set_night_vision(self, on: bool) -> None:  # noqa: FBT001
         """Show whether the night picture is on."""

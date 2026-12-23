@@ -162,8 +162,10 @@ async def test_a_paired_controller_finds_everything_where_it_was(
     for service in doorbell.to_HAP()["services"]:
         first, characteristics = service["iid"], service["characteristics"]
         numbers = [c["iid"] for c in characteristics]
-        assert numbers == list(range(first + 1, first + 1 + len(numbers)))
-        found.append((service["type"], first, len(numbers)))
+        # The setting to silence it came later and has a number of its own.
+        known_numbers = [n for n in numbers if n != module.MUTE_IID]
+        assert known_numbers == list(range(first + 1, first + 1 + len(known_numbers)))
+        found.append((service["type"], first, len(known_numbers)))
     known = KNOWN if lock else KNOWN[:-1]
     more = tuple((STREAM, 1000 * i, 7) for i in range(1, module.STREAMS))
     assert tuple(found) == known + more
@@ -185,7 +187,7 @@ async def test_what_came_later_leaves_the_known_numbers_alone(
         numbers = [c["iid"] for c in services[first]["characteristics"]]
         assert services[first]["type"] == kind
         assert numbers[:length] == list(range(first + 1, first + 1 + length))
-        assert numbers[length:] == ([900] if kind == "21A" else [])
+        assert numbers[length:] == {"21A": [900], "121": [901]}.get(kind, [])
     assert services[10000]["type"] == "45"
     assert services[11000]["type"] == "80"
 

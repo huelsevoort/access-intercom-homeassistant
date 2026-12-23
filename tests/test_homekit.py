@@ -572,6 +572,37 @@ async def test_door_contact_follows_the_door(
         assert contact.value == int(opened)
 
 
+async def test_a_silenced_doorbell_records_but_does_not_ring(
+    hass: HomeAssistant, named_targets: MagicMock
+) -> None:
+    entry = homekit_entry(port=free_port())
+    homekit = await setup(hass, entry)
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    bell = MagicMock()
+    with patch.object(acc, "_bell", bell):
+        await acc._mute.delegate.on_set(True, MagicMock())
+        acc._mute.set_value(True)
+        acc.ring()
+        assert acc.status.motion_sources == {"ring"}
+        bell.set_value.assert_not_called()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    homekit = entry.runtime_data.homekit
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc._mute.value is True
+    assert homekit.as_diagnostics()["doorbells"][0]["silenced"] is True
+    await acc._mute.delegate.on_set(False, MagicMock())
+    acc._mute.set_value(False)
+    with (
+        patch.object(acc, "_bell", bell),
+        patch.object(acc, "_bell_listeners", return_value=True),
+    ):
+        acc.ring()
+    bell.set_value.assert_called_once_with(0)
+
+
 async def test_night_vision_in_apple_home_turns_the_night_picture_off(
     hass: HomeAssistant, named_targets: MagicMock
 ) -> None:

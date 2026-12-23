@@ -41,6 +41,8 @@ The doorbell rings on iPhone, Apple Watch, HomePod and Apple TV, and only for it
 
 Home hubs connect only when they need to. If none is connected when somebody rings, the integration keeps the Ring for up to 20 seconds and sends it as soon as a hub connects.
 
+The camera's settings in the Home app can have a switch for the chime. If you turn it off, this doorbell no longer rings anywhere in Apple Home, but a Ring still starts a recording. Home Assistant, the Intercom Viewers and the UniFi app ring as before. On which HomePods it chimes is a setting of Apple Home itself.
+
 ### Live video
 
 You see the Intercom's own video, in up to full size (1200x1600). Home Assistant passes it on without encoding it again, unless you turn on the [night picture](#night-picture) or [info cards](#info-cards). The Intercom's microphone is quiet, so the integration makes it louder. You can change the **Microphone gain** in the [options](setup.md#options).
