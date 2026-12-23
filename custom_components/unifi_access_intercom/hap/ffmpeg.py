@@ -12,12 +12,13 @@ import asyncio
 import contextlib
 import ipaddress
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, NamedTuple
 
-from .chip import PACE
+from .chip import PACE, SOUND
 from .crop import Crop
 from .look import LIMIT, NEUTRAL, Look
 from .redact import redact
@@ -38,7 +39,10 @@ RTSP_INPUT: Final = (
 # makes it half a second. It then knows the size only from what the camera says
 # about the stream beforehand.
 HASTY_INPUT: Final = ("-analyzeduration", "500000")
-# What a snapshot is made of when it does not come from the stream itself.
+# On four cores ffmpeg decodes several pictures side by side, so each of them comes
+# out four later. At 15 a second that is a quarter of a second.
+ONE_BY_ONE: Final = ("-thread_type", "slice")
+# Seconds of the video buffer, for a snapshot or for the start of a night picture.
 TS_INPUT: Final = ("-f", "mpegts", "-i", "pipe:0")
 JPEG_INPUT: Final = ("-f", "mjpeg", "-i", "pipe:0")
 # An RTP stream that goes on after a restart starts this much further, so the
@@ -90,6 +94,9 @@ def opus_clock_filter(sample_rate: int) -> str:
 
 # Heights of the Intercom's channels: low, medium, high.
 HEIGHTS: Final = (480, 1280, 1600)
+# What the video chip makes instead by day, all three of High. Its memory is
+# enough for 1200x1600 and 720x960 at the same time, but not for 960x1280.
+CHIP_HEIGHTS: Final = (480, 960, 1600)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +177,8 @@ NIGHT_WIDTH: Final = 960
 # From the high channel (no Protect API key) a Pi 4 only just keeps up with
 # that (1.1x real time), so the picture gets smaller: 768x1024.
 NIGHT_HIGH_HEIGHT: Final = 1024
+# A night picture this much later than usual is left out.
+LATE_MS: Final = 600
 # Keyframe every 2 s, so a lost packet does not freeze the picture for long.
 GOP_S: Final = 2
 # Info cards by day without the video chip (``chip.py``): on the processor of a
@@ -193,11 +202,19 @@ _LAUNCH: Final = (
 )
 # Video between ffmpeg and ``chip.py``. Without ``nobuffer``: it drops the
 # keyframe that was read for probing.
+QUIET: Final = ("-hide_banner", "-loglevel", "error")
 CHIP_OUTPUT: Final = ("-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1")
+# Finished pictures, for the night picture: the chip has no such filters.
+NIGHT_OUTPUT: Final = (
+    *("-fps_mode", "passthrough", "-pix_fmt", "yuv420p"),
+    *("-f", "rawvideo", "pipe:1"),
+)
 CHIP_INPUT: Final = (
     *("-probesize", "32", "-analyzeduration", "0"),
     *("-f", "flv", "-i", "pipe:0"),
 )
+# The sound between them: plain samples, for everyone to encode as they need it.
+SOUND_FORMAT: Final = ("-f", "s16le", "-ar", "24000", "-ac", "1")
 # Info cards for a live view: PNG pictures on stdin, one for every second of
 # the video. Hardly any probing, or ffmpeg reads many of them before it starts.
 LAYER_INPUT: Final = (
@@ -272,7 +289,6 @@ def encoded_video_args(  # noqa: PLR0913
     config: dict[str, object],
     *,
     height: int,
-    hardware: bool,
     night: bool = True,
     bands: Sequence[Band] = (),
     sheet: DialSheet | None = None,
@@ -283,6 +299,10 @@ def encoded_video_args(  # noqa: PLR0913
     ``night`` applies the night look, ``look`` is the owner's. The
     pictures from ``LAYER_INPUT`` hold the ``bands`` one below the other; each
     is laid over its place. The ``sheet`` under them has a dial that turns.
+
+    The processor encodes. ffmpeg's encoder for the video chip of a Raspberry Pi
+    (``h264_v4l2m2m``) describes the video (SPS, PPS) only once, before the first
+    keyframe. Apple Home then asked for keyframes all the time and showed nothing.
     """
     fps = NIGHT_FPS if night else DAY_FPS
     if night:
@@ -295,14 +315,11 @@ def encoded_video_args(  # noqa: PLR0913
     args = ["-vf", filters]
     if bands:
         args = ["-filter_complex", _layered(filters, bands, fps, sheet)]
-    if hardware:
-        args += ["-c:v", "h264_v4l2m2m", "-b:v", f"{kbps}k"]
-    else:
-        args += [
-            *("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"),
-            *("-crf", "23", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps}k"),
-        ]
-    return [*args, "-g", str(GOP_S * fps)]
+    return [
+        *(*args, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"),
+        *("-crf", "23", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps}k"),
+        *("-g", str(GOP_S * fps)),
+    ]
 
 
 def night_snapshot_args(
@@ -325,16 +342,6 @@ def night_snapshot_args(
         *("-hide_banner", "-loglevel", "error", *input_, "-an"),
         *("-vf", f"{first}scale=-2:{min(height, NIGHT_HEIGHT)},{filters}"),
         *("-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "-"),
-    ]
-
-
-def encoder_probe_args() -> list[str]:
-    """Encode a few frames on the Pi's video chip, raw H.264 on stdout."""
-    return [
-        *("-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"),
-        f"testsrc2=size={NIGHT_WIDTH}x{NIGHT_HEIGHT}:rate={NIGHT_FPS}",
-        *("-frames:v", "10", "-pix_fmt", "yuv420p"),
-        *("-c:v", "h264_v4l2m2m", "-b:v", "2000k", "-f", "h264", "-"),
     ]
 
 
@@ -385,45 +392,130 @@ def live_args(
 
 def chip_command(  # noqa: PLR0913
     source: str,
-    config: dict[str, object],
     *,
-    kbps: int,
     gain_db: float,
-    restarts: int = 0,
     ffmpeg: str = "ffmpeg",
     look: Look = NEUTRAL,
-    height: int = 0,
     start: int | None = None,
     hasty: bool = True,
 ) -> list[str]:
-    """Return the live view with cards and look made on the Pi's video chip.
+    """Return a video with cards and look made on the Pi's video chip.
 
-    ``chip.py`` runs two ffmpegs: the first gets video and sound from the
-    camera and sends the sound, the second sends the chip's video. The cards
-    come on stdin. It makes larger pictures ``height`` lines high. ``start`` is
-    a pipe with what the video buffer has of ``source``; then ffmpeg need not wait
-    for a keyframe, and if it is ``hasty`` it does not.
+    ``chip.py`` runs an ffmpeg that gets video and sound from the camera. The
+    cards come on stdin, and so does who watches (``chip_viewer``), and in which
+    of the ``HEIGHTS``. ``start`` is a pipe with what the video buffer has of
+    ``source``. If it is ``hasty``, ffmpeg does not look at
+    the stream until a keyframe comes.
     """
-    quiet = ("-hide_banner", "-loglevel", "error")
     camera = [
-        *(ffmpeg, *quiet),
-        *(HASTY_INPUT if start is not None and hasty else ()),
+        *(ffmpeg, *QUIET),
+        *(HASTY_INPUT if hasty else ()),
         *input_args(source),
         *("-map", "0:v:0", "-c:v", "copy"),
         # Not only from the next keyframe on: the buffer has the one before.
         *(("-copyinkf:v",) if start is not None else ()),
         *CHIP_OUTPUT,
-        *_audio_output(config, restarts, gain_db),
+        *_chip_sound(gain_db),
     ]
-    sender = [
-        *(ffmpeg, *quiet, *CHIP_INPUT, "-map", "0:v:0"),
+    more = ["--start", str(start)] if start is not None else []
+    return _chip(camera, CHIP_HEIGHTS[::-1], look, more)
+
+
+class Start(NamedTuple):
+    """What a video buffer has for the start of a live view."""
+
+    # A pipe with the video from the last keyframe on, and how old that is.
+    pipe: int
+    age_s: float
+
+
+def night_command(  # noqa: PLR0913
+    source: str,
+    *,
+    heights: Sequence[int],
+    gain_db: float,
+    ffmpeg: str = "ffmpeg",
+    look: Look = NEUTRAL,
+    hasty: bool = True,
+    start: Start | None = None,
+) -> list[str]:
+    """Return a night picture that ``chip.py`` encodes, with cards on it.
+
+    The rest is as in ``chip_command``, but ffmpeg makes the picture, with the
+    owner's look, and hands it over finished: as large as the first of the
+    ``heights``, of which the chip can make the others. With ``start`` all of
+    it comes through that pipe and nothing from the camera itself.
+    """
+    size = heights[0] * 3 // 4, heights[0]  # all channels are portrait 3:4
+    filters = [f"fps={NIGHT_FPS}", f"scale={size[0]}:{size[1]}"]
+    input_, more = input_args(source), []
+    if start is not None:
+        input_, more = list(TS_INPUT), ["--start", str(start.pipe)]
+        filters.insert(1, _in_time(time.time() - start.age_s))
+    filters.append(night_look(look, live=True))
+    camera = [
+        *(ffmpeg, *QUIET, *(HASTY_INPUT if hasty else ()), *ONE_BY_ONE),
+        *input_,
+        *("-map", "0:v:0", "-vf", ",".join(filters)),
+        *(*NIGHT_OUTPUT, *_chip_sound(gain_db)),
+    ]
+    return _night(camera, size, heights, more)
+
+
+def _in_time(began: float) -> str:
+    """Leave out pictures that come too late, except for the very first.
+
+    ffmpeg decodes what a buffer has much faster than it was taken, but the
+    filters of the night picture only just keep up. So the first picture is
+    shown at once, and the next one is one of now. ``began`` is when the first was
+    taken (Unix time).
+
+    Each picture's time becomes its delay in milliseconds. In the variables of
+    the expression: 0 is the delay that is usual, 1 how many pictures were left
+    out without getting closer to it, 2 whether this one stays, 3 the delay when
+    it last got closer: by 20 ms a picture, as from a buffer. After an outage the
+    delay stays longer than before, or gets shorter only slowly. Then that is the
+    usual one from now on.
+    """
+    late = f"settb=1/1000,setpts='RTCTIME/1000-{began * 1000:.0f}-PTS'"
+    closer = "if(lt(pts,ld(3)-20*(1+ld(1))),st(1,0)*st(3,pts),st(1,ld(1)+1))"
+    parts = [
+        f"st(0,if(gt(ld(1),{NIGHT_FPS}),pts,min(ld(0)+0.02,pts)))",
+        f"st(2,eq(n,0)+lt(pts,ld(0)+{LATE_MS}))",
+        f"if(ld(2),st(1,0)*st(3,1e9),{closer})",
+        "ld(2)",
+    ]
+    return f"{late},select='{';'.join(parts)}',setpts=N/({NIGHT_FPS}*TB)"
+
+
+def _chip_sound(gain_db: float) -> list[str]:
+    """Return the sound for ``chip.py``."""
+    filters = f"{audio_filter(gain_db)},aresample=async=1"
+    return [
+        # Silence where some is missing, or later sound would come too early.
+        *("-map", "0:a:0", "-af", filters),
+        *(*SOUND_FORMAT, "-flush_packets", "1", SOUND),
+    ]
+
+
+def chip_viewer(
+    config: dict[str, object], *, restarts: int = 0, ffmpeg: str = "ffmpeg"
+) -> tuple[list[str], list[str]]:
+    """Return what sends video and sound of ``chip.py`` to one controller.
+
+    ``config`` and ``restarts`` are those of ``live_args``.
+    """
+    video = [
+        *(ffmpeg, *QUIET, *CHIP_INPUT, "-map", "0:v:0"),
         *("-c:v", "copy", "-bsf:v", "h264_mp4toannexb"),
         *_video_output(config, restarts),
     ]
-    more = ["--height", str(height)] if height else []
-    if start is not None:
-        more += ["--start", str(start)]
-    return _chip(camera, sender, kbps, look, more)
+    sound = [
+        *(ffmpeg, *QUIET, "-probesize", "32", "-analyzeduration", "0"),
+        *(*SOUND_FORMAT, "-i", "pipe:0"),
+        *_audio_output(config, restarts),
+    ]
+    return video, sound
 
 
 def chip_kbps(height: int) -> int:
@@ -433,32 +525,59 @@ def chip_kbps(height: int) -> int:
 
 def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str]:
     """Return a run of the chip on a drawn video of the Intercom's full size."""
-    quiet = ("-hide_banner", "-loglevel", "error")
     camera = [
-        *(ffmpeg, *quiet, "-f", "lavfi", "-i"),
+        *(ffmpeg, *QUIET, "-f", "lavfi", "-i"),
         f"testsrc2=size=1200x1600:rate={CHIP_FPS}",
         *("-frames:v", "15", "-pix_fmt", "yuv420p", "-c:v", "libx264"),
         *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
     ]
-    sender = [ffmpeg, *quiet, *CHIP_INPUT, "-c", "copy", "-f", "null", "-"]
-    return _chip(camera, sender, CHIP_KBPS, look)
+    return _chip(camera, HEIGHTS[-1:], look, ["--always", str(CHIP_KBPS)])
+
+
+def night_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
+    """Return a run of the chip on finished pictures of the night's size."""
+    size = NIGHT_WIDTH, NIGHT_HEIGHT
+    camera = [
+        *(ffmpeg, *QUIET, "-f", "lavfi", "-i"),
+        f"testsrc2=size={size[0]}x{size[1]}:rate={NIGHT_FPS}",
+        *("-frames:v", "10", *NIGHT_OUTPUT),
+    ]
+    return _night(camera, size, size[1:], ["--always", str(NIGHT_MAX_KBPS)])
 
 
 def _chip(
     camera: list[str],
-    sender: list[str],
-    kbps: int,
+    heights: Sequence[int],
     look: Look,
     more: Sequence[str] = (),
 ) -> list[str]:
-    tone = look.tone_for_chip()
+    if tone := look.tone_for_chip():
+        more = [*more, "--tone", tone]
+    return _launched(
+        *("--fps", str(CHIP_FPS), "--heights", _numbers(heights), *more, "--", *camera)
+    )
+
+
+def _night(
+    camera: list[str],
+    size: tuple[int, int],
+    heights: Sequence[int],
+    more: Sequence[str] = (),
+) -> list[str]:
+    return _launched(
+        *("--fps", str(NIGHT_FPS), "--heights", _numbers(heights)),
+        *("--raw", _numbers(size), *more, "--", *camera),
+    )
+
+
+def _numbers(numbers: Sequence[int]) -> str:
+    return "x".join(map(str, numbers))
+
+
+def _launched(*args: str) -> list[str]:
+    """Return a run of ``chip.py``."""
     # Isolated: neither the environment nor files next to it are imported.
-    return [
-        *(sys.executable, "-I", "-c", _LAUNCH, str(CHIP_PROGRAM)),
-        *("--fps", str(CHIP_FPS), "--kbps", str(kbps), *more),
-        *(("--tone", tone) if tone else ()),
-        *("--", *camera, "--", *sender),
-    ]
+    return [sys.executable, "-I", "-c", _LAUNCH, str(CHIP_PROGRAM), *args]
 
 
 def _srtp(config: dict[str, object], kind: str, restarts: int, size: int) -> list[str]:
@@ -482,9 +601,9 @@ def _video_output(config: dict[str, object], restarts: int) -> list[str]:
 
 
 def _audio_output(
-    config: dict[str, object], restarts: int, gain_db: float
+    config: dict[str, object], restarts: int, gain_db: float | None = None
 ) -> list[str]:
-    """Send the microphone as Opus.
+    """Send the microphone as Opus, louder by ``gain_db`` unless it already is.
 
     HomeKit wants the Opus RTP timestamps in the negotiated sample rate, not
     in the 48 kHz of RFC 7587 that ffmpeg writes: uncorrected they run two or
@@ -495,7 +614,8 @@ def _audio_output(
     """
     sample_rate = tlv_int(config.get("a_sample_rate"), 24) * 1000
     return [
-        *("-map", "0:a:0", "-af", audio_filter(gain_db)),
+        *("-map", "0:a:0"),
+        *(() if gain_db is None else ("-af", audio_filter(gain_db))),
         *("-c:a", "libopus", "-application", "lowdelay"),
         *("-ac", "1", "-ar", str(sample_rate)),
         *("-b:a", f"{tlv_int(config.get('a_max_bitrate'), 24)}k"),
@@ -637,8 +757,12 @@ def motion_args(source: str, *, width: int, height: int, fps: int) -> list[str]:
     ]
 
 
-def prebuffer_args(source: str) -> list[str]:
-    """Copy the stream to MPEG-TS on stdout (video PID 0x100, audio 0x101)."""
+def prebuffer_args(source: str, *, prompt: bool = False) -> list[str]:
+    """Copy the stream to MPEG-TS on stdout (video PID 0x100, audio 0x101).
+
+    The sound comes in pieces of up to 0.35 s, which a recording does not mind.
+    With ``prompt`` it comes at once.
+    """
     return [
         "-hide_banner",
         "-loglevel",
@@ -654,6 +778,7 @@ def prebuffer_args(source: str) -> list[str]:
         "mpegts",
         "-pat_period",
         "0.5",
+        *(("-pes_payload_size", "0") if prompt else ()),
         "-",
     ]
 

@@ -114,15 +114,21 @@ class TsPrebuffer:
 
     def __init__(  # noqa: PLR0913
         self,
-        source: str,
+        source: str | Callable[[], str],
         keep_s: float,
         *,
+        prompt: bool = False,
+        name: str = "Video buffer",
         ffmpeg: str = "ffmpeg",
         clock: Callable[[], float] = time.monotonic,
         note: Callable[[str], None] = lambda _text: None,
         on_outage: Callable[[str | None], None] = lambda _reason: None,
     ) -> None:
-        """Keep ``keep_s`` seconds; nothing runs until ``start``."""
+        """Keep ``keep_s`` seconds; nothing runs until ``start``.
+
+        ``source`` can be a function, which is asked at every new connection.
+        ``prompt`` is for sound that is heard live, ``name`` for the log.
+        """
         self._keep_s = keep_s
         self._clock = clock
         self._ring: collections.deque[Chunk] = collections.deque()
@@ -133,8 +139,10 @@ class TsPrebuffer:
         self._replays: list[Replay] = []
         self._users: set[Hashable] = set()
         self.pull = Pull(
-            "Video buffer",
-            lambda: prebuffer_args(source),
+            name,
+            lambda: prebuffer_args(
+                source() if callable(source) else source, prompt=prompt
+            ),
             self.feed,
             on_open=self._opened,
             on_outage=on_outage,
@@ -260,8 +268,8 @@ class TsPrebuffer:
             and any(chunk.key for chunk in self._ring)
         )
 
-    async def pour(self, pipe: IO[bytes]) -> None:
-        """Write everything from the newest keyframe on into a pipe, and close it.
+    async def pour(self, replay: Replay, pipe: IO[bytes]) -> None:
+        """Write a replay into a pipe, and close it.
 
         Ends when the reader closes its end: it has seen enough.
         """
@@ -272,7 +280,6 @@ class TsPrebuffer:
             asyncio.streams.FlowControlMixin, pipe
         )
         writer = asyncio.StreamWriter(transport, protocol, None, loop)
-        replay = self.subscribe(0)
         self.pull.watched += 1
         try:
             data: bytes | None = replay.head

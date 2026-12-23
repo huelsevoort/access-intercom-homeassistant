@@ -260,6 +260,7 @@ class CameraPicture:
         sources: Callable[[], Sources],
         *,
         prebuffer: TsPrebuffer | None = None,
+        night_buffer: TsPrebuffer | None = None,
         fetch: Callable[[], Awaitable[bytes]] | None = None,
         fetch_small: Callable[[], Awaitable[bytes]] | None = None,
         dark: Callable[[], bool] = lambda: False,
@@ -283,6 +284,7 @@ class CameraPicture:
         """
         self._sources = sources
         self._prebuffer = prebuffer
+        self._night_buffer = night_buffer
         self._fetch = fetch
         self._fetch_small = fetch_small
         self._dark = dark
@@ -569,7 +571,7 @@ class CameraPicture:
         """
         needed = min(CAMERA_HEIGHT, round(height / crop.height)) if crop else height
         night = night and self._dark()
-        if night and (data := self._recent(NIGHT_S)):
+        if night and (data := self._recent(NIGHT_S, night=True)):
             args = night_snapshot_args(
                 list(TS_INPUT),
                 needed,
@@ -634,13 +636,19 @@ class CameraPicture:
             self.status.protect_s = round(self._clock() - asked, 2)
             self.status.protect_error = error
 
-    def _recent(self, back_s: float) -> bytes | None:
-        """Return the last seconds of video; right after a Ring up to now."""
-        if self._prebuffer is None:
-            return None
+    def _recent(self, back_s: float, *, night: bool = False) -> bytes | None:
+        """Return the last seconds of video; right after a Ring up to now.
+
+        At ``night`` preferably of the medium channel: it looks the same then,
+        and is decoded in half the time.
+        """
         rang = self._clock() - self._rang_at < MAX_KEYFRAME_AGE_S
         max_age = NOW_S if rang else MAX_KEYFRAME_AGE_S
-        return self._prebuffer.recent(back_s, max_age)
+        buffers = [self._night_buffer] if night else []
+        for buffer in (*buffers, self._prebuffer):
+            if buffer and (data := buffer.recent(back_s, max_age)):
+                return data
+        return None
 
     async def _run(self, args: list[str], data: bytes | None) -> bytes:
         """Run ffmpeg for a picture; of several JPEGs the last one counts."""

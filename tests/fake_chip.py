@@ -13,12 +13,14 @@ import os
 import select
 import struct
 from collections import deque
+from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any
 
 import av
 import numpy as np
 import pytest
+from av.video.frame import PictureType
 
 from custom_components.unifi_access_intercom.hap import chip
 
@@ -50,6 +52,9 @@ class Device:
         self.controls: dict[int, int] = {}
         self.events: deque[int] = deque()
         self.rate = 0
+        self.forced = False
+        # Tests: it takes pictures, but nothing comes out.
+        self.stuck = False
         self.codec: Any = None
         self.frames: deque[Any] = deque()
 
@@ -99,8 +104,8 @@ class Device:
         self.kernel.mapping = side.memories
 
     def export(self, export: chip.Export) -> None:
-        export.fd = 1000 + export.index
-        self.kernel.shared[export.fd] = self.sides[export.queue].memories[export.index]
+        memory = self.sides[export.queue].memories[export.index]
+        export.fd = self.kernel.share(memory)
 
     def queue(self, buffer: chip.Buffer) -> None:
         plane = buffer.planes[0]
@@ -122,6 +127,12 @@ class Device:
     def start(self, kind: bytes) -> None:
         self.sides[struct.unpack("i", kind)[0]].on = True
 
+    def stop(self, kind: bytes) -> None:
+        side = self.sides[struct.unpack("i", kind)[0]]
+        side.on = False
+        side.queued.clear()
+        side.done.clear()
+
     def set_rate(self, rate: chip.Rate) -> None:
         self.rate = rate.denominator
 
@@ -130,6 +141,7 @@ class Device:
 
     def set_control(self, control: chip.Control) -> None:
         self.controls[control.id] = control.value
+        self.forced |= control.id == chip.FORCE_KEYFRAME
 
     def take_event(self, event: chip.Event) -> None:
         event.event = self.events.popleft()
@@ -143,7 +155,7 @@ class Device:
     # -------------------------------------------------------------- video ---
 
     def work(self) -> None:
-        if self.kernel.silent:
+        if self.kernel.silent or self.stuck:
             return
         if self.name == "decoder":
             self._decode()
@@ -172,7 +184,7 @@ class Device:
             frame = self.frames.popleft()
             index, _, _ = pictures.queued.popleft()
             line = pictures.format.planes[0].line
-            planes = chip._planes(pictures.memories[index], line, frame.height)
+            planes = chip._planes(pictures.memories[index], frame.height, line)
             for target, plane in zip(planes, frame.planes, strict=True):
                 source = np.frombuffer(plane, np.uint8).reshape(-1, plane.line_size)
                 target[: plane.height, : plane.width] = source[:, : plane.width]
@@ -185,14 +197,20 @@ class Device:
         while pictures.on and coded.on and pictures.queued and coded.queued:
             index, _, ms = pictures.queued.popleft()
             fmt = pictures.format
-            memory = self.kernel.shared[pictures.dmabufs[index]]
+            if pictures.memories:
+                memory = pictures.memories[index]
+            else:
+                memory = self.kernel.shared[pictures.dmabufs[index]]
             frame = av.VideoFrame(fmt.width, fmt.height, "yuv420p")
-            planes = chip._planes(memory, fmt.planes[0].line, fmt.height)
+            planes = chip._planes(memory, fmt.height, fmt.planes[0].line)
             for source, plane in zip(planes, frame.planes, strict=True):
                 rows = np.zeros((plane.height, plane.line_size), np.uint8)
                 rows[:, : plane.width] = source[:, : plane.width]
                 plane.update(rows.tobytes())
             frame.pts = ms
+            if self.forced:
+                frame.pict_type = PictureType.I
+                self.forced = False
             pictures.done.append((index, 0, ms, 0))
             for packet in self._encoder(fmt).encode(frame):
                 target, _, _ = coded.queued.popleft()
@@ -207,7 +225,11 @@ class Device:
             self.codec.width, self.codec.height = fmt.width, fmt.height
             self.codec.pix_fmt = "yuv420p"
             self.codec.time_base = Fraction(1, 1000)
-            self.codec.options = {"preset": "ultrafast", "tune": "zerolatency"}
+            self.codec.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "forced-idr": "1",
+            }
         return self.codec
 
     def ready(self) -> int:
@@ -222,11 +244,13 @@ class Device:
 
 
 class Toner:
-    """The picture processor: a device for what goes in, one for what comes out."""
+    """One device of a picture processor: what goes in, or what comes out."""
 
-    def __init__(self, kernel: FakeKernel) -> None:
+    def __init__(self, kernel: FakeKernel, processor: list[Toner], name: str) -> None:
         self.kernel = kernel
-        self.name = "toner"
+        self.processor = processor
+        processor.append(self)
+        self.name = name
         self.fd = os.open(os.devnull, os.O_RDWR)
         self.size = 0
         self.width = self.line = self.height = 0
@@ -241,7 +265,7 @@ class Toner:
             raise OSError(22, "Invalid argument")
         getattr(self, NAMES[request])(arg)
         if NAMES[request] in ("queue", "start"):
-            self.kernel.tone()
+            self.kernel.tone(self.processor)
         return 0
 
     def set_format(self, fmt: chip.FlatFormat) -> None:
@@ -258,11 +282,12 @@ class Toner:
         self.kernel.mapping = self.memories
 
     def export(self, export: chip.Export) -> None:
-        export.fd = 2000 + export.index
-        self.kernel.shared[export.fd] = self.memories[export.index]
+        export.fd = self.kernel.share(self.memories[export.index])
 
     def queue(self, buffer: chip.FlatBuffer) -> None:
-        self.queued.append((buffer.index, buffer.place))
+        shared = buffer.memory == chip.DMABUF
+        memory = self.kernel.shared[buffer.place] if shared else None
+        self.queued.append((buffer.index, memory))
 
     def take(self, buffer: chip.FlatBuffer) -> None:
         if not self.done:
@@ -272,6 +297,11 @@ class Toner:
     def start(self, _kind: bytes) -> None:
         self.on = True
 
+    def stop(self, _kind: bytes) -> None:
+        self.on = False
+        self.queued.clear()
+        self.done.clear()
+
     def set_long(self, controls: chip.LongControls) -> None:
         control = controls.controls[0]
         self.controls[control.id] = ctypes.string_at(control.value, control.size)
@@ -279,7 +309,59 @@ class Toner:
     def ready(self) -> int:
         return select.POLLIN if self.done else 0
 
+    def make(self, planes: Sequence[Any], raw: Toner) -> None:
+        """Do what was measured on a Pi 4: matrix, rounded down, then curve.
 
+        Before that, the picture gets the size of the result.
+        """
+        target, _ = self.queued.popleft()
+        matrix = struct.unpack("=I18i3i", raw.controls[chip.MATRIX])
+        curve = struct.unpack("=I33H33H", raw.controls[chip.CURVE])
+        luma = planes[0]
+        results = chip._planes(self.memories[target], self.height, self.line)
+        for row, (old, new) in enumerate(zip(planes, results, strict=True)):
+            rows, columns = (
+                np.arange(there) * here // there
+                for here, there in ((raw.height, self.height), (raw.width, self.width))
+            )
+            bright = 0
+            if row:
+                # What the colours get of the brightness.
+                bright = matrix[1 + row * 6] / matrix[2 + row * 6] * 8
+                bright = bright * luma[rows[::2, None], columns[::2]]
+                rows, columns = rows[::2] // 2, columns[::2] // 2
+            old = old[rows[:, None], columns]  # noqa: PLW2901
+            share = matrix[1 + row * 8] / matrix[2 + row * 8]
+            moved = np.floor(old * share * 8 + bright + matrix[19 + row] / 32)
+            moved = moved.clip(0, 255)
+            bent = np.interp(moved * 257, curve[1:34], curve[34:]) / 257
+            new[:, : bent.shape[1]] = bent.astype(np.uint8)
+        self.done.append(target)
+
+
+class Firmware:
+    """Says how much memory is free."""
+
+    def __init__(self, kernel: FakeKernel) -> None:
+        self.kernel = kernel
+        self.fd = os.open(os.devnull, os.O_RDWR)
+
+    def ioctl(self, request: int, message: bytearray) -> int:
+        assert request == chip.FIRMWARE_CALL
+        size, _, tag, room, *_ = struct.unpack_from("=6I", message)
+        assert (size, tag, room) == (len(message), 0x30080, len(message) - 24)
+        assert message[24:].startswith(b"get_mem reloc\0")
+        message[24:] = self.kernel.free.ljust(room, b"\0")
+        return 0
+
+
+DEVICES = {
+    chip.DECODER: ["/dev/fake-decoder"],
+    chip.ENCODER: ["/dev/fake-encoder"],
+    chip.TONER_IN: ["/dev/fake-0-in", "/dev/fake-1-in"],
+    chip.TONER_OUTS[0]: ["/dev/fake-0-out0", "/dev/fake-1-out0"],
+    chip.TONER_OUTS[1]: ["/dev/fake-0-out1", "/dev/fake-1-out1"],
+}
 NAMES = {
     chip.SET_LONG_CONTROLS: "set_long",
     chip.GET_FORMAT: "get_format",
@@ -290,6 +372,7 @@ NAMES = {
     chip.EXPORT_BUFFER: "export",
     chip.TAKE_BUFFER: "take",
     chip.STREAM_ON: "start",
+    chip.STREAM_OFF: "stop",
     chip.SET_RATE: "set_rate",
     chip.GET_CONTROL: "get_control",
     chip.SET_CONTROL: "set_control",
@@ -300,15 +383,13 @@ NAMES = {
 
 
 class FakeKernel:
-    """Both devices; ``install`` puts them in place of the real calls."""
+    """All devices; ``install`` puts them in place of the real calls."""
 
     def __init__(self) -> None:
-        self.decoder = Device("decoder", self)
-        self.encoder = Device("encoder", self)
-        self.toner_in, self.toner_out = Toner(self), Toner(self)
-        self.devices: dict[int, Any] = {
-            d.fd: d for d in (self.decoder, self.encoder, self.toner_in, self.toner_out)
-        }
+        self.devices: dict[int, Any] = {}
+        # Decoders and encoders in the order in which the program opened them.
+        self.opened: dict[str, list[Device]] = {}
+        self.processors: dict[str, list[Toner]] = {}
         # Tests: the picture processor wants another width.
         self.odd = 0
         self.size = (0, 0)
@@ -318,88 +399,113 @@ class FakeKernel:
         self.flags: deque[int] = deque()
         self.silent = False
         self.broken: int | None = None
+        # Another of these programs runs; how much memory the firmware has left.
+        self.locked = False
+        self.free = b""
 
-    def tone(self) -> None:
-        """Do what was measured on a Pi 4: matrix, rounded down, then curve.
+    @property
+    def decoder(self) -> Device:
+        """The one decoder."""
+        (decoder,) = self.opened["decoder"]
+        return decoder
 
-        Before that, the picture gets the size of the result.
+    @property
+    def encoder(self) -> Device:
+        """The encoder that was opened last."""
+        return self.opened["encoder"][-1]
+
+    def share(self, memory: Any) -> int:
+        """Return a number for a memory that others may use."""
+        fd = 100_000 + len(self.shared)
+        self.shared[fd] = memory
+        return fd
+
+    def tone(self, processor: list[Toner]) -> None:
+        """Make all sizes of the pictures that are there.
+
+        On a Pi 4, nothing comes if only the second size is wanted.
         """
-        raw, toned = self.toner_in, self.toner_out
-        while raw.on and toned.on and raw.queued and toned.queued:
-            source, place = raw.queued.popleft()
-            target, _ = toned.queued.popleft()
-            matrix = struct.unpack("=I18i3i", raw.controls[chip.MATRIX])
-            curve = struct.unpack("=I33H33H", raw.controls[chip.CURVE])
-            luma = chip._planes(self.shared[place], raw.line, raw.height)[0]
-            for row, (old, new) in enumerate(
-                zip(
-                    chip._planes(self.shared[place], raw.line, raw.height),
-                    chip._planes(toned.memories[target], toned.line, toned.height),
-                    strict=True,
-                )
-            ):
-                rows, columns = (
-                    np.arange(there) * here // there
-                    for here, there in (
-                        (raw.height, toned.height),
-                        (raw.width, toned.width),
-                    )
-                )
-                bright = 0
-                if row:
-                    # What the colours get of the brightness.
-                    bright = matrix[1 + row * 6] / matrix[2 + row * 6] * 8
-                    bright = bright * luma[rows[::2, None], columns[::2]]
-                    rows, columns = rows[::2] // 2, columns[::2] // 2
-                old = old[rows[:, None], columns]  # noqa: PLW2901
-                share = matrix[1 + row * 8] / matrix[2 + row * 8]
-                moved = np.floor(old * share * 8 + bright + matrix[19 + row] / 32)
-                moved = moved.clip(0, 255)
-                bent = np.interp(moved * 257, curve[1:34], curve[34:]) / 257
-                new[:, : bent.shape[1]] = bent.astype(np.uint8)
+        outs = [each for each in processor if each.name != "in" and each.on]
+        if all(each.name != "out0" for each in outs):
+            return
+        raw = next(each for each in processor if each.name == "in")
+        while raw.on and outs and raw.queued and all(out.queued for out in outs):
+            source, memory = raw.queued.popleft()
+            memory = raw.memories[source] if memory is None else memory
+            planes = chip._planes(memory, raw.height, raw.line)
+            for out in outs:
+                out.make(planes, raw)
             raw.done.append(source)
-            toned.done.append(target)
+
+    def open(self, name: str) -> int:
+        """Open a device."""
+        device: Any
+        if name == "firmware":
+            device = Firmware(self)
+        elif name in ("decoder", "encoder"):
+            device = Device(name, self)
+            self.opened.setdefault(name, []).append(device)
+        else:
+            number, _, name = name.partition("-")
+            processor = self.processors.setdefault(number, [])
+            device = Toner(self, processor, name)
+        self.devices[device.fd] = device
+        return int(device.fd)
+
+    def close(self, fd: int) -> None:
+        """Close one."""
+        if (device := self.devices.pop(fd, None)) and isinstance(device, Toner):
+            device.processor.remove(device)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        real_open, real_poll, kernel = os.open, select.poll, self
-        paths = {"/dev/decoder": self.decoder.fd, "/dev/encoder": self.encoder.fd}
-        paths["/dev/in"], paths["/dev/out"] = self.toner_in.fd, self.toner_out.fd
-
-        class Poll:
-            def __init__(self) -> None:
-                self.real = real_poll()
-                self.fake: list[tuple[Any, int]] = []
-
-            def register(self, fd: int, events: int) -> None:
-                if fd in kernel.devices:
-                    self.fake.append((kernel.devices[fd], events))
-                else:
-                    self.real.register(fd, events)
-
-            def poll(self, timeout: float) -> list[tuple[int, int]]:
-                fake = [(d.fd, got) for d, e in self.fake if (got := d.ready() & e)]
-                return fake + self.real.poll(0 if fake else timeout)
+        real_open, real_close = os.open, os.close
 
         def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-            if path in paths:
-                return paths[path]
+            if str(path) == chip.FIRMWARE and self.free:
+                return self.open("firmware")
+            if str(path).startswith("/dev/fake-"):
+                return self.open(str(path).removeprefix("/dev/fake-"))
             return real_open(path, flags, *args, **kwargs)
 
+        def close(fd: int) -> None:
+            if fd not in self.shared:
+                self.close(fd)
+                real_close(fd)
+
+        def lock(_fd: int, _how: int) -> None:
+            if self.locked:
+                raise BlockingIOError
+
         monkeypatch.setattr(os, "open", open_)
-        monkeypatch.setattr(select, "poll", Poll)
+        monkeypatch.setattr(os, "close", close)
+        monkeypatch.setattr(select, "poll", _poll(self, select.poll))
         monkeypatch.setattr(
             fcntl, "ioctl", lambda fd, r, arg: self.devices[fd].ioctl(r, arg)
         )
         monkeypatch.setattr(
             mmap, "mmap", lambda _fd, _length, offset: self.mapping[offset]
         )
-        monkeypatch.setattr(
-            chip,
-            "find_device",
-            {
-                chip.DECODER: "/dev/decoder",
-                chip.ENCODER: "/dev/encoder",
-                chip.TONER_IN: "/dev/in",
-                chip.TONER_OUT: "/dev/out",
-            }.get,
-        )
+        monkeypatch.setattr(fcntl, "flock", lock)
+        monkeypatch.setattr(chip, "find_devices", DEVICES.__getitem__)
+
+
+def _poll(kernel: FakeKernel, real: Any) -> type:
+    class Poll:
+        """Waits for the devices and for real files."""
+
+        def __init__(self) -> None:
+            self.real = real()
+            self.fake: list[tuple[Any, int]] = []
+
+        def register(self, fd: int, events: int) -> None:
+            if fd in kernel.devices:
+                self.fake.append((kernel.devices[fd], events))
+            else:
+                self.real.register(fd, events)
+
+        def poll(self, timeout: float) -> list[tuple[int, int]]:
+            fake = [(d.fd, got) for d, e in self.fake if (got := d.ready() & e)]
+            ready: list[tuple[int, int]] = self.real.poll(0 if fake else timeout)
+            return fake + ready
+
+    return Poll

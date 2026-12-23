@@ -28,7 +28,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFont
 
-from .chip import Bitmap, cards_message, dial_message
+from .chip import Bitmap, cards_message, dial_message, for_level
 from .ffmpeg import Band, Dial, DialSheet
 
 _LOGGER = logging.getLogger(__name__)
@@ -169,6 +169,8 @@ class VideoFacts:
     # Pictures missing before the video was sent, and packets lost on the way.
     missing: int | None = None
     lost: int | None = None
+    # How many devices show it. Of several, ``lost`` is the most that one lost.
+    viewers: int = 1
 
 
 @lru_cache(maxsize=16)
@@ -484,10 +486,11 @@ class ChipLayer(LiveLayer):
             canvas = Image.new("RGBA", (width, height))
             canvas.paste(image, (left, top))
             bitmaps.append(Bitmap(x - left, y - top, width, height, canvas.tobytes()))
-        return cards_message(bitmaps)
+        return for_level(self._size[1], cards_message(bitmaps))
 
     def _once(self) -> bytes:
         """Return the dial. Drawing it takes a while, so the video starts first."""
         if (dial := self.dial) is None:
             return b""
-        return dial_message(dial.x, dial.y, dial_turns(dial.size, dial.colour))
+        turns = dial_turns(dial.size, dial.colour)
+        return for_level(self._size[1], dial_message(dial.x, dial.y, turns))

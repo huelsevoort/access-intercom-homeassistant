@@ -1,14 +1,17 @@
-"""Which live view is encoded here: for the night picture or for info cards.
+"""What is encoded here: videos for the night picture or for info cards.
 
 The Intercom offers no exposure or night mode, so in the dark the picture is
-filtered here. That costs more than a CPU core of a Pi 4, so only one live
-view at a time gets it; recordings and further views stay copied. Snapshots
-are filtered too: they are small and rare.
+filtered here. That costs more than a CPU core of a Pi 4. Recordings stay
+copied. Snapshots are filtered too: they are small and rare.
 
-Info cards by day (option) need new video as well and share that one place.
-The video chip of a Raspberry Pi makes it (``chip.py``), where there is one:
-it has room for one video of the Intercom's full size. The chip also gives the
-video the owner's look (``look.py``), which alone is reason enough to use it.
+Info cards by day (option) need new video as well. The video chip of a
+Raspberry Pi makes it (``chip.py``), where there is one. It also gives the video
+the owner's look (``look.py``), which alone is reason enough to use it, and it
+encodes the night picture, for any number of live views (``SharedVideo``).
+
+There is one place, for one doorbell: a second decoder would hang the chip (see
+``chip.Decoder``), and the processor has no time for a second video either.
+Without the chip it is for one live view. All others are copied.
 """
 
 from __future__ import annotations
@@ -21,8 +24,8 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import Final
 
-from .ffmpeg import chip_probe_command, encoder_probe_args, stop_process
-from .look import NEUTRAL, Look
+from .ffmpeg import chip_probe_command, night_probe_command, stop_process
+from .look import Look
 from .redact import redact
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,7 +35,8 @@ PROBE_TIMEOUT: Final = 10.0
 READY_S: Final = 5.0
 # A filtered live view that dies this early counts as a failed filter.
 EARLY_FAILURE_S: Final = 10.0
-# After a failure live views are copied for this long, then tried again.
+# After a failure live views are copied for this long, then tried again. If it
+# had worked, one more try comes first, but only one in this time.
 PAUSE_S: Final = 600.0
 # Something for the chip to do when it is tried.
 PROBE_LOOK: Final = Look(brightness=10)
@@ -45,10 +49,16 @@ class Making(StrEnum):
     NIGHT = "night"  # filtered by ffmpeg, with info cards if there are any
     CARDS = "cards"  # info cards drawn by ffmpeg
     CHIP = "chip"  # info cards and look made on the Pi's video chip
+    CHIP_NIGHT = "chip_night"  # filtered by ffmpeg, the rest on the chip
+
+    @property
+    def on_chip(self) -> bool:
+        """Whether ``chip.py`` makes it, for any number of live views."""
+        return self in (Making.CHIP, Making.CHIP_NIGHT)
 
 
 class EncoderSlot:
-    """The one place for an encoded live view; shared by all doorbells."""
+    """The place for encoded videos; shared by all doorbells."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -71,15 +81,15 @@ class EncoderSlot:
         self._is_dark = is_dark
         self._ffmpeg = ffmpeg
         self._clock = clock
-        self._owner: object | None = None
+        self._owner: object = None
         self._paused_until: float | None = None
-        # Whether the Pi's video chip encodes for ffmpeg, and whether it does
-        # all the work for info cards; False until the probes say so.
-        self.hardware = False
+        self._failed_at: float | None = None
+        # Whether the Pi's video chip does all the work for info cards; False
+        # until the probe says so.
         self.chip = False
-        # Whether its picture processor works, which makes pictures smaller. And
-        # whether that also gives the video a look, as the owner wants it.
-        self.scales = False
+        # Whether it does so for the night picture, except for the filters.
+        self.chip_night = False
+        # And whether it also gives the video a look, as the owner wants it.
         self.tones = False
         self._probed = asyncio.Event()
         self._probed.set()  # unless a probe runs
@@ -105,50 +115,44 @@ class EncoderSlot:
         """Let the video chip work on a few pictures of the real size."""
         self._probed.clear()
         try:
-            encoded = await self._run(self._ffmpeg, *encoder_probe_args())
-            self.hardware = bool(encoded)
-            # They write nothing themselves, and end with an error if the chip
-            # did not do its part.
+            if self._night:
+                self.chip_night = await self._works(night_probe_command(self._ffmpeg))
             if self._look or self._always:
-                self.scales = await self._chip_does(PROBE_LOOK)
-            self.tones = self._look and self.scales
-            self.chip = self.scales or (self._always and await self._chip_does(NEUTRAL))
+                probe = chip_probe_command(self._ffmpeg, PROBE_LOOK)
+                self.chip = await self._works(probe)
+            self.tones = self._look and self.chip
         finally:
             self._probed.set()
         _LOGGER.debug(
-            "Video chip: encodes %s, cards %s, look %s",
-            *(self.hardware, self.chip, self.tones),
+            "Video chip: night picture %s, cards %s, look %s",
+            *(self.chip_night, self.chip, self.tones),
         )
 
-    async def _chip_does(self, look: Look) -> bool:
-        command = chip_probe_command(self._ffmpeg, look)
-        return await self._run(*command) is not None
-
-    async def _run(self, *command: str) -> bytes | None:
-        """Run a probe; return what it wrote, None if it failed."""
+    async def _works(self, command: list[str]) -> bool:
+        """Run a probe; it ends with an error if the chip did not do its part."""
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as err:
             _LOGGER.debug("Cannot probe the video chip: %s", err)
-            return None
+            return False
         try:
             async with asyncio.timeout(PROBE_TIMEOUT):
-                output, errors = await proc.communicate()
+                _, errors = await proc.communicate()
         except TimeoutError:
-            output, errors = b"", b"no answer"
+            errors = b"no answer"
         finally:
             await stop_process(proc, grace=1)
         if proc.returncode != 0:
             _LOGGER.debug(
                 "Video chip probe: %s", redact(errors.decode(errors="replace"))
             )
-            return None
-        return output
+            return False
+        return True
 
     async def ready(self) -> None:
         """Wait a little for a probe that runs, before a view is claimed.
@@ -161,14 +165,15 @@ class EncoderSlot:
                 await self._probed.wait()
 
     def claim(self, owner: object) -> Making:
-        """Say how a new live view is made; only one at a time is encoded."""
-        if self._owner is not None or self.paused:
+        """Say how a new video is made: by the camera if there is no room."""
+        # While the chip is tried, nothing else may use it.
+        if self.active or self.paused or not self._probed.is_set():
             return Making.COPY
         if self.dark:
-            making = Making.NIGHT
-        elif self._always and self._probed.is_set():
+            making = Making.CHIP_NIGHT if self.chip_night else Making.NIGHT
+        elif self._always:
             making = Making.CHIP if self.chip else Making.CARDS
-        elif self.tones and self._probed.is_set():
+        elif self.tones:
             making = Making.CHIP
         else:
             return Making.COPY
@@ -177,12 +182,18 @@ class EncoderSlot:
         return making
 
     def release(self, owner: object) -> None:
-        """Free it again; ignored for a live view that does not have it."""
-        if self._owner == owner:
+        """Free it again; ignored for a video that does not have it."""
+        if self._owner is owner:
             self._owner = None
 
-    def failed(self, owner: object) -> None:
-        """Copy live views for a while after the filter failed."""
+    def failed(self, owner: object, *, worked: bool = False) -> None:
+        """Copy live views for a while after a failure.
+
+        If the video had ``worked``, a new one may start at once instead.
+        """
         self.release(owner)
         self.failures += 1
-        self._paused_until = self._clock() + PAUSE_S
+        now, before = self._clock(), self._failed_at
+        self._failed_at = now
+        if not worked or (before is not None and now - before < PAUSE_S):
+            self._paused_until = now + PAUSE_S

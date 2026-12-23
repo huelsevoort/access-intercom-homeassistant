@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -31,7 +32,7 @@ from custom_components.unifi_access_intercom.const import (
 from custom_components.unifi_access_intercom.day_detail import Stage
 from custom_components.unifi_access_intercom.hap import ffmpeg
 from custom_components.unifi_access_intercom.hap import overlay as drawing
-from custom_components.unifi_access_intercom.hap.chip import read_cards, read_dial
+from custom_components.unifi_access_intercom.hap.chip import Messages
 from custom_components.unifi_access_intercom.hap.encoder_slot import EncoderSlot, Making
 from custom_components.unifi_access_intercom.hap.overlay import (
     Card,
@@ -218,6 +219,23 @@ def test_every_card_is_in_a_band(
             )
 
 
+def _read(data: bytes, height: int) -> Any:
+    """Return what ``chip.py`` is told for a size."""
+    source, target = os.pipe()
+    os.set_blocking(target, False)
+    messages = []
+    with os.fdopen(source, "rb", 0) as pipe:
+        reader = Messages(pipe)
+        for start in range(0, len(data), 1 << 16):
+            os.write(target, data[start : start + (1 << 16)])
+            reader.read()
+        messages += list(reader)
+    os.close(target)
+    ((told, message),) = messages
+    assert told == height
+    return message
+
+
 async def test_chip_gets_the_cards_only_when_they_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -235,7 +253,7 @@ async def test_chip_gets_the_cards_only_when_they_change(
     pipe = Pipe(3)
     async with asyncio.timeout(5):
         await layer.async_feed(pipe)  # type: ignore[arg-type]
-    shown = [read_cards(bytearray(data)) for data in pipe.sent]
+    shown = [_read(data, 1600) for data in pipe.sent]
     assert [len(cards or ()) for cards in shown] == [1, 1, 0]
     assert shown[0]
     [first] = shown[0]
@@ -267,12 +285,11 @@ async def test_the_dial_is_where_the_card_has_it(
         await layer.async_feed(pipe)  # type: ignore[arg-type]
     # The first picture of the video waits for the cards, but not for the dial.
     first, turning, second = pipe.sent
-    dial = read_dial(bytearray(turning))
-    assert dial is not None
+    dial = _read(turning, size[1])
     assert len(dial.turns) == drawing.TURNS
     assert not any(value % 2 for value in dial[:3])
     for data in (first, second):
-        shown = (read_cards(bytearray(data)) or [])[1]
+        shown = _read(data, size[1])[1]
         image = Image.frombytes("RGBA", (shown.width, shown.height), shown.rgba)
         # The corners of the dial are tile, on the card as well.
         for x in (0, dial.size - 1):
@@ -292,7 +309,6 @@ async def test_real_ffmpeg_turns_the_dial() -> None:
     video = ffmpeg.encoded_video_args(
         *(config,),
         height=1280,
-        hardware=False,
         night=True,
         bands=layer.bands,
         sheet=layer.sheet,
@@ -345,7 +361,7 @@ async def test_real_ffmpeg_lays_the_cards_over_the_video() -> None:
     assert len(layer.bands) == 2
     config = {**LIVE_CONFIG, "v_srtp_key": "k", "a_srtp_key": "k"}
     video = ffmpeg.encoded_video_args(
-        config, height=1280, hardware=False, night=False, bands=layer.bands
+        config, height=1280, night=False, bands=layer.bands
     )
     out = ["-frames:v", "1", "-f", "image2", "-c:v", "mjpeg", "-"]
     jpeg = await _run_ffmpeg(layer, config, video, out)
@@ -382,6 +398,21 @@ def _homekit(entry: MockConfigEntry, **scene: Any) -> MagicMock:
     homekit = MagicMock(day_detail=detail, encoder=MagicMock(paused=False))
     entry.runtime_data.homekit = homekit
     return homekit
+
+
+@pytest.mark.parametrize(
+    ("language", "text"),
+    [("en", "Shown on 2 devices"), ("de", "Auf 2 Geräten zu sehen")],
+)
+async def test_what_one_of_several_devices_asked_for_is_not_shown_to_all(
+    hass: HomeAssistant, mock_client: MagicMock, language: str, text: str
+) -> None:
+    entry = await setup_entry(hass, {CONF_OVERLAY: LAYOUT})
+    hass.config.language = language
+    facts = VideoFacts(30, (1200, 1600), channel="high", viewers=2)
+    video = InfoCards(hass, entry).card(Kind.VIDEO, 0, facts)
+    assert video is not None
+    assert (video.title, video.more) == ("Video: High", text)
 
 
 async def test_what_the_cards_say(hass: HomeAssistant, mock_client: MagicMock) -> None:
