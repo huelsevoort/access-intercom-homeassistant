@@ -420,6 +420,7 @@ async def test_quick_picture_when_the_night_look_takes_too_long(
     fails: bool,
 ) -> None:
     monkeypatch.setattr(module, "QUICK_AFTER_S", 0.2)
+    monkeypatch.setattr(module, "ANSWER_S", 1)
     pictures = make(dark=lambda: True)
     buffer.feed(KEY + NEXT)
     clock.now += 3
@@ -455,6 +456,7 @@ async def test_quick_picture_when_there_is_no_older_one(
 ) -> None:
     """Nobody rang, the last picture is long ago and the Pi is busy."""
     monkeypatch.setattr(module, "QUICK_AFTER_S", 0.2)
+    monkeypatch.setattr(module, "ANSWER_S", 1)
     pictures = make(dark=lambda: True)
     buffer.feed(KEY + NEXT)
     clock.now += 3
@@ -462,6 +464,27 @@ async def test_quick_picture_when_there_is_no_older_one(
     monkeypatch.setenv("FAKE_FFMPEG_HANG", "image2pipe")
     assert await pictures.preview(640, 360) == (FAKE, False)
     assert "image2" in calls(fake_ffmpeg)[-1]
+    assert pictures.status.quick == 1
+
+
+async def test_a_night_picture_is_worth_waiting_for(
+    make: Make, clock: Clock, buffer: TsPrebuffer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The quick one is almost black, and there is still time."""
+    monkeypatch.setattr(module, "QUICK_AFTER_S", 0.1)
+    pictures = make(dark=lambda: True)
+    buffer.feed(KEY + NEXT)
+    clock.now += 3
+    buffer.feed(NEXT)
+
+    async def run(args: list[str], _data: bytes | None) -> bytes:
+        if "image2pipe" not in args:
+            return b"black"
+        await until(lambda: pictures.status.quick)
+        return b"night"
+
+    monkeypatch.setattr(pictures, "_run", run)
+    assert await pictures.preview(640, 360) == (b"night", False)
     assert pictures.status.quick == 1
 
 

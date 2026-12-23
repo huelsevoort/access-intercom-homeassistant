@@ -79,7 +79,7 @@ A new firewall rule can also block the deliveries while the webhook still exists
 | The video stream stops or sends nothing for 15 seconds | It is started again. If it is still down after 10 minutes, a notice appears until it is back. |
 | UniFi Protect does not answer | Talkback and the small video channels pause until it does |
 | The port of a HomeKit doorbell is in use | A notice appears, and the integration tries again in the background |
-| A picture for Apple Home fails or takes too long | The video buffer, UniFi Protect and the stream are tried in turn, then the last picture of up to 90 seconds ago is shown. If there is none, a quick one without the night picture is shown. The same goes for a Ring: no picture from before it is shown |
+| A picture for Apple Home fails or takes too long | The video buffer, UniFi Protect and the stream are tried in turn, then the last picture of up to 90 seconds ago is shown. If there is none, a quick one without the night picture is shown, but not before the time is almost up, as it is nearly black. The same goes for a Ring: no picture from before it is shown |
 | An iPhone disappears during a live view | The live view ends after 30 seconds of silence |
 | HomeKit does not start | Everything else keeps working |
 
