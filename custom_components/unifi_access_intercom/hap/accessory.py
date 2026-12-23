@@ -191,8 +191,9 @@ class _LockTarget(CharacteristicDelegate):
 class _Setting(CharacteristicDelegate):
     """Answer reads with the stored value; hand writes to the host."""
 
-    def __init__(self, on_set: Callable[[bool], None]) -> None:
+    def __init__(self, on_set: Callable[[Any], None], *, raw: bool = False) -> None:
         self._on_set = on_set
+        self._raw = raw
 
     async def on_get(self, context: CharReadContext) -> Any:  # noqa: ANN401
         """Return the stored value."""
@@ -200,7 +201,7 @@ class _Setting(CharacteristicDelegate):
 
     async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
         """Pass the new setting on."""
-        self._on_set(bool(value))
+        self._on_set(value if self._raw else bool(value))
 
 
 class Numbers(IIDManager):
@@ -228,6 +229,17 @@ class Numbers(IIDManager):
             and service.display_name == "Doorbell"
         ):
             return MUTE_IID
+        trial = {
+            ("CameraOperatingMode", "CameraOperatingModeIndicator"): 910,
+            ("Doorbell", "Volume"): 911,
+            ("Speaker", "Volume"): 912,
+            ("CameraRTPStreamManagement", "DigitalZoom"): 913,
+            ("CameraRTPStreamManagement", "ImageRotation"): 914,
+            ("CameraRTPStreamManagement", "ImageMirroring"): 915,
+        }
+        kind = service.display_name if service else ""
+        if (number := trial.get((str(kind), str(obj.display_name)))) is not None:
+            return number
         own = service.unique_id if service else None
         if isinstance(own, int) and own:
             number = own * STREAM_IID + self._own[own]
@@ -348,6 +360,7 @@ class IntercomDoorbell(Camera):
         self._add_hold()
         self._add_contact()
         self._night_vision = self._add_night_vision()
+        self._add_trial()
         self._mute = self._add_char(bell, "Mute").configure_char(
             "Mute", value=False, delegate=_Setting(self.hooks.on_mute)
         )
@@ -393,6 +406,41 @@ class IntercomDoorbell(Camera):
         char.broker = self
         self.iid_manager.assign(char)
         return service
+
+    def _add_trial(self) -> None:
+        """TRIAL ONLY: see which settings the Home app shows; they do nothing."""
+
+        def add(service: Service, name: str, value: Any) -> None:  # noqa: ANN401
+            def changed(new: Any) -> None:  # noqa: ANN401
+                self.hooks.note(f"Trial: {service.display_name} {name} = {new}")
+
+            self._add_char(service, name).configure_char(
+                name, value=value, delegate=_Setting(changed, raw=True)
+            )
+
+        found: dict[str, dict[str, Any]] = {
+            "CameraOperatingMode": {"CameraOperatingModeIndicator": True},
+            "Doorbell": {"Volume": 80},
+            "Speaker": {"Volume": 80},
+            "CameraRTPStreamManagement": {
+                "DigitalZoom": 1.0,
+                "ImageRotation": 0,
+                "ImageMirroring": False,
+            },
+        }
+        for kind, values in found.items():
+            if (service := self.get_service(kind)) is not None:
+                for name, value in values.items():
+                    add(service, name, value)
+        management = self.add_preload_service("LockManagement", unique_id=12)
+        management.configure_char("Version", value="1.0")
+        for name, value in {
+            "LockManagementAutoSecurityTimeout": 10,
+            "AudioFeedback": True,
+            "CurrentDoorState": 1,
+            "LockLastKnownAction": 7,
+        }.items():
+            add(management, name, value)
 
     def _add_contact(self) -> None:
         self._contact = None
