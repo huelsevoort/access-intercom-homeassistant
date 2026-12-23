@@ -93,6 +93,7 @@ from .hap.zones import Alert
 from .motion_zones import entry_motion_setup
 from .overlay import InfoCards
 from .picture_look import PictureLook, entry_settings
+from .protect import ProtectError
 from .protect_camera import ProtectCamera
 from .rings import RingEvent, RingEventType, ring_signal
 
@@ -119,6 +120,8 @@ RETRY_MIN_S: Final = 30.0
 RETRY_MAX_S: Final = 1800.0
 # Motion rings no more often than this.
 MOTION_RING_S: Final = 60.0
+# Protect is asked at most this often for the status light Apple Home shows.
+STATUS_LIGHT_S: Final = 30.0
 # Names in Apple Home; there the owner can change them.
 DOOR_NAMES: Final = {
     "en": ("Keep unlocked", "Door contact"),
@@ -261,6 +264,7 @@ class HomeKitDoorbells:
         self._settings = settings_store(hass, entry.entry_id)
         self._night_off = False
         self._muted: set[str] = set()
+        self._status_light_at = float("-inf")
         self._prebuffer: TsPrebuffer | None = None
         self._night_buffer: TsPrebuffer | None = None
         self._note = coordinator.journal.note("homekit")
@@ -491,6 +495,39 @@ class HomeKitDoorbells:
             self._muted.discard(subentry_id)
         self._save_settings()
 
+    async def _set_status_light(self, on: bool) -> None:  # noqa: FBT001
+        """Switch the Intercom's status light for Apple Home."""
+        try:
+            await self.protect.set_status_light(on)
+        except ProtectError as err:
+            _LOGGER.warning("HomeKit could not switch the status light: %s", err)
+            raise
+        self._show_status_light()
+
+    @callback
+    def _show_status_light(self) -> None:
+        if (on := self.protect.status_light) is not None:
+            for doorbell in self.doorbells.values():
+                doorbell.server.accessory.set_status_light(on)
+
+    @callback
+    def _status_light_read(self) -> None:
+        """Look whether the setting was changed in UniFi, once in a while."""
+        now = self.hass.loop.time()
+        if now - self._status_light_at < STATUS_LIGHT_S:
+            return
+        self._status_light_at = now
+        self.entry.async_create_background_task(
+            self.hass, self._async_read_status_light(), "homekit status light"
+        )
+
+    async def _async_read_status_light(self) -> None:
+        try:
+            await self.protect.read_status_light()
+        except ProtectError:
+            return  # the last known value stays
+        self._show_status_light()
+
     def _save_settings(self) -> None:
         self._settings.async_delay_save(
             lambda: {"night_off": self._night_off, "muted": sorted(self._muted)}, 1
@@ -599,6 +636,8 @@ class HomeKitDoorbells:
             night_vision=self._set_night_vision
             if self.entry.options.get(CONF_NIGHT_PICTURE, False)
             else None,
+            status_light=self._set_status_light if self.protect.configured else None,
+            on_status_light_read=self._status_light_read,
             open_talkback=self.protect.talkback if self.protect.configured else None,
             gain_db=self._gain,
             recording_lead_s=self._lead_s,
@@ -638,6 +677,8 @@ class HomeKitDoorbells:
         await self.hass.async_add_executor_job(server.setup)
         server.accessory.set_night_vision(not self._night_off)
         server.accessory.set_muted(subentry_id in self._muted)
+        if (light := self.protect.status_light) is not None:
+            server.accessory.set_status_light(light)
         try:
             await server.async_start()
         except OSError as err:

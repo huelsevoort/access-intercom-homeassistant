@@ -47,10 +47,11 @@ class ProtectCameraInfo(NamedTuple):
     id: str
     # Without it Protect answers HTTP 400 to a request for a big snapshot.
     full_hd_snapshot: bool
+    status_light: bool | None = None
 
 
 class ProtectClient:
-    """Read the Intercom's camera and open Talkback sessions."""
+    """Read the Intercom's camera, open Talkback, switch its status light."""
 
     def __init__(self, session: aiohttp.ClientSession, host: str, api_key: str) -> None:
         """Talk to the console at ``host`` (port 443)."""
@@ -59,7 +60,11 @@ class ProtectClient:
         self._headers = {"X-API-KEY": api_key, "Accept": "application/json"}
 
     async def _request(
-        self, method: str, path: str, params: dict[str, str] | None = None
+        self,
+        method: str,
+        path: str,
+        params: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
     ) -> bytes:
         try:
             async with self._session.request(
@@ -67,6 +72,7 @@ class ProtectClient:
                 f"{self._base}{path}",
                 headers=self._headers,
                 params=params,
+                json=body,
                 timeout=TIMEOUT,
             ) as resp:
                 if resp.status in (401, 403):
@@ -97,10 +103,13 @@ class ProtectClient:
                 continue
             if normalize_mac(str(camera.get("mac") or "")) == wanted:
                 flags = camera.get("featureFlags")
+                led = camera.get("ledSettings")
+                light = led.get("isEnabled") if isinstance(led, dict) else None
                 return ProtectCameraInfo(
                     str(camera["id"]),
                     isinstance(flags, dict)
                     and flags.get("supportFullHdSnapshot") is True,
+                    light if isinstance(light, bool) else None,
                 )
         return None
 
@@ -126,6 +135,12 @@ class ProtectClient:
             msg = "the snapshot is not a JPEG"
             raise ProtectError(msg)
         return image
+
+    async def set_status_light(self, camera_id: str, *, on: bool) -> None:
+        """Turn the camera's status light on or off."""
+        await self._request(
+            "PATCH", f"/cameras/{camera_id}", body={"ledSettings": {"isEnabled": on}}
+        )
 
     async def talkback(self, camera_id: str) -> tuple[str, int]:
         """Open a talkback session; return where to send Opus RTP to."""

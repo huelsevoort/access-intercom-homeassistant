@@ -79,6 +79,7 @@ HOLD_ID: Final = 10
 CONTACT_ID: Final = 11
 NIGHT_VISION_IID: Final = 900
 MUTE_IID: Final = 901
+STATUS_LIGHT_IID: Final = 910
 # A Door is released for some seconds only (10 at the first real one). That is
 # no unlocked Door, and Apple Home would report each release twice.
 LASTING_S: Final = 30.0
@@ -125,6 +126,11 @@ class DoorbellHooks:
     # Turn the night picture on or off in the camera's settings; None: no such
     # setting.
     night_vision: Callable[[bool], None] | None = None
+    # Turn the Intercom's status light on or off, raise to refuse; None: no such
+    # setting.
+    status_light: Callable[[bool], Awaitable[None]] | None = None
+    # Somebody looks at that setting: it may have been changed elsewhere.
+    on_status_light_read: Callable[[], None] = lambda: None
     # Remember whether Apple Home silenced this doorbell.
     on_mute: Callable[[bool], None] = lambda _muted: None
     # Open a Protect talkback session; None until an API key is set.
@@ -203,6 +209,25 @@ class _Setting(CharacteristicDelegate):
         self._on_set(bool(value))
 
 
+class _StatusLight(CharacteristicDelegate):
+    """Answer reads with the last known value; wait for UniFi on writes."""
+
+    def __init__(
+        self, on_read: Callable[[], None], on_set: Callable[[bool], Awaitable[None]]
+    ) -> None:
+        self._on_read = on_read
+        self._on_set = on_set
+
+    async def on_get(self, context: CharReadContext) -> Any:  # noqa: ANN401
+        """Return the stored value; a newer one follows as an event."""
+        self._on_read()
+        return context.characteristic.value
+
+    async def on_set(self, value: Any, context: CharWriteContext) -> None:  # noqa: ANN401, ARG002
+        """Switch the light or refuse."""
+        await self._on_set(bool(value))
+
+
 class Numbers(IIDManager):
     """Numbers the services for the controllers, which must never change.
 
@@ -221,6 +246,8 @@ class Numbers(IIDManager):
         """Return the number for a service or something in it."""
         if obj.display_name == "NightVision":
             return NIGHT_VISION_IID
+        if obj.display_name == "CameraOperatingModeIndicator":
+            return STATUS_LIGHT_IID
         service = obj if isinstance(obj, Service) else obj.service
         if (
             obj.display_name == "Mute"
@@ -348,6 +375,7 @@ class IntercomDoorbell(Camera):
         self._add_hold()
         self._add_contact()
         self._night_vision = self._add_night_vision()
+        self._status_light = self._add_status_light()
         self._mute = self._add_char(bell, "Mute").configure_char(
             "Mute", value=False, delegate=_Setting(self.hooks.on_mute)
         )
@@ -408,6 +436,20 @@ class IntercomDoorbell(Camera):
             return None
         return self._add_char(service, "NightVision").configure_char(
             "NightVision", value=True, delegate=_Setting(self.hooks.night_vision)
+        )
+
+    def _add_status_light(self) -> Characteristic | None:
+        """Add the setting for the light that shows the camera is on."""
+        service = self.get_service("CameraOperatingMode")
+        if self.hooks.status_light is None or service is None:
+            return None
+        name = "CameraOperatingModeIndicator"
+        return self._add_char(service, name).configure_char(
+            name,
+            value=True,
+            delegate=_StatusLight(
+                self.hooks.on_status_light_read, self._set_status_light
+            ),
         )
 
     @property
@@ -581,6 +623,22 @@ class IntercomDoorbell(Camera):
         """Show whether the night picture is on."""
         if self._night_vision is not None:
             self._night_vision.set_value(on)
+
+    def set_status_light(self, on: bool) -> None:  # noqa: FBT001
+        """Show whether the Intercom's status light is on."""
+        if self._status_light is not None:
+            self._status_light.set_value(on)
+
+    async def _set_status_light(self, on: bool) -> None:  # noqa: FBT001
+        """Switch the status light; if that fails, show what it was."""
+        assert self.hooks.status_light is not None  # noqa: S101
+        assert self._status_light is not None  # noqa: S101
+        before = bool(self._status_light.value)
+        try:
+            await self.hooks.status_light(on)
+        except Exception:
+            self.driver.loop.call_soon(self.set_status_light, before)
+            raise
 
     # ------------------------------------------------------- controllers ---
 

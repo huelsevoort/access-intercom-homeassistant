@@ -637,6 +637,71 @@ async def test_night_vision_in_apple_home_turns_the_night_picture_off(
         assert homekit._night_now()
 
 
+async def test_status_light_in_apple_home_is_the_one_in_protect(
+    hass: HomeAssistant,
+    named_targets: MagicMock,
+    mock_stream: StreamList,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    def protect_says(*, on: bool, status: int = 200) -> None:
+        aioclient_mock.clear_requests()
+        camera = {"id": CAMERA_ID, "mac": INTERCOM_MAC}
+        aioclient_mock.get(
+            f"{PROTECT}/cameras", json=[{**camera, "ledSettings": {"isEnabled": on}}]
+        )
+        aioclient_mock.get(f"{PROTECT}/cameras/{CAMERA_ID}/rtsps-stream", json={})
+        aioclient_mock.patch(f"{PROTECT}/cameras/{CAMERA_ID}", status=status, json={})
+
+    protect_says(on=False)
+    with patch(
+        "custom_components.unifi_access_intercom.homekit.serial_number",
+        return_value=INTERCOM_MAC,
+    ):
+        homekit = await setup(hass, homekit_entry(port=free_port(), protect=True))
+        char = homekit.doorbells[SUBENTRY_ID].server.accessory._status_light
+        assert char is not None
+        assert char.value is False
+        write = MagicMock()
+        read = MagicMock(characteristic=char)
+
+        await char.delegate.on_set(True, write)
+        assert aioclient_mock.mock_calls[-1][0] == "PATCH"
+        assert aioclient_mock.mock_calls[-1][2] == {"ledSettings": {"isEnabled": True}}
+        assert char.value is True
+
+        # Refused: the Home app shows what it was.
+        protect_says(on=True, status=500)
+        with pytest.raises(ProtectError):
+            await char.delegate.on_set(False, write)
+        await asyncio.sleep(0)
+        assert char.value is True
+
+        # Changed in UniFi: the next look brings it, and asks only once.
+        protect_says(on=False)
+        await char.delegate.on_get(read)
+        await char.delegate.on_get(read)
+        await until(lambda: char.value is False)
+        assert char.value is False
+        assert len(aioclient_mock.mock_calls) == 1
+
+        # Protect does not answer: the last known value stays.
+        homekit._status_light_at = float("-inf")
+        aioclient_mock.clear_requests()
+        aioclient_mock.get(f"{PROTECT}/cameras", status=500)
+        await char.delegate.on_get(read)
+        await until(lambda: len(aioclient_mock.mock_calls) == 1)
+        assert char.value is False
+
+
+async def test_no_status_light_without_the_api_key(
+    hass: HomeAssistant, named_targets: MagicMock, mock_stream: StreamList
+) -> None:
+    homekit = await setup(hass, homekit_entry(port=free_port()))
+    acc = homekit.doorbells[SUBENTRY_ID].server.accessory
+    assert acc._status_light is None
+    acc.set_status_light(False)
+
+
 async def test_live_view_snapshot_and_talkback(
     hass: HomeAssistant,
     named_targets: MagicMock,
