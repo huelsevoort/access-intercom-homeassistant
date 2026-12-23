@@ -1037,6 +1037,13 @@ async def test_encoder_slot_serves_one_view_and_pauses_after_a_failure() -> None
     dark = False
     assert night.claim("b") is Making.COPY
     assert (night.views, night.failures) == (2, 1)
+    # What had worked gets one more try, but not again and again.
+    dark = True
+    for later, paused in ((601, False), (599, True), (601, False)):
+        clock.now += later
+        assert night.claim("c") is Making.NIGHT
+        night.failed("c", worked=True)
+        assert night.paused is paused
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")

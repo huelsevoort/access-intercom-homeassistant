@@ -2794,7 +2794,12 @@ def main(argv: Sequence[str]) -> int:
             level.audience.end()
             if level.encoder and level.encoder.soft:
                 level.stop()  # Python must not end in the middle of its work
-    except (ChipError, OSError, ValueError) as err:
+    except BaseException as err:
+        # What ffmpeg says about the closed pipes would hide the reason.
+        camera.kill()
+        camera.wait()
+        if not isinstance(err, (ChipError, OSError, ValueError)):
+            raise
         print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
         return 1
     if not relay.camera_came:

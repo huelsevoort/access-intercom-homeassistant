@@ -375,6 +375,8 @@ class SharedVideo:
         self.levels = [Level(self, *size) for size in reversed(sizes)]
         self._numbers = itertools.count(1)
         self.from_buffer = False
+        # Whether somebody already had a live picture.
+        self._worked = False
         self._process: asyncio.subprocess.Process | None = None
         self._starting: asyncio.Task[None] | None = None
         self._closer: asyncio.Task[None] | None = None
@@ -500,8 +502,10 @@ class SharedVideo:
             again = True
         elif code not in (0, NO_CAMERA):
             # The program tells its own failures from the camera's.
-            shared.encoder.failed(self)
-            shared.note("Encoding failed, going on with the normal picture")
+            shared.encoder.failed(self, worked=self._worked)
+            paused = shared.encoder.paused
+            what = "going on with the normal picture" if paused else "trying again"
+            shared.note(f"Encoding failed, {what}")
             again = True
         watchers = [each for level in self.levels for each in level.disband()]
         await self.close()
@@ -584,6 +588,7 @@ class SharedVideo:
         with contextlib.suppress(ValueError, KeyError, TypeError, StopIteration):
             told = json.loads(report)
             if news := told.get("news"):
+                self._worked |= news == "live"
                 self._level_of(told["to"]).sent(told["to"], str(news))
             elif gone := told.get("gone"):
                 self._gone(gone, str(told["why"]), room=told.get("room", True))

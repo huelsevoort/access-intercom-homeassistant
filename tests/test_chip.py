@@ -392,6 +392,35 @@ def test_a_size_ends_only_after_what_is_inside(kernel: FakeKernel) -> None:
     assert toner.used() == [3, 4]
 
 
+@pytest.mark.parametrize("error", [chip.ChipError("it hangs"), TypeError("a fault")])
+def test_the_reason_for_an_end_is_the_last_that_is_said(
+    run: Any,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    cameras = []
+    start = chip._start_camera
+
+    def starting(*args: Any) -> Any:
+        cameras.append(start(*args))
+        return cameras[-1]
+
+    def fails(_relay: chip.Relay) -> None:
+        raise error
+
+    monkeypatch.setattr(chip, "_start_camera", starting)
+    monkeypatch.setattr(chip.Relay, "run", fails)
+    if isinstance(error, chip.ChipError):
+        assert run(video())[0] == 1
+        assert capfd.readouterr().err == "ChipError: it hangs\n"
+    else:
+        with pytest.raises(TypeError):
+            run(video())
+    ((camera, _),) = cameras
+    assert camera.returncode is not None
+
+
 def test_only_one_of_these_programs_runs(
     run: Any,
     kernel: FakeKernel,

@@ -35,7 +35,8 @@ PROBE_TIMEOUT: Final = 10.0
 READY_S: Final = 5.0
 # A filtered live view that dies this early counts as a failed filter.
 EARLY_FAILURE_S: Final = 10.0
-# After a failure live views are copied for this long, then tried again.
+# After a failure live views are copied for this long, then tried again. If it
+# had worked, one more try comes first, but only one in this time.
 PAUSE_S: Final = 600.0
 # Something for the chip to do when it is tried.
 PROBE_LOOK: Final = Look(brightness=10)
@@ -82,6 +83,7 @@ class EncoderSlot:
         self._clock = clock
         self._owner: object = None
         self._paused_until: float | None = None
+        self._failed_at: float | None = None
         # Whether the Pi's video chip does all the work for info cards; False
         # until the probe says so.
         self.chip = False
@@ -184,8 +186,14 @@ class EncoderSlot:
         if self._owner is owner:
             self._owner = None
 
-    def failed(self, owner: object) -> None:
-        """Copy live views for a while after the filter failed."""
+    def failed(self, owner: object, *, worked: bool = False) -> None:
+        """Copy live views for a while after a failure.
+
+        If the video had ``worked``, a new one may start at once instead.
+        """
         self.release(owner)
         self.failures += 1
-        self._paused_until = self._clock() + PAUSE_S
+        now, before = self._clock(), self._failed_at
+        self._failed_at = now
+        if not worked or (before is not None and now - before < PAUSE_S):
+            self._paused_until = now + PAUSE_S

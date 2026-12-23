@@ -1018,6 +1018,39 @@ async def test_a_broken_chip_never_costs_the_live_view(
         assert not shared.encoder.paused
 
 
+async def test_a_chip_that_had_worked_gets_one_more_try(
+    view: Open,
+    shared: LiveShared,
+    chip_log: Path,
+    ended: MagicMock,
+    notes: list[str],
+) -> None:
+    fails = """
+def joined(message):
+    tell({"news": "live", "to": message.number})
+    if message.height == 1600:
+        sys.exit("the reason")
+"""
+    chip_log.with_name("chip.py").write_text(READ + fails + LISTEN)
+    shared.quality = LiveQuality(Quality.HIGH, Quality.MEDIUM)
+    other = view(**MOBILE)
+    assert await other.start()
+    await until(lambda: other.facts()["seconds_until"])
+    shown = view(**PHONE)
+    assert await shown.start()
+    # At first all of them start again, then they get the camera's own video.
+    await until(lambda: shared.encoder.paused)
+    failed = [note for note in notes if "Encoding failed" in note]
+    assert failed == [
+        "Encoding failed, trying again",
+        "Encoding failed, going on with the normal picture",
+    ]
+    assert "Live view ffmpeg ended (1): the reason" in notes
+    await until(lambda: other.facts()["video"] == shown.facts()["video"] == "copy")
+    assert shared.encoder.failures == 2
+    ended.assert_not_called()
+
+
 async def test_a_chip_that_hangs_costs_only_the_cards(
     view: Open,
     shared: LiveShared,
