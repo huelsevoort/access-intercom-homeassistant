@@ -392,7 +392,9 @@ def test_a_size_ends_only_after_what_is_inside(kernel: FakeKernel) -> None:
     assert toner.used() == [3, 4]
 
 
-@pytest.mark.parametrize("error", [chip.ChipError("it hangs"), TypeError("a fault")])
+@pytest.mark.parametrize(
+    "error", [chip.ChipError("it hangs"), OSError("a fault"), TypeError("a fault")]
+)
 def test_the_reason_for_an_end_is_the_last_that_is_said(
     run: Any,
     capfd: pytest.CaptureFixture[str],
@@ -411,12 +413,16 @@ def test_the_reason_for_an_end_is_the_last_that_is_said(
 
     monkeypatch.setattr(chip, "_start_camera", starting)
     monkeypatch.setattr(chip.Relay, "run", fails)
-    if isinstance(error, chip.ChipError):
-        assert run(video())[0] == 1
-        assert capfd.readouterr().err == "ChipError: it hangs\n"
-    else:
+    if isinstance(error, TypeError):
         with pytest.raises(TypeError):
             run(video())
+    else:
+        assert run(video())[0] == 1
+        said = capfd.readouterr().err
+        if isinstance(error, OSError):
+            assert said.startswith("OSError: a fault (fails, line ")
+        else:
+            assert said == "ChipError: it hangs\n"
     ((camera, _),) = cameras
     assert camera.returncode is not None
 
@@ -838,6 +844,28 @@ def test_the_processor_makes_what_the_chip_has_no_room_for(
     assert len(pictures) == len(shown) >= 12
     assert {each.shape for each in pictures} == {(96, 48)}
     assert all(190 < each[32, 24] < 210 for each in pictures)
+
+
+def test_news_of_what_was_closed_is_not_taken_for_that_of_something_new(
+    kernel: FakeKernel, tight: Callable[[chip.Relay], None]
+) -> None:
+    relay = making((128, 64, 32))
+    tight(relay)
+    coded = pictures_of(video())
+    relay._levels[32].audience.always = True
+    relay._decode(coded[0])
+    step(relay, kernel)
+    assert on_chip(relay) == {128: 21, 32: 5}
+    # In one round everything has news, and somebody comes who wants 64. So the
+    # processor takes over, and its parts get numbers that were just in use.
+    relay._ready = dict.fromkeys(range(max(kernel.devices) + 50), select.POLLIN)
+    relay._levels[32].audience.always = False
+    relay._arrange()
+    relay._levels[32].audience.always = relay._levels[64].audience.always = True
+    relay._arrange()
+    relay._work(relay._ready)
+    (soft,) = [each for each in relay._encoders() if each.soft]
+    soft.close()
 
 
 def test_the_processor_only_gets_small_pictures(

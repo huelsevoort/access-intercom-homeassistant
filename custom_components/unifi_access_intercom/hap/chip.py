@@ -51,6 +51,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from fractions import Fraction
@@ -2442,6 +2443,8 @@ class Relay:
         # none came out since (see ``Level``).
         self._heard = time.monotonic()
         self._asked: float | None = None
+        # What has news in this round, by the number of its device.
+        self._ready: dict[int, int] = {}
         self._follow()
 
     def _waiting(self) -> int:
@@ -2465,7 +2468,7 @@ class Relay:
             due = [level.held[0][0] for level in self._levels.values() if level.held]
             if due:
                 wait = max(0.0, min(due) - time.monotonic())
-            ready = dict(poll.poll(wait * 1000))
+            ready = self._ready = dict(poll.poll(wait * 1000))
             for source in [each for each in self._inputs if each in ready]:
                 if source in self._inputs and not self._inputs[source]():
                     self._inputs.pop(source, None)
@@ -2559,6 +2562,9 @@ class Relay:
         return True
 
     def _stop(self, level: Level) -> None:
+        # What opens next may get the number of what closes here, and has no news
+        # yet. Whatever else has some says so again in the next round.
+        self._ready.clear()
         processor, out = level.place
         level.stop()
         self._toners[processor].close(out)
@@ -2646,6 +2652,7 @@ class Relay:
 
     def _work(self, ready: dict[int, int]) -> None:
         """Move on what is finished in each part of the chip."""
+        self._ready = ready
         source = self._source
         known, done = source.shape, source.done
         for picture in source.work(ready):
@@ -2800,7 +2807,9 @@ def main(argv: Sequence[str]) -> int:
         camera.wait()
         if not isinstance(err, (ChipError, OSError, ValueError)):
             raise
-        print(f"{type(err).__name__}: {err}", file=sys.stderr)  # noqa: T201
+        at = traceback.extract_tb(err.__traceback__)[-1]
+        where = "" if isinstance(err, ChipError) else f" ({at.name}, line {at.lineno})"
+        print(f"{type(err).__name__}: {err}{where}", file=sys.stderr)  # noqa: T201
         return 1
     if not relay.camera_came:
         print("no video came", file=sys.stderr)  # noqa: T201
