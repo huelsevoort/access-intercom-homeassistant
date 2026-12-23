@@ -45,7 +45,8 @@ _LOGGER = logging.getLogger(__name__)
 # last one if need be. The new one may take longer and is there next time.
 ANSWER_S: Final = 4.5
 # If there is no older picture that will do, such as after a Ring, and the good
-# one is not there by now, a quick one is made next to it.
+# one is not there by now, a quick one is made next to it. On a Pi 4 a night
+# preview takes 2.5 to 3.4 s, so mostly the good one is still in time.
 QUICK_AFTER_S: Final = 2.5
 FFMPEG_TIMEOUT: Final = 15.0
 # Protect answers at once or not in time for the Home app.
@@ -323,7 +324,8 @@ class CameraPicture:
         """Return what Apple Home shows for a doorbell, in time for it.
 
         That is a new picture, else one of up to 90 s ago. If there is none,
-        or somebody rang since, it is a quick one without the night look.
+        or somebody rang since, it is a quick one without the night look. That is
+        almost black, so it is only shown when there is no more time.
 
         A ``tile`` shows only the middle of the portrait picture. Apple first
         shrinks what it gets until it fits in 640x360, which leaves 270 pixels
@@ -337,14 +339,19 @@ class CameraPicture:
         older = self._usable(wish, STALE_S)
         making = self._start(wish)
         tasks = {making.task}
-        left = ANSWER_S
+        clock = asyncio.get_running_loop().time
+        until = clock() + ANSWER_S
         if older is None:
             await asyncio.wait(tasks, timeout=QUICK_AFTER_S)
-            left -= QUICK_AFTER_S
+            dark = self._dark()
             # By day the quick one is no quicker, unless this one still waits.
-            if not _succeeded(making.task) and (making.begun is None or self._dark()):
-                tasks.add(self._start(wish._replace(look=_Look.QUICK)).task)
-        if (taken := await _first_success(tasks, left)) is not None:
+            if not _succeeded(making.task) and (making.begun is None or dark):
+                quick = self._start(wish._replace(look=_Look.QUICK)).task
+                if dark:
+                    await asyncio.wait(tasks, timeout=until - clock())
+                if not _succeeded(making.task):
+                    tasks.add(quick)
+        if (taken := await _first_success(tasks, until - clock())) is not None:
             return Preview(taken.image, stale=False)
         reason = _why_not(making.task)
         if older is None:
