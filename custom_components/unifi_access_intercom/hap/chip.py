@@ -158,7 +158,7 @@ SPREAD_S: Final = 0.025
 LOT_S: Final = 0.003
 LEAST_PACKETS: Final = 8
 # Who sends them gets its turn after this long while the rest of the program is
-# busy. Python's usual 5 ms made a keyframe take 66 ms instead of 25 on a Pi 4.
+# busy. Python's usual 5 ms is longer than from one lot to the next.
 TURN_S: Final = 0.001
 # No packet is larger, and there is room for those of the largest picture. The
 # system's limit for that is low, but not for root (SO_RCVBUFFORCE).
