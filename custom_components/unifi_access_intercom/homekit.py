@@ -382,6 +382,9 @@ class HomeKitDoorbells:
             if self.protect.configured
             else None,
             dark=lambda: self.encoder is not None and self.encoder.dark,
+            night_live=lambda: (
+                self.encoder is not None and self.encoder.active and self.encoder.dark
+            ),
             scene=lambda: self.day_detail.scene if self.day_detail else None,
             crop=partial(entry_crop, self.entry),
             cards=self.info_cards.cards,

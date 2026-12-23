@@ -135,6 +135,28 @@ async def test_equal_wishes_share_one_picture(
     assert len(pictures._kept) == module.KEPT
 
 
+async def test_live_night_picture_goes_before_new_previews(
+    make: Make, clock: Clock, fake_ffmpeg: Path
+) -> None:
+    watched = True
+    pictures = make(night_live=lambda: watched)
+    await pictures.preview(640, 360)
+    clock.now += 29
+    assert not (await pictures.preview(640, 360)).stale
+    assert len(calls(fake_ffmpeg)) == 1
+    # The visitor has to be in it all the same.
+    pictures.ring()
+    await pictures.preview(640, 360)
+    assert len(calls(fake_ffmpeg)) == 2
+    clock.now += 31
+    await pictures.preview(640, 360)
+    assert len(calls(fake_ffmpeg)) == 3
+    watched = False
+    clock.now += 3
+    await pictures.preview(640, 360)
+    assert len(calls(fake_ffmpeg)) == 4
+
+
 async def test_an_older_picture_is_better_than_none(
     make: Make, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
