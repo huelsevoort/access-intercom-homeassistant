@@ -17,8 +17,15 @@ They come and go while it runs.
 The camera sends a keyframe only every 5 s or so. With ``--start`` the video
 begins at once instead, with the last keyframe from the video buffer. The chip
 then decodes what came since faster than it was taken, until the picture is the
-one of now, and goes over to the camera's own video (``Splice``). The night
-picture comes filtered from ffmpeg (``--raw``), which then reads the buffer itself.
+one of now, and goes over to the camera's own video (``Splice``).
+
+The night picture needs filters that the chip does not have. ffmpeg has them, and
+gets the pictures from the chip, decoded, smaller and brighter (``--filter``)::
+
+    ffmpeg (camera) -> decoder -> size, tone -> ffmpeg (filters) -> size -> ...
+
+Without that, ffmpeg does all of it on the processor and hands over finished
+pictures (``--raw`` alone). It then reads the buffer itself.
 
 It runs as a process of its own (``python -I chip.py``), so it can neither
 hold up nor crash Home Assistant, and imports nothing of the integration. The
@@ -126,6 +133,9 @@ MOST_WAITING: Final = 2
 SOFT_PIXELS: Final = 200_000
 SOFT_FPS: Final = 15
 SOFT_GAP_MS: Final = 50
+# Pictures that ffmpeg may have for its filters. If it has more, it does not keep
+# up, and the next one is left out instead of coming late.
+MOST_FILTERED: Final = 3
 # Decoded pictures on their way, on top of what the decoder itself needs.
 SPARE_PICTURES: Final = 4
 PIPE_SIZE: Final = 1 << 20
@@ -836,15 +846,12 @@ class Splice:
     both: from there on nothing is missing and nothing comes twice.
     """
 
-    # Enough of a picture's end to know it by.
-    _END: Final = 32
-
     def __init__(self) -> None:
         """Start with the buffer."""
         self.done = False
         # Pictures of the buffer, and pictures of the camera without a match.
-        self._shown: dict[bytes, int] = {}
-        self._camera: deque[Coded] = deque()
+        self._shown: dict[int, int] = {}
+        self._camera: dict[int, Coded] = {}
         self._last = 0
         # From the camera's times to the buffer's.
         self._shift = 0
@@ -854,39 +861,47 @@ class Splice:
         if self.done:
             return
         yield coded
-        end = bytes(coded.data[-self._END :])
-        self._shown[end] = self._last = coded.ms
-        for index, other in enumerate(self._camera):
-            if other.data[-self._END :] == end:
-                yield from self._go_over(index + 1, coded.ms - other.ms)
-                return
+        mark = self._mark(coded)
+        self._shown[mark] = self._last = coded.ms
+        if other := self._camera.get(mark):
+            after = list(self._camera).index(mark) + 1
+            yield from self._go_over(after, coded.ms - other.ms)
 
     def camera(self, coded: Coded) -> Iterator[Coded]:
         """Take a picture of the camera, yield what is to be shown."""
-        if self._shown:
-            shown = self._shown.get(bytes(coded.data[-self._END :]))
-            if shown is not None:
-                self._shift = shown - coded.ms
-                self.done = True
-                self._camera.clear()
-                return
+        if self._shown and (shown := self._shown.get(self._mark(coded))) is not None:
+            self._shift = shown - coded.ms
+            self.done = True
+            self._camera.clear()
+            return
         if self.done:
             self._shown.clear()
             yield coded._replace(ms=coded.ms + self._shift)
             return
-        self._camera.append(coded._replace(data=bytes(coded.data)))
+        self._camera[self._mark(coded)] = coded._replace(data=bytes(coded.data))
         if len(self._camera) >= UNMATCHED:
-            keys = [i for i, other in enumerate(self._camera) if other.key]
+            keys = [(i, c.ms) for i, c in enumerate(self._camera.values()) if c.key]
             if keys:
+                index, ms = keys[-1]
                 after = self._last + round(1000 * FAST_GAP_S)
-                yield from self._go_over(keys[-1], after - self._camera[keys[-1]].ms)
+                yield from self._go_over(index, after - ms)
+
+    @staticmethod
+    def _mark(coded: Coded) -> int:
+        """Return what a picture is known by: its last part, which has its number.
+
+        What comes before that is not the same on both ways, and the end alone is
+        the same for many pictures of something that hardly moves.
+        """
+        data = bytes(coded.data)
+        return hash(data[data.rfind(START_CODE[1:]) :])
 
     def _go_over(self, index: int, shift: int) -> Iterator[Coded]:
         """Go on with the camera's pictures from this one on."""
         self._shift = shift
         self.done = True
         self._shown.clear()
-        for coded in list(self._camera)[index:]:
+        for coded in list(self._camera.values())[index:]:
             yield coded._replace(ms=coded.ms + shift)
         self._camera.clear()
 
@@ -1857,6 +1872,11 @@ class Source:
     # Pictures that are neither shown nor left out yet, but already went on.
     waiting: Callable[[], int] = staticmethod(lambda: 0)
 
+    @property
+    def old_sound(self) -> bool:
+        """Whether the sound that comes now is older than the camera's."""
+        return False
+
     def decode(self, coded: Coded) -> None:
         """Take a picture that comes in."""
         raise NotImplementedError
@@ -1871,6 +1891,9 @@ class Source:
     def free(self, index: int) -> None:
         """Take back the memory of a picture."""
         raise NotImplementedError
+
+    def close(self) -> None:
+        """End what works on the side."""
 
 
 class Filtered(Source):
@@ -1895,13 +1918,21 @@ class Filtered(Source):
         self._unused = list(range(self.count))
         self._new: list[Picture] = []
 
+    @property
+    def old_sound(self) -> bool:
+        """Finished pictures of a buffer come with its sound."""
+        return self.behind
+
     def decode(self, coded: Coded) -> None:
         """Take a picture, or leave it out if the encoder does not keep up."""
         self.behind, self._first = self.behind and self._first, False
+        self.left_out += not self._keep(coded)
+
+    def _keep(self, coded: Coded) -> bool:
+        """Copy a picture to the chip; False if there is no room."""
         if not self._unused or not self.maps:
-            self.left_out += 1
-            return
-        assert self.shape is not None  # noqa: S101 - from the start
+            return False
+        assert self.shape is not None  # noqa: S101 - maps come later
         width, height, line = self.shape
         index = self._unused.pop()
         for plane, new in zip(
@@ -1911,6 +1942,7 @@ class Filtered(Source):
         ):
             plane[:, : new.shape[1]] = new
         self._new.append(Picture(index, coded.ms))
+        return True
 
     def work(self, ready: dict[int, int]) -> Iterator[Picture]:  # noqa: ARG002
         """Yield what came."""
@@ -2060,6 +2092,150 @@ class Decoder(Source):
             self._pictures.put(index)
         self._pictures.start()
         self.shape = Shape(width, height, fmt.planes[0].line)
+
+
+class Cleaned(Filtered):
+    """The camera's own video, filtered by ffmpeg but decoded by the chip.
+
+    To decode the full size, make it smaller and lift the shadows takes the
+    processor of a Pi 4 more than a core. The chip does all of that on the side,
+    so ffmpeg only denoises. A thread writes to it, because no pipe takes a whole
+    picture.
+    """
+
+    def __init__(
+        self,
+        decoder: Decoder,
+        small: Shape,
+        ffmpeg: subprocess.Popen[bytes],
+        fps: int,
+        tone: Tone = AS_IT_IS,
+    ) -> None:
+        """``ffmpeg`` takes and gives pictures of the size ``small``.
+
+        They get their ``tone`` before that.
+        """
+        super().__init__(small)
+        if small.line != small.width:
+            msg = f"ffmpeg cannot filter pictures {small.width} wide here"
+            raise ChipError(msg)
+        # Encoders may only take what memory the decoder has left.
+        self.shape = None
+        self._small = small
+        self._tone = tone
+        self._decoder = decoder
+        self._scaler: Toner | None = None
+        self._scaled: Toned | None = None
+        assert ffmpeg.stdin is not None  # noqa: S101 - pipes, both
+        assert ffmpeg.stdout is not None  # noqa: S101
+        self._to, self._from = ffmpeg.stdin.fileno(), ffmpeg.stdout.fileno()
+        self._reader = RawReader(small.width, small.height, fps)
+        # In the dark the camera takes 15 a second, and no filter can do more.
+        self._gap_ms = 750 // fps
+        self._last_ms = -self._gap_ms
+        # Times of the pictures that ffmpeg has, and since when it has them.
+        self._inside: deque[tuple[int, float]] = deque()
+        self._skipped = 0
+        self._jobs: SimpleQueue[tuple[int, memoryview] | None] = SimpleQueue()
+        self._written: deque[int] = deque()
+        self._failed: OSError | None = None
+        self._bell = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        self._thread = threading.Thread(target=self._write, daemon=True)
+        self._thread.start()
+
+    @property
+    def old_sound(self) -> bool:
+        """The sound comes from the camera itself."""
+        return False
+
+    def decode(self, coded: Coded) -> None:
+        """Take a picture of the camera; the video starts at a keyframe."""
+        self._decoder.decode(coded)
+        self._follow()
+
+    def _follow(self) -> None:
+        """Be as far as the decoder is."""
+        decoder = self._decoder
+        self.taken, self.done, self.behind = decoder.taken, decoder.done, decoder.behind
+        self.left_out = decoder.left_out + self._skipped
+
+    def watch(self, poll: select.poll) -> None:
+        """Say what there may be news about."""
+        self._decoder.watch(poll)
+        if self._scaled and self._scaled.busy:
+            poll.register(self._scaled.fd, select.POLLIN)
+        poll.register(self._bell, select.POLLIN)
+        poll.register(self._from, select.POLLIN)
+
+    def work(self, ready: dict[int, int]) -> Iterator[Picture]:
+        """Move on what is finished; yield what is filtered."""
+        pictures = list(self._decoder.work(ready))
+        if self._scaler is None and self._decoder.shape:
+            self._scaler = Toner(
+                *(toners()[1], self._tone, self._decoder.shape, self._decoder),
+                [self._small],
+            )
+            self._scaled = self._scaler.open(0)
+            self.shape = self._small
+        if self._scaler and self._scaled:
+            for picture in pictures:
+                self._scaler.put(picture)
+            if _news(ready, self._scaled.fd) and (scaled := self._scaled.take()):
+                self._filter(self._scaled, *scaled)
+            if ready.get(self._bell):
+                os.eventfd_read(self._bell)
+            while self._written:
+                self._scaled.free(self._written.popleft())
+            for number in self._scaler.used():
+                self._decoder.free(number)
+        if ready.get(self._from):
+            self._filtered()
+        slow = self._inside and time.monotonic() - self._inside[0][1] >= STALL_S
+        if self._failed or slow:
+            msg = f"ffmpeg does not filter: {self._failed or 'no answer'}"
+            raise ChipError(msg)
+        self._follow()
+        yield from super().work(ready)
+
+    def _filter(self, scaled: Toned, index: int, ms: int) -> None:
+        """Hand a picture to ffmpeg, if that keeps up."""
+        wanted = ms - self._last_ms >= self._gap_ms
+        if not wanted or len(self._inside) >= MOST_FILTERED:
+            scaled.free(index)
+            self._skipped += wanted
+            return
+        self._last_ms = ms
+        self._inside.append((ms, time.monotonic()))
+        size = self._small.width * self._small.height * 3 // 2
+        self._jobs.put((index, scaled.maps[index][:size]))
+
+    def _filtered(self) -> None:
+        """Take what ffmpeg has ready."""
+        if not (count := os.readinto(self._from, self._reader.room)):
+            msg = "ffmpeg does not filter any more"
+            raise ChipError(msg)
+        for coded in self._reader.feed(count):
+            ms, _ = self._inside.popleft()
+            self._skipped += not self._keep(coded._replace(ms=ms))
+
+    def close(self) -> None:
+        """End the thread."""
+        self._jobs.put(None)
+        self._thread.join(STALL_S)
+
+    # ------------------------------------------------------------- thread ---
+
+    def _write(self) -> None:
+        try:
+            while job := self._jobs.get():
+                index, left = job
+                while left:
+                    left = left[os.write(self._to, left) :]
+                self._written.append(index)
+                os.eventfd_write(self._bell, 1)
+        except OSError as err:
+            self._failed = err
+            os.eventfd_write(self._bell, 1)
 
 
 def _planes(memory: bytes | memoryview, height: int, line: int) -> tuple[Plane, ...]:
@@ -2812,9 +2988,7 @@ class Relay:
     def _heard_sound(self) -> int:
         assert self._sound is not None  # noqa: S101
         samples = os.read(self._sound.fileno(), PIPE_SIZE)
-        # Finished pictures of a buffer come with its sound: that is of the past.
-        old = isinstance(self._source, Filtered) and self._source.behind
-        if samples and not old:
+        if samples and not self._source.old_sound:
             for level in self._levels.values():
                 level.audience.hear(samples)
         return len(samples)
@@ -2925,8 +3099,25 @@ def _start_camera(
     return camera, os.fdopen(ears, "rb", 0)
 
 
+def _start_ffmpegs(
+    options: argparse.Namespace, command: Sequence[str]
+) -> tuple[subprocess.Popen[bytes], IO[bytes] | None, subprocess.Popen[bytes] | None]:
+    """Start what brings the camera's video, and what filters it if that is more."""
+    cleaner = None
+    options.buffered = bool(options.raw and options.start and not options.filter)
+    if options.buffered:
+        with options.start as buffer:
+            camera, sound = _start_camera(command, buffer.fileno())
+        options.start = None
+    else:
+        camera, sound = _start_camera(command)
+    if options.filter:
+        cleaner = _spawn(options.filter, subprocess.PIPE, subprocess.PIPE)
+    return camera, sound, cleaner
+
+
 def _set_up(
-    options: argparse.Namespace,
+    options: argparse.Namespace, cleaner: subprocess.Popen[bytes] | None
 ) -> tuple[Source, list[Level], FlvReader | RawReader]:
     """Return what the pictures come from, what is made of them, and who reads."""
     # Where each size is made. At night there is one picture processor for all,
@@ -2939,14 +3130,19 @@ def _set_up(
     if options.always:
         levels[0].audience.always = True
         levels[0].kbps = options.always
+    source: Source
     if options.raw:
         width, height = options.raw
         line = -(-width // LINE_ALIGN) * LINE_ALIGN
         shape = Shape(width, height, line)
-        source: Source = Filtered(shape, buffered=options.buffered)
-        return source, levels, RawReader(width, height, options.fps)
-    path = find_devices(DECODER)[0]
-    return Decoder(path, catch_up=bool(options.start)), levels, FlvReader()
+        if cleaner is None:
+            source = Filtered(shape, buffered=options.buffered)
+            return source, levels, RawReader(width, height, options.fps)
+    source = decoder = Decoder(find_devices(DECODER)[0], catch_up=bool(options.start))
+    if cleaner:
+        source = Cleaned(decoder, shape, cleaner, options.fps, options.tone)
+        options.tone = AS_IT_IS  # once is enough
+    return source, levels, FlvReader()
 
 
 def _alone() -> None:
@@ -2978,29 +3174,25 @@ def main(argv: Sequence[str]) -> int:
     )
     # A pipe with the video buffer from its last keyframe on.
     parser.add_argument("--start", type=lambda fd: os.fdopen(int(fd), "rb", 0))
-    # The camera's ffmpeg sends finished pictures of this size.
+    # ffmpeg hands over finished pictures of this size.
     parser.add_argument("--raw", type=_numbers)
+    # It is this one, and it gets them from the chip; not the camera's ffmpeg.
+    parser.add_argument("--filter", type=json.loads)
     options, command = parser.parse_known_args(argv)
     command = command[command.index("--") + 1 :]
     if not present():
         print("no video chip", file=sys.stderr)  # noqa: T201
         return 1
     sys.setswitchinterval(TURN_S)
-    options.buffered = bool(options.raw and options.start)
     # ffmpeg takes a second to connect: start it before anything else.
-    if options.buffered:
-        with options.start as buffer:
-            camera, sound = _start_camera(command, buffer.fileno())
-        options.start = None
-    else:
-        camera, sound = _start_camera(command)
+    camera, sound, cleaner = _start_ffmpegs(options, command)
     assert camera.stdout is not None  # noqa: S101
     messages = Messages(sys.stdin.buffer)
     try:
         # And then those for who watches.
         messages.read()
         _alone()
-        source, levels, reader = _set_up(options)
+        source, levels, reader = _set_up(options, cleaner)
         relay = Relay(
             *(source, levels, camera.stdout, messages),
             fps=options.fps,
@@ -3010,14 +3202,16 @@ def main(argv: Sequence[str]) -> int:
             start=options.start,
         )
         relay.run()
+        source.close()
         for level in levels:
             level.audience.end()
             if level.encoder and level.encoder.soft:
                 level.stop()  # Python must not end in the middle of its work
     except BaseException as err:
         # What ffmpeg says about the closed pipes would hide the reason.
-        camera.kill()
-        camera.wait()
+        for ffmpeg in filter(None, (camera, cleaner)):
+            ffmpeg.kill()
+            ffmpeg.wait()
         if not isinstance(err, (ChipError, OSError, ValueError)):
             raise
         at = traceback.extract_tb(err.__traceback__)[-1]

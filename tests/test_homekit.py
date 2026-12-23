@@ -1013,6 +1013,7 @@ async def test_night_picture_filters_one_live_view_in_the_dark(
             "video_chip": False,
             "video_chip_look": False,
             "video_chip_night": False,
+            "of_high_channel": False,
             "video_chip_free_mb": None,
             "views": 1,
             "failures": 0,

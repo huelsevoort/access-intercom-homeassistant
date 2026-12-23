@@ -868,6 +868,7 @@ class HomeKitDoorbells:
                     "video_chip": self.encoder.chip,
                     "video_chip_look": self.encoder.tones,
                     "video_chip_night": self.encoder.chip_night,
+                    "of_high_channel": self.encoder.fine,
                     "video_chip_free_mb": free_mb(),
                     "views": self.encoder.views,
                     "failures": self.encoder.failures,

@@ -1315,6 +1315,49 @@ async def test_devices_share_the_night_picture(
     assert shown.facts()["channel"] == "high"
 
 
+async def test_the_chip_decodes_the_high_channel_for_the_night_picture(
+    view: Open, shared: LiveShared, chip_log: Path, notes: list[str]
+) -> None:
+    fails = """
+import time
+def joined(message):
+    if "--filter" in args:
+        tell({"news": "live", "to": message.number})
+        # They count from the second report on.
+        flows(message.height, {})
+        flows(message.height, {"missing": 1, "left_out": 2})
+        time.sleep(0.2)
+        sys.exit("the reason")
+"""
+    program = chip_log.with_name("chip.py")
+    shared.encoder = EncoderSlot(lambda: True)
+    shared.encoder.chip_night = shared.encoder._chip_fine = True
+    # The buffer of the high channel, by night as well.
+    shared.buffer = TsPrebuffer(HIGH, 12)
+    shared.buffer.feed(bytes((0x47, 0x41, 0, 0x30, 1, 0x40)).ljust(188, b"\xff"))
+    shown = view(height=1600)
+    assert await shown.start()
+    await until(lambda: chip_log.exists() and chip_log.read_text())
+    used = json.loads(chip_log.read_text())[0]
+    assert used[:6] == ["--fps", "15", "--heights", "1280x480", "--raw", "960x1280"]
+    assert {"--filter", "--start", HIGH} < {*used}
+    facts = shown.facts()
+    assert (facts["video"], facts["channel"]) == ("chip_night", "high")
+    assert facts["from_buffer"]
+    await shown.stop()
+
+    # If that fails, the medium channel is still there.
+    program.write_text(READ + fails + LISTEN)
+    shown = view(height=1600)
+    assert await shown.start()
+    await until(lambda: shown.facts()["pictures_missed"] == 3)
+    await until(lambda: shown.facts()["channel"] == "medium")
+    assert "Encoding failed, going on with the medium channel" in notes
+    assert "Live view ffmpeg ended (1): the reason" in notes
+    assert shown.facts()["video"] == "chip_night"
+    assert not shared.encoder.paused
+
+
 async def test_the_night_picture_starts_with_its_own_buffer(
     view: Open, shared: LiveShared, chip_log: Path
 ) -> None:

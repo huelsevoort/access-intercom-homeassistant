@@ -12,7 +12,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace
-from typing import Final, Self
+from typing import Final, Literal, Self, overload
 
 import numpy as np
 from PIL import Image
@@ -31,6 +31,11 @@ WARM: Final = (-26, 20)
 MAGENTA: Final = (14, 14)
 # A filter that knows only the colours takes the picture for this bright.
 TYPICAL: Final = 0.35
+# The night picture loses the very darkest, then dark things get much brighter,
+# and it gets so many times as colourful. The owner's look comes on top.
+NIGHT_BLACK: Final = 0.015
+NIGHT_EXPONENT: Final = 0.4
+NIGHT_COLOUR: Final = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,20 +125,34 @@ class Look:
         """Whether it changes more than sharpness and noise."""
         return self != Look(sharpness=self.sharpness, denoise=self.denoise)
 
-    def tone_for_chip(self) -> str | None:
+    @overload
+    def tone_for_chip(self, *, night: Literal[True]) -> str: ...
+
+    @overload
+    def tone_for_chip(self, *, night: bool = False) -> str | None: ...
+
+    def tone_for_chip(self, *, night: bool = False) -> str | None:
         """Return the tone for ``chip.py``, None if it has nothing to do.
+
+        That for the ``night`` picture includes what this does anyway.
 
         The chip has one curve for brightness and colours (see ``Toner``). So
         the colours start where the curve gives the middle back, and are drawn
         out so that they end up as near as possible to where they should.
         """
-        if not self._recolours:
+        if not night and not self._recolours:
             return None
+
+        def tone(value: float) -> float:
+            if night:
+                value = max(0, value - NIGHT_BLACK) / (1 - NIGHT_BLACK)
+                value **= NIGHT_EXPONENT
+            return self.tone(value)
+
+        colour = self.colour * (NIGHT_COLOUR if night else 1)
         at = np.minimum(np.arange(33) * 2048, 0xFFFF) / 0xFFFF * 255
         curve = [
-            v
-            if v <= BLACK
-            else BLACK + LEVELS * self.tone(min(1, (v - BLACK) / LEVELS))
+            v if v <= BLACK else BLACK + LEVELS * tone(min(1, (v - BLACK) / LEVELS))
             for v in at.tolist()
         ]
         middle = float(np.interp(128, curve, at))
@@ -142,7 +161,7 @@ class Look:
         weight = np.exp(-((away / 20) ** 2))
         gains = np.arange(0, 6, 0.01)
         got = np.interp(middle + gains[:, None] * away, at, curve)
-        wrong = ((got - 128 - self.colour * away) ** 2 * weight).sum(axis=1)
+        wrong = ((got - 128 - colour * away) ** 2 * weight).sum(axis=1)
         # The white balance is added before the curve, so it goes back through it,
         # and as a straight line: that is all a matrix can do.
         luma = np.arange(BLACK, BLACK + LEVELS + 1)

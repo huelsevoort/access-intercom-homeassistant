@@ -36,6 +36,7 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     Sources,
     audio_filter,
     encoded_video_args,
+    fine_night_command,
     input_args,
     live_args,
     night_command,
@@ -46,6 +47,7 @@ from custom_components.unifi_access_intercom.hap.ffmpeg import (
     tlv_int,
     url_host,
 )
+from custom_components.unifi_access_intercom.hap.look import Look
 from custom_components.unifi_access_intercom.hap.motion import (
     MotionDetector,
     spot_for_sensitivity,
@@ -1019,6 +1021,37 @@ def test_the_first_picture_of_a_live_night_picture_is_soon_forgotten() -> None:
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+def test_the_night_picture_of_the_high_channel_is_only_denoised() -> None:
+    """The real filter, which gets its pictures from the video chip."""
+    look = Look(denoise=50)
+    command = fine_night_command(HIGH, heights=[128], gain_db=0, look=look)
+    assert command[command.index("--raw") + 1] == "96x128"
+    assert command[command.index("--tone") + 1] == look.tone_for_chip(night=True)
+    camera = command[command.index("--") + 1 :]
+    assert HIGH in camera
+    assert "copy" in camera
+    # Something rough that does not move, and grain that is new in every picture.
+    rng = np.random.default_rng(1)
+    still = np.full((30, 192, 96), 128, np.int16)
+    still[:, :128] = rng.integers(80, 100, (128, 96))
+    grain = still.copy()
+    grain[:, :128] += rng.integers(-15, 16, (30, 128, 96), np.int16)
+    out = subprocess.run(  # noqa: S603
+        json.loads(command[command.index("--filter") + 1]),
+        input=grain.astype(np.uint8).tobytes(),
+        check=True,
+        capture_output=True,
+    ).stdout
+    # One for each: the program gives them the camera's times.
+    shown = np.frombuffer(out, np.uint8).reshape(30, 192, 96)[-1, :128]
+    before, after = (
+        np.abs(p - still[0, :128]).mean() for p in (grain[-1, :128], shown)
+    )
+    assert after < before / 2
+    assert abs(float(shown.mean()) - 90) < 1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
 async def test_a_night_picture_from_the_buffer_skips_to_now() -> None:
     """The real filter: 6 s of video at once, or as fast as a camera sends it."""
 
@@ -1135,10 +1168,33 @@ async def test_the_chip_encodes_the_night_picture(
     dark = True
     slot = EncoderSlot(lambda: dark, always=True)
     await slot.probe()
-    assert (slot.chip_night, slot.chip) == (True, False)
+    assert (slot.chip_night, slot.fine, slot.chip) == (True, True, False)
     assert [slot.claim(name) for name in "ab"] == ["chip_night", "copy"]
     slot.failed("a")
     assert not slot.active
+    # It may only be able to encode what the processor decodes and filters.
+    program.write_text("import sys; raise SystemExit('--filter' in sys.argv)")
+    await slot.probe()
+    assert (slot.chip_night, slot.fine) == (True, False)
+
+
+async def test_a_night_picture_that_fails_is_made_of_the_medium_channel() -> None:
+    clock = Clock()
+    slot = EncoderSlot(lambda: True, clock=clock)
+    slot.chip_night = slot._chip_fine = True
+    assert slot.fine
+    assert slot.claim("a") is Making.CHIP_NIGHT
+    slot.failed("a", worked=True, fine=slot.fine)
+    assert not slot.fine
+    assert not slot.paused
+    assert slot.failures == 1
+    # What fails then as well is a reason for the camera's own video.
+    assert slot.claim("a") is Making.CHIP_NIGHT
+    slot.failed("a", fine=slot.fine)
+    assert slot.claim("a") is Making.COPY
+    clock.now += encoder_slot.PAUSE_S
+    assert slot.fine
+    assert slot.claim("a") is Making.CHIP_NIGHT
 
 
 @pytest.mark.usefixtures("fake_ffmpeg")
@@ -1160,7 +1216,8 @@ async def test_the_chip_is_not_used_if_it_cannot_be_tried(
 ) -> None:
     slot = EncoderSlot(lambda: True)
     for command in (["sleep", "9"], ["/nonexistent/python"]):
-        monkeypatch.setattr(encoder_slot, "night_probe_command", lambda _, c=command: c)
+        for probe in ("night_probe_command", "fine_night_probe_command"):
+            monkeypatch.setattr(encoder_slot, probe, lambda _, c=command: c)
         monkeypatch.setattr(encoder_slot, "PROBE_TIMEOUT", 0.05)
         await slot.probe()
         assert not slot.chip_night
@@ -1170,7 +1227,8 @@ async def test_a_view_waits_for_the_chip_only_a_little(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(encoder_slot, "READY_S", 0.05)
-    monkeypatch.setattr(encoder_slot, "night_probe_command", lambda _: ["sleep", "9"])
+    probe_command = "fine_night_probe_command"
+    monkeypatch.setattr(encoder_slot, probe_command, lambda _: ["sleep", "9"])
     both = EncoderSlot(lambda: False, always=True)
     probe = asyncio.create_task(both.probe())
     await asyncio.sleep(0)

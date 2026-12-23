@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import json
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -20,7 +21,14 @@ from typing import Final, NamedTuple
 
 from .chip import HERE, PACE, PORT, SOUND
 from .crop import Crop
-from .look import LIMIT, NEUTRAL, Look
+from .look import (
+    LIMIT,
+    NEUTRAL,
+    NIGHT_BLACK,
+    NIGHT_COLOUR,
+    NIGHT_EXPONENT,
+    Look,
+)
 from .redact import redact
 
 SRTP_SUITE: Final = "AES_CM_128_HMAC_SHA1_80"
@@ -170,12 +178,15 @@ class DialSheet(NamedTuple):
 
 
 # The night picture: 15 fps is all the Intercom delivers in the dark, and
-# 960x1280 (its medium channel) is what a Pi 4 filters in real time.
+# 960x1280 is what a Pi 4 filters in real time. The high channel has three times
+# as much data per pixel as the medium one then. If the video chip decodes it and
+# makes it that size, it costs no more than the medium one (``fine``).
 NIGHT_FPS: Final = 15
 NIGHT_HEIGHT: Final = 1280
 NIGHT_WIDTH: Final = 960
-# From the high channel (no Protect API key) a Pi 4 only just keeps up with
-# that (1.1x real time), so the picture gets smaller: 768x1024.
+# Without the chip a Pi 4 only just keeps up with the high channel (1.1x real
+# time). If there is no medium one (no Protect API key), the picture gets smaller:
+# 768x1024.
 NIGHT_HIGH_HEIGHT: Final = 1024
 # A night picture this much later than usual is left out.
 LATE_MS: Final = 600
@@ -229,8 +240,9 @@ NIGHT_MAX_KBPS: Final = 4000
 # moves), smooth the colour stripes, lift the shadows, then take the rest of
 # the grain, which shows only now. The lift is in 10 bit against banding.
 # Values tuned on a real night recording of the Intercom.
-_NIGHT_LIFT: Final = "pow(max((val-64)/876-0.015,0)/0.985,0.4)"
-_NIGHT_COLOUR: Final = 1.5
+_NIGHT_LIFT: Final = (
+    f"pow(max((val-64)/876-{NIGHT_BLACK},0)/{1 - NIGHT_BLACK:g},{NIGHT_EXPONENT})"
+)
 # How strongly that filter denoises: within a picture (brightness, colour) and
 # over time (the same). It leans on what it has seen, which is nothing when a live
 # view starts: the first picture stayed visible for seconds, and the camera
@@ -246,6 +258,11 @@ _STARTING: Final[dict[int, tuple[float, float, float, float]]] = {
     8: (2, 4, 8, 13),
     16: _DENOISE,
 }
+# If the video chip has lifted the shadows already, the grain is larger. But then
+# 8 bit are enough, and the processor only has to denoise. It does so twice, which
+# leaves less grain than once and strongly. It learns no faster at the start, as
+# the high channel has no such blocks. Tuned on three minutes of a real night.
+_DENOISE_FINE: Final = ((1, 20, 30, 60), (1, 20, 30, 10))
 
 
 def _denoise_from_start() -> str:
@@ -267,6 +284,15 @@ def _denoise_from_start() -> str:
     return f"sendcmd=c='{';'.join(changes)}',hqdn3d@time={usual}"
 
 
+def _denoise_fine(look: Look) -> str:
+    """Return all that ffmpeg does to pictures which the video chip has lifted."""
+    more = 1 + look.denoise / LIMIT
+    return ",".join(
+        "hqdn3d=" + ":".join(f"{value * more:g}" for value in strength)
+        for strength in _DENOISE_FINE
+    )
+
+
 def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False) -> str:
     """Return the night picture's filters, with the owner's look in them.
 
@@ -283,7 +309,7 @@ def night_look(look: Look = NEUTRAL, *, still: bool = False, live: bool = False)
     elif still:
         first, last = "hqdn3d=8:8:0:0", f"nlmeans=s={5 * more:g}:p=7:r=11"
     u, v = (
-        f"{512 + 4 * move:g}+(val-512)*{_NIGHT_COLOUR * look.colour:g}"
+        f"{512 + 4 * move:g}+(val-512)*{NIGHT_COLOUR * look.colour:g}"
         for move in look.typical_cast
     )
     level = f"64+876*{look.tone_expression(_NIGHT_LIFT)}"
@@ -444,6 +470,14 @@ def chip_command(  # noqa: PLR0913
     ``source``. If it is ``hasty``, ffmpeg does not look at
     the stream until a keyframe comes.
     """
+    camera, more = _coded_camera(source, gain_db, ffmpeg, hasty=hasty, start=start)
+    return _chip(camera, CHIP_HEIGHTS[::-1], look, more)
+
+
+def _coded_camera(
+    source: str, gain_db: float, ffmpeg: str, *, hasty: bool, start: int | None
+) -> tuple[list[str], list[str]]:
+    """Return what brings the camera's own video, and options for ``start``."""
     camera = [
         *(ffmpeg, *QUIET),
         *(HASTY_INPUT if hasty else ()),
@@ -454,8 +488,7 @@ def chip_command(  # noqa: PLR0913
         *CHIP_OUTPUT,
         *_chip_sound(gain_db),
     ]
-    more = ["--start", str(start)] if start is not None else []
-    return _chip(camera, CHIP_HEIGHTS[::-1], look, more)
+    return camera, ["--start", str(start)] if start is not None else []
 
 
 class Start(NamedTuple):
@@ -497,6 +530,45 @@ def night_command(  # noqa: PLR0913
         *(*NIGHT_OUTPUT, *_chip_sound(gain_db)),
     ]
     return _night(camera, size, heights, more)
+
+
+def fine_night_command(  # noqa: PLR0913
+    source: str,
+    *,
+    heights: Sequence[int],
+    gain_db: float,
+    ffmpeg: str = "ffmpeg",
+    look: Look = NEUTRAL,
+    hasty: bool = True,
+    start: int | None = None,
+) -> list[str]:
+    """Return a night picture of the high channel, which the chip decodes.
+
+    It also makes it smaller and lifts the shadows, with the owner's look, and
+    ffmpeg only denoises. The rest is as in ``chip_command``.
+    """
+    camera, more = _coded_camera(source, gain_db, ffmpeg, hasty=hasty, start=start)
+    return _fine_night(camera, heights, ffmpeg, look, more)
+
+
+def _fine_night(
+    camera: list[str],
+    heights: Sequence[int],
+    ffmpeg: str,
+    look: Look,
+    more: Sequence[str],
+) -> list[str]:
+    size = heights[0] * 3 // 4, heights[0]
+    filters = [
+        *(ffmpeg, *QUIET, "-probesize", "32", "-analyzeduration", "0"),
+        *("-f", "rawvideo", "-pixel_format", "yuv420p"),
+        *("-video_size", _numbers(size), "-framerate", str(NIGHT_FPS), "-i", "pipe:0"),
+        *("-vf", _denoise_fine(look)),
+        *NIGHT_OUTPUT,
+    ]
+    tone = look.tone_for_chip(night=True)
+    chip = ["--filter", json.dumps(filters), "--tone", tone, *more]
+    return _night(camera, size, heights, chip)
 
 
 def _in_time(began: float) -> str:
@@ -567,13 +639,22 @@ def chip_kbps(height: int) -> int:
 
 def chip_probe_command(ffmpeg: str = "ffmpeg", look: Look = NEUTRAL) -> list[str]:
     """Return a run of the chip on a drawn video of the Intercom's full size."""
-    camera = [
-        *(ffmpeg, *QUIET, "-f", "lavfi", "-i"),
-        f"testsrc2=size=1200x1600:rate={CHIP_FPS}",
+    camera = _drawn_camera(ffmpeg, CHIP_FPS)
+    return _chip(camera, HEIGHTS[-1:], look, ["--always", str(CHIP_KBPS)])
+
+
+def fine_night_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:
+    """Return a run of the chip and the filters on such a video."""
+    camera, always = _drawn_camera(ffmpeg, NIGHT_FPS), ["--always", str(NIGHT_MAX_KBPS)]
+    return _fine_night(camera, [NIGHT_HEIGHT], ffmpeg, NEUTRAL, always)
+
+
+def _drawn_camera(ffmpeg: str, fps: int) -> list[str]:
+    return [
+        *(ffmpeg, *QUIET, "-f", "lavfi", "-i", f"testsrc2=size=1200x1600:rate={fps}"),
         *("-frames:v", "15", "-pix_fmt", "yuv420p", "-c:v", "libx264"),
         *("-preset", "ultrafast", "-tune", "zerolatency", *CHIP_OUTPUT),
     ]
-    return _chip(camera, HEIGHTS[-1:], look, ["--always", str(CHIP_KBPS)])
 
 
 def night_probe_command(ffmpeg: str = "ffmpeg") -> list[str]:

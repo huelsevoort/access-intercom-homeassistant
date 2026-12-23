@@ -24,7 +24,12 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import Final
 
-from .ffmpeg import chip_probe_command, night_probe_command, stop_process
+from .ffmpeg import (
+    chip_probe_command,
+    fine_night_probe_command,
+    night_probe_command,
+    stop_process,
+)
 from .look import Look
 from .redact import redact
 
@@ -89,6 +94,9 @@ class EncoderSlot:
         self.chip = False
         # Whether it does so for the night picture, except for the filters.
         self.chip_night = False
+        # Whether it also decodes the high channel for that, and until when not.
+        self._chip_fine = False
+        self._coarse_until = float("-inf")
         # And whether it also gives the video a look, as the owner wants it.
         self.tones = False
         self._probed = asyncio.Event()
@@ -111,12 +119,21 @@ class EncoderSlot:
         """Whether live views are copied because encoding failed lately."""
         return self._paused_until is not None and self._clock() < self._paused_until
 
+    @property
+    def fine(self) -> bool:
+        """Whether the night picture is made of the high channel."""
+        return self._chip_fine and self._clock() >= self._coarse_until
+
     async def probe(self) -> None:
         """Let the video chip work on a few pictures of the real size."""
         self._probed.clear()
         try:
             if self._night:
-                self.chip_night = await self._works(night_probe_command(self._ffmpeg))
+                fine = await self._works(fine_night_probe_command(self._ffmpeg))
+                self._chip_fine = fine
+                self.chip_night = fine or await self._works(
+                    night_probe_command(self._ffmpeg)
+                )
             if self._look or self._always:
                 probe = chip_probe_command(self._ffmpeg, PROBE_LOOK)
                 self.chip = await self._works(probe)
@@ -124,8 +141,8 @@ class EncoderSlot:
         finally:
             self._probed.set()
         _LOGGER.debug(
-            "Video chip: night picture %s, cards %s, look %s",
-            *(self.chip_night, self.chip, self.tones),
+            "Video chip: night picture %s, of the high channel %s, cards %s, look %s",
+            *(self.chip_night, self._chip_fine, self.chip, self.tones),
         )
 
     async def _works(self, command: list[str]) -> bool:
@@ -186,14 +203,20 @@ class EncoderSlot:
         if self._owner is owner:
             self._owner = None
 
-    def failed(self, owner: object, *, worked: bool = False) -> None:
+    def failed(
+        self, owner: object, *, worked: bool = False, fine: bool = False
+    ) -> None:
         """Copy live views for a while after a failure.
 
-        If the video had ``worked``, a new one may start at once instead.
+        If the video had ``worked``, a new one may start at once instead. If it was
+        a ``fine`` night picture, for a while it is made of the medium channel.
         """
         self.release(owner)
         self.failures += 1
         now, before = self._clock(), self._failed_at
+        if fine:
+            self._coarse_until = now + PAUSE_S
+            return
         self._failed_at = now
         if not worked or (before is not None and now - before < PAUSE_S):
             self._paused_until = now + PAUSE_S
