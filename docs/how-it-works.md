@@ -98,30 +98,34 @@ Home Assistant often runs on a small computer, so the integration normally copie
 
 We measured this in a cloud container with a test stream of 6.8 Mbps. On a Raspberry Pi with a real Intercom, the numbers will differ. The first two rows count the work inside Home Assistant and leave out FFmpeg, which copies the video in its own process.
 
-The video buffer runs while recording is on in Apple Home, and motion detection runs if you turn it on. In the dark, and only with the night picture on, a second buffer keeps the last seconds of the Medium channel (`night_video_buffer` in the diagnostics). Without them, video is read only when somebody needs a picture.
+The video buffer runs while recording is on in Apple Home, and motion detection runs if you turn it on. In the dark, and only with the night picture on, a second buffer keeps the last seconds of the Medium channel (`night_video_buffer` in the diagnostics). Night previews are made of it, and so is the live view where no video chip can take over. Without them, video is read only when somebody needs a picture.
 
 Rings by webhook arrived in under a second on a real console with Access 4.3.
 
 ### Night picture and info cards
 
-The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-cards) in the live view need the video to be encoded again while someone is watching. We measured this on a Raspberry Pi 4, where 100 % is one of its four cores:
+The [night picture](homekit.md#night-picture) and [info cards](homekit.md#info-cards) in the live view need the video to be encoded again while someone is watching. We measured this on a Raspberry Pi 4 with an artificial video, where 100 % is one of its four cores. Its video chip did the encoding:
+
+| Night picture with an info card, 960x1280 at 15 pictures per second | Processor |
+| --- | --- |
+| From the High channel, which the video chip decodes and brightens | 145 % |
+| From the Medium channel, which the processor decodes and brightens | 178 % |
+
+Not one of 144 pictures was missing with the High channel. The other apps on that Raspberry Pi kept running, and all in all it was 67 % busy, instead of 73 % with the Medium channel. With three devices at once it was up to 75 %, and 5 of 282 pictures were missing.
+
+The cards are cheap, because only the lines that have cards are laid over the picture. Cards on one or two lines take 8 % of a core, and one layer over the whole picture would take 19 %.
+
+Without the video chip, the processor does everything:
 
 | Live view, 960x1280 at 15 pictures per second | Processor | Speed |
 | --- | --- | --- |
 | Night picture from the Medium channel (with a UniFi OS API key) | 176 % | 1.30 times real time |
 | Night picture from the High channel | 214 % | 1.12 times real time |
-| Night picture and info cards | 237 % | 0.88 times real time |
-| Info cards by day, without the video chip | 129 % | keeps up |
+| Info cards by day | 129 % | keeps up |
 
-The High channel barely keeps up, so the integration uses 768x1024 there. A night preview takes about 1.6 seconds. While somebody watches the night picture live it takes longer than the Home app waits, and the live view loses pictures. So previews are up to 30 seconds old then, except after a Ring. For the same reason the picture settings on **Auto** look at the picture only once an hour then instead of every 5 minutes, and learning the empty yard after motion waits.
+The High channel barely keeps up then, so without the chip and without an API key the integration uses 768x1024.
 
-The third row was measured with one layer over the whole picture. Now only the lines that have cards are laid over it. We measured that again on the same Raspberry Pi, with an artificial video and its video chip as the encoder. The other apps kept running:
-
-| Night picture, 960x1280 at 15 pictures per second | Processor |
-| --- | --- |
-| Without cards | 177 % |
-| With cards on one or two lines | 185 % |
-| With one layer over the whole picture | 196 % |
+A night preview takes about 1.6 seconds. While somebody watches the night picture live it takes longer than the Home app waits, and the live view loses pictures. So previews are up to 30 seconds old then, except after a Ring. For the same reason the picture settings on **Auto** look at the picture only once an hour then instead of every 5 minutes, and learning the empty yard after motion waits.
 
 By day, the video chip of the Raspberry Pi takes over: it decodes and encodes the video, and the pictures never leave its memory. A small program of its own (`hap/chip.py`) hands them from one part of the chip to the other and writes only the pixels of the cards:
 
@@ -135,13 +139,17 @@ We measured each of them twice. In the run with 59 %, FFmpeg took 25 % to read t
 
 In a real live view with cards from the Medium channel, watched on a Mac through a VPN, the Raspberry Pi sent 30 pictures per second. Between two pictures were 33 ms in the middle, up to 43 ms for 95 % of them, and 79 ms at most. The Mac reported 2 lost packets in a minute, asked for a new keyframe 4 times and got 3 of them at once.
 
-At night, FFmpeg filters the picture on the processor and hands it to the same program. That writes the cards into it and lets the chip encode it, so the night picture also gets a new keyframe on request, a bitrate that follows the connection, and any number of viewers. FFmpeg decodes the video one picture at a time here. Its usual way, several at once, would make each picture a quarter of a second later.
+At night, the chip and the processor share the work. The chip decodes the High channel, makes it 960x1280 and lifts the shadows while it does. FFmpeg then only removes the grain, on the processor, and hands the picture back to the same program. That writes the cards into it and lets the chip encode it, so the night picture also gets a new keyframe on request, a bitrate that follows the connection, and any number of viewers.
+
+The High channel is worth this in the dark. The Intercom gives it 6 Mbit/s there and the Medium channel 1.2, which is not enough for fine detail. We recorded both at the same time for three minutes of a real night and compared what the filters leave of the finest detail that does not move: 94 % from the High channel, and 15 % from the Medium channel.
+
+If the chip cannot decode the High channel, the night picture is made of the Medium channel, and if it fails while it does, for ten minutes. The processor then decodes the video and does all of the filtering, one picture at a time. FFmpeg's usual way, several at once, would make each picture a quarter of a second later.
 
 A live view through the chip starts with the video buffer that recordings use (`hap/prebuffer.py`). The chip shows the last keyframe at once. Then it decodes everything that came since and shows only about 15 pictures per second of it, which lets it decode about 70 per second, until it has caught up. A video counts as behind once 15 pictures are on their way through the chip. The chip takes in many pictures before it works on them, so the program counts those too. Meanwhile, FFmpeg connects to the Intercom. As both videos have the same pictures, the program changes over at one that is in both, so nothing is missing and nothing comes twice. We measured this on a Raspberry Pi 4 with an artificial video of 1200x1600: the first picture leaves the chip after 0.1 seconds, and it catches up with 5 seconds in 2.1 to 2.4 seconds. By day the buffer has the High channel only. Medium and Low are made of it by the chip's picture processors, which takes 6 ms per picture.
 
-The night picture starts from a buffer of its own, with the Medium channel. FFmpeg reads the keyframe and all that came since from it, decodes that as fast as it can, but filters only the first picture and those less than 0.6 seconds old. So the first picture comes after about half a second, and the video is live right after it.
+The night picture starts from the same buffer in the same way. In the lab its first picture took 1.7 seconds, and the video was live after 2. If it is made of the Medium channel, it starts from the second buffer. FFmpeg then reads the keyframe and all that came since, decodes that as fast as it can, and filters only the first picture and those less than 0.6 seconds old.
 
-The camera compresses the dark into coarse blocks of 16x16, which brightening makes visible. The filter removes them by averaging over time, but it has seen nothing yet when a live view starts. So it learns faster in the first second and smooths each picture a little more. We compared this on three minutes of a real night, at three starts: the edges of the blocks now fade in 0.2 seconds as far as they did in 3 seconds before.
+The camera compresses the dark of the Medium channel into coarse blocks of 16x16, which brightening makes visible. The filter removes them by averaging over time, but it has seen nothing yet when a live view starts. So it learns faster in the first second and smooths each picture a little more. We compared this on three minutes of a real night, at three starts: the edges of the blocks now fade in 0.2 seconds as far as they did in 3 seconds before. The High channel has no such blocks, so there it is not needed.
 
 If several devices watch, one program makes the video for all of them (`hap/shared_video.py`). It decodes the High channel once. The Pi 4 has two picture processors with two results each, so the same decoded picture becomes High, Medium and Low, each with its own cards, its own encoder and its own bitrate. A picture processor makes its second result only together with the first, so if somebody watches Low but nobody Medium, it makes both and one is thrown away. A quality is made only while somebody watches it, and it can come and go without interrupting the others. If the chip does not keep up with one of them, only that one leaves out pictures, so the video is never late.
 
