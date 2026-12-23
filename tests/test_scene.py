@@ -246,9 +246,12 @@ def storage(hass: HomeAssistant, tmp_path: Path) -> Path:
 
 
 def learner(
-    hass: HomeAssistant, take: Any, elevation: Callable[[], float]
+    hass: HomeAssistant,
+    take: Any,
+    elevation: Callable[[], float],
+    night_live: Callable[[], bool] = lambda: False,
 ) -> DayDetail:
-    return DayDetail(hass, "entry", elevation, take)
+    return DayDetail(hass, "entry", elevation, take, night_live=night_live)
 
 
 async def test_learning_by_day_and_night(hass: HomeAssistant, storage: Path) -> None:
@@ -317,8 +320,9 @@ async def test_a_look_after_something_moved(
     hass: HomeAssistant, storage: Path, freezer: FrozenDateTimeFactory
 ) -> None:
     sun = 20.0
+    live = False
     take = AsyncMock(return_value=(jpeg(night(0.5)), True))
-    detail = learner(hass, take, lambda: sun)
+    detail = learner(hass, take, lambda: sun, lambda: live)
     detail.async_look_afterwards(0)  # not started yet
 
     async def moved() -> None:
@@ -343,5 +347,12 @@ async def test_a_look_after_something_moved(
     await moved()  # not due, but the light could be another one
     assert take.await_count == 3
     assert detail.scene.nights == 2
+    live = True
+    freezer.tick(3600)
+    await moved()  # somebody watches: not now
+    assert take.await_count == 3
+    freezer.tick(12 * 3600)
+    await moved()  # but once a night, even if that never ends
+    assert take.await_count == 4
     detail.async_look_afterwards(45)
     detail.async_stop()

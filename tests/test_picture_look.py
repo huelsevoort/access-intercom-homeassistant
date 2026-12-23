@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from aiohttp.web import HTTPServiceUnavailable
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.http import KEY_HASS
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -346,6 +347,30 @@ async def test_auto_follows_day_and_night(hass: HomeAssistant) -> None:
     assert look.as_diagnostics()["period"] == "night"
     # The page shows the day's last picture meanwhile.
     assert await look.async_sample(Period.DAY) == jpeg(120, 250)
+
+
+async def test_auto_hardly_looks_next_to_a_live_night_picture(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    live = True
+    take = AsyncMock(return_value=(jpeg(5, 90), True))
+    look = PictureLook(
+        hass,
+        Settings(AUTO, AUTO),
+        lambda: True,
+        take,
+        night_filter=True,
+        night_live=lambda: live,
+    )
+    await look.async_look()  # nothing is known yet
+    await look.async_look()
+    assert take.await_count == 1
+    freezer.tick(3600)
+    await look.async_look()
+    assert take.await_count == 2
+    live = False
+    await look.async_look()
+    assert take.await_count == 3
 
 
 async def test_auto_keeps_the_white_balance_of_the_owner(hass: HomeAssistant) -> None:

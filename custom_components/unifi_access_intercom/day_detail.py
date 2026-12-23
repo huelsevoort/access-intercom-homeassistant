@@ -30,6 +30,9 @@ INTERVAL: Final = timedelta(minutes=10)
 # The floodlight is on for a while after someone moved: the only time to see
 # the empty yard in its light. Not more often than this.
 AFTERWARDS_GAP_S: Final = 120.0
+# While somebody watches the night picture live, which loses pictures each
+# time: about once a night is enough.
+AFTERWARDS_GAP_LIVE_S: Final = 12 * 3600.0
 # Bright enough to learn from once the sun is this high (degrees).
 DAY_SUN_ELEVATION: Final = 5.0
 # A console that restarts costs a picture or two; more is worth a word.
@@ -54,23 +57,27 @@ def scene_file(hass: HomeAssistant, entry_id: str) -> Path:
 class DayDetail:
     """Learn the scene over days without anyone's help."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - it is handed everything it needs
         self,
         hass: HomeAssistant,
         entry_id: str,
         sun_elevation: Callable[[], float],
         take: Callable[[int], Awaitable[tuple[bytes, bool]]],
         on_change: Callable[[], None] = lambda: None,
+        *,
+        night_live: Callable[[], bool] = lambda: False,
     ) -> None:
         """``take`` returns a picture and whether it is a filtered night one.
 
-        ``on_change`` is called when ``stage`` or ``scene`` may have changed.
+        ``on_change`` is called when ``stage`` or ``scene`` may have changed,
+        ``night_live`` says whether a live view has the night picture now.
         """
         self._hass = hass
         self._path = scene_file(hass, entry_id)
         self._sun_elevation = sun_elevation
         self._take = take
         self._on_change = on_change
+        self._night_live = night_live
         self._failures = 0
         self._busy = False
         self._unsub: Callable[[], None] | None = None
@@ -117,7 +124,8 @@ class DayDetail:
         async def look(_now: datetime) -> None:
             self._later = None
             now = dt_util.utcnow().timestamp()
-            if 0 <= now - self._afterwards_at < AFTERWARDS_GAP_S:
+            gap = AFTERWARDS_GAP_LIVE_S if self._night_live() else AFTERWARDS_GAP_S
+            if 0 <= now - self._afterwards_at < gap:
                 return
             self._afterwards_at = now
             await self.async_learn(afterwards=True)
