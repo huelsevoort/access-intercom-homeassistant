@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, NamedTuple
 
-from .chip import PACE, SOUND
+from .chip import HERE, PACE, PORT, SOUND
 from .crop import Crop
 from .look import LIMIT, NEUTRAL, Look
 from .redact import redact
@@ -498,24 +498,29 @@ def _chip_sound(gain_db: float) -> list[str]:
     ]
 
 
+type Senders = tuple[str, int, list[str], list[str]]
+
+
 def chip_viewer(
     config: dict[str, object], *, restarts: int = 0, ffmpeg: str = "ffmpeg"
-) -> tuple[list[str], list[str]]:
-    """Return what sends video and sound of ``chip.py`` to one controller.
+) -> Senders:
+    """Return how ``chip.py`` sends video and sound to one controller.
 
-    ``config`` and ``restarts`` are those of ``live_args``.
+    That is the address and the port of the video, what makes packets of it and
+    what sends the sound. ``config`` and ``restarts`` are those of ``live_args``.
     """
+    here = {**config, "address": HERE, "v_port": PORT}
     video = [
         *(ffmpeg, *QUIET, *CHIP_INPUT, "-map", "0:v:0"),
         *("-c:v", "copy", "-bsf:v", "h264_mp4toannexb"),
-        *_video_output(config, restarts),
+        *_video_output(here, restarts),
     ]
     sound = [
         *(ffmpeg, *QUIET, "-probesize", "32", "-analyzeduration", "0"),
         *(*SOUND_FORMAT, "-i", "pipe:0"),
         *_audio_output(config, restarts),
     ]
-    return video, sound
+    return str(config["address"]), tlv_int(config["v_port"], 0), video, sound
 
 
 def chip_kbps(height: int) -> int:

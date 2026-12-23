@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import io
 import json
 import os
 import select
+import shutil
+import socket
 import sys
 import threading
 import time
@@ -21,9 +24,12 @@ from unittest.mock import MagicMock
 
 import av
 import numpy as np
+import pylibsrtp
 import pytest
 
 from custom_components.unifi_access_intercom.hap import chip
+from custom_components.unifi_access_intercom.hap.ffmpeg import RTP_SEQ_STEP, chip_viewer
+from custom_components.unifi_access_intercom.hap.live import RTCP_TYPES
 from custom_components.unifi_access_intercom.hap.look import Look
 
 from .fake_chip import FakeKernel
@@ -31,6 +37,28 @@ from .fake_chip import FakeKernel
 NOTHING = Path(os.devnull).open("rb")  # noqa: SIM115
 SIZE = (96, 128)
 FRAMES = 24
+# Nobody listens there.
+NOWHERE = ("127.0.0.1", 9)
+KEY = bytes(range(30))
+
+pytestmark = pytest.mark.usefixtures("socket_enabled")
+
+
+@pytest.fixture(autouse=True)
+def ways(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """End the senders of a program that failed; else its process would."""
+    made = []
+
+    class Way(chip.Way):
+        def __init__(self, address: str, port: int) -> None:
+            super().__init__(address, port)
+            made.append(self)
+
+    monkeypatch.setattr(chip, "Way", Way)
+    yield
+    for way in made:
+        way.end()
+        way.wait()
 
 
 @pytest.fixture
@@ -93,7 +121,7 @@ def run(
         )
         python = (sys.executable, "-I", "-c")
         height = int(more[more.index("--heights") + 1]) if "--heights" in more else 128
-        join = chip.Join(1, height, 6000, [*python, target], [])
+        join = chip.Join(1, height, 6000, *NOWHERE, [*python, target], [])
         watches = chip.join_message(join)
         cards, feed = os.pipe()
         ends.append(feed)
@@ -523,7 +551,7 @@ def watcher(number: int, *targets: Path) -> chip.Join:
     video_, *sound = [
         [sys.executable, "-I", "-c", WRITE, str(target)] for target in targets
     ]
-    return chip.Join(number, 128, 6000, video_, sound[0] if sound else [])
+    return chip.Join(number, 128, 6000, *NOWHERE, video_, sound[0] if sound else [])
 
 
 def coded_pictures(flv: bytes) -> list[chip.Coded]:
@@ -572,13 +600,14 @@ def test_who_leaves_or_fails_costs_nobody_else_the_video(
 ) -> None:
     audience = chip.Audience()
     pictures = coded_pictures(video())
-    audience.join(chip.Join(1, 128, 1, ["/nonexistent/ffmpeg"], []))
+    audience.join(chip.Join(1, 128, 1, *NOWHERE, ["/nonexistent/ffmpeg"], []))
     audience.join(watcher(2, tmp_path / "leaves"))
     audience.join(watcher(3, tmp_path / "stays"))
     # These two take nothing: the one is stuck, the other ends at once.
     sleeps = [sys.executable, "-I", "-c", "import time; time.sleep(60)"]
-    audience.join(chip.Join(4, 128, 1, sleeps, []))
-    audience.join(chip.Join(5, 128, 1, sleeps, [sys.executable, "-I", "-c", ""]))
+    audience.join(chip.Join(4, 128, 1, *NOWHERE, sleeps, []))
+    ends = [sys.executable, "-I", "-c", ""]
+    audience.join(chip.Join(5, 128, 1, *NOWHERE, sleeps, ends))
     programs = [p for v in audience._viewers.values() for p in v._programs]
     programs[-1].wait()
     audience.hear(b"sound")
@@ -600,6 +629,95 @@ def test_who_leaves_or_fails_costs_nobody_else_the_video(
     assert gone[4].startswith("BlockingIOError")
     assert gone[5].startswith("BrokenPipeError")
     assert 2 not in gone
+
+
+# ------------------------------------------------------------------- way ---
+
+
+@pytest.fixture
+def controller() -> Iterator[socket.socket]:
+    """Hears the packets of a view."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(5)
+        yield sock
+
+
+def test_the_packets_of_a_keyframe_do_not_come_all_at_once(
+    controller: socket.socket,
+) -> None:
+    way = chip.Way(*controller.getsockname())
+    packets = [bytes([number]) * 1300 for number in range(100)]
+    came = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ffmpeg:
+        for packet in packets:
+            ffmpeg.sendto(packet, ("127.0.0.1", way.port))
+        for packet in packets:
+            assert controller.recv(2048) == packet
+            came.append(time.monotonic())
+        # All in less than the time of a picture, but none of them in a rush.
+        assert came[-1] - came[0] > chip.SPREAD_S / 2
+        # What is small does not wait.
+        for packet in packets[:3]:
+            ffmpeg.sendto(packet, ("127.0.0.1", way.port))
+        came = [time.monotonic() for _ in range(3) if controller.recv(2048)]
+        assert came[-1] - came[0] < chip.SPREAD_S / 2
+        for packet in packets[:50]:
+            ffmpeg.sendto(packet, ("127.0.0.1", way.port))
+    # Who ends it still gets what is on its way.
+    way.end()
+    way.wait()
+    assert [controller.recv(2048) for _ in range(50)] == packets[:50]
+    way.end()
+
+
+def test_a_controller_that_is_gone_does_not_end_the_way() -> None:
+    # Port 0 is refused by the system.
+    way = chip.Way("127.0.0.1", 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ffmpeg:
+        for _ in range(3):
+            ffmpeg.sendto(b"packet", ("127.0.0.1", way.port))
+            time.sleep(0.01)
+    assert way._thread.is_alive()
+    way.end()
+    way.wait()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs a real ffmpeg")
+def test_a_controller_gets_every_packet(
+    controller: socket.socket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    real = shutil.which("ffmpeg")
+    assert real is not None
+    config = {
+        "address": "127.0.0.1",
+        "v_port": controller.getsockname()[1],
+        "a_port": 9,
+        "v_srtp_key": base64.b64encode(KEY).decode(),
+        "a_srtp_key": base64.b64encode(KEY).decode(),
+        "v_ssrc": 5,
+    }
+    address, port, video_, _ = chip_viewer(config, restarts=1, ffmpeg=real)
+    viewer = chip.Viewer(chip.Join(1, 128, 6000, address, port, video_, []))
+    for coded in coded_pictures(video()):
+        viewer.show(coded, live=True)
+    viewer.end()
+    viewer.wait()
+    controller.setblocking(False)
+    srtp = pylibsrtp.Session(
+        pylibsrtp.Policy(key=KEY, ssrc_type=pylibsrtp.Policy.SSRC_ANY_INBOUND)
+    )
+    numbers, ends = [], 0
+    with contextlib.suppress(BlockingIOError):
+        while data := controller.recv(2048):
+            if data[1] in RTCP_TYPES:
+                continue
+            packet = srtp.unprotect(data)
+            numbers.append(int.from_bytes(packet[2:4]))
+            ends += packet[1] >> 7
+    assert numbers == list(range(RTP_SEQ_STEP, RTP_SEQ_STEP + len(numbers)))
+    assert ends == FRAMES
 
 
 def written(name: Path) -> None:
@@ -1468,7 +1586,7 @@ def test_messages_for_a_size_may_come_in_pieces(
         chip.leave_message(3),
         chip.for_level(480, chip.bitrate_message(500)),
         chip.for_level(1600, chip.KEYFRAME_MESSAGE),
-        chip.join_message(chip.Join(4, 480, 540, ["a"], [])),
+        chip.join_message(chip.Join(4, 480, 540, *NOWHERE, ["a"], [])),
         chip.for_level(480, chip.cards_message([bitmap()])),
     ]
     os.write(says, b"".join(parts))
@@ -1483,7 +1601,7 @@ def test_messages_for_a_size_may_come_in_pieces(
         (0, chip.Leave(3)),
         (480, chip.Bitrate(500)),
         (1600, chip.Refresh()),
-        (0, chip.Join(4, 480, 540, ["a"], [])),
+        (0, chip.Join(4, 480, 540, *NOWHERE, ["a"], [])),
         (480, [bitmap()]),
     ]
     assert not list(messages)

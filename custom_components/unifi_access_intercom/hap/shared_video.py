@@ -41,6 +41,7 @@ from .ffmpeg import (
     NIGHT_FPS,
     NIGHT_HIGH_HEIGHT,
     NIGHT_MIN_KBPS,
+    Senders,
     Sources,
     Start,
     chip_command,
@@ -166,7 +167,7 @@ class Level:
         self.channel = channel
         self.height = height
         self._loop = asyncio.get_running_loop()
-        self._watchers: dict[int, tuple[Watcher, tuple[list[str], list[str]]]] = {}
+        self._watchers: dict[int, tuple[Watcher, Senders]] = {}
         # The most that watched at the same time.
         self.most = 0
         # Whether the chip has no room for it next to the others.
@@ -212,7 +213,7 @@ class Level:
 
     # --------------------------------------------------------- who watches ---
 
-    def join(self, watcher: Watcher, senders: tuple[list[str], list[str]]) -> int:
+    def join(self, watcher: Watcher, senders: Senders) -> int:
         """Send it to one more controller; return the number to leave with.
 
         Then ``opened`` says whether there is a video.

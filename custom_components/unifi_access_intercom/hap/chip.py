@@ -42,10 +42,12 @@ import contextlib
 import ctypes
 import fcntl
 import json
+import math
 import mmap
 import os
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -146,6 +148,20 @@ EARLY: Final = 0.35
 NO_CAMERA: Final = 3
 # Stands for the pipe to which the camera's ffmpeg writes its sound.
 SOUND: Final = "pipe:sound"
+# Stands for the port here to which a viewer's ffmpeg sends the video.
+PORT: Final = "{port}"
+HERE: Final = "127.0.0.1"
+# The packets of a picture are spread over so many seconds, which is less than
+# until the next one. So long is between two lots of them, and at least so many
+# go at a time: most pictures are small and should not wait.
+SPREAD_S: Final = 0.025
+LOT_S: Final = 0.002
+LEAST_PACKETS: Final = 4
+# No packet is larger, and there is room for those of the largest picture. The
+# system's limit for that is low, but not for root (SO_RCVBUFFORCE).
+PACKET_SIZE: Final = 2048
+PACKET_ROOM: Final = 1 << 20
+FORCE_ROOM: Final = 33
 
 
 # ------------------------------------------------------------------ cards ---
@@ -202,7 +218,11 @@ class Join(NamedTuple):
     # Pictures of this height, and their bitrate until another one comes.
     height: int
     kbps: int
-    # The ffmpegs that send the video (FLV on stdin) and the sound (samples).
+    # Where the packets of the video go.
+    address: str
+    port: int
+    # The ffmpegs that make these packets (FLV on stdin) and send them to
+    # ``PORT`` here, and that send the sound (samples).
     video: Sequence[str]
     sound: Sequence[str]
 
@@ -2048,16 +2068,94 @@ def _tell(what: dict[str, object]) -> None:
     print(PACE + json.dumps(what), file=sys.stderr, flush=True)  # noqa: T201
 
 
+class Way:
+    """Takes the packets of a video from ffmpeg and sends them evenly.
+
+    ffmpeg sends all packets of a picture at once, more than a hundred for a
+    keyframe. Everybody who watches from outside gets the video through the same
+    home hub, and two keyframes at the same time were more than it could take: it
+    lost packets of the second one, whose viewer then asked for one more.
+    """
+
+    def __init__(self, address: str, port: int) -> None:
+        """Send there what comes to ``port`` here."""
+        info = socket.getaddrinfo(address, port, type=socket.SOCK_DGRAM)[0]
+        self._to = info[4]
+        self._out = socket.socket(info[0], socket.SOCK_DGRAM)
+        self._in = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._in.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, PACKET_ROOM)
+        with contextlib.suppress(OSError):
+            self._in.setsockopt(socket.SOL_SOCKET, FORCE_ROOM, PACKET_ROOM)
+        self._in.bind((HERE, 0))
+        self.port: int = self._in.getsockname()[1]
+        self._waiting: deque[bytes] = deque()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def end(self) -> None:
+        """Send what came until now, and nothing more."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as last:
+            # An empty packet is the last one; ffmpeg sends none.
+            last.sendto(b"", (HERE, self.port))
+
+    def wait(self) -> None:
+        """Wait until all is sent."""
+        self._thread.join()
+
+    def _run(self) -> None:
+        waiting = self._waiting
+        until = 0.0
+        with self._in, self._out:
+            while True:
+                if waiting:
+                    time.sleep(LOT_S)
+                else:
+                    waiting.append(self._in.recv(PACKET_SIZE))
+                    until = time.monotonic() + SPREAD_S
+                if self._take():
+                    until = time.monotonic() + SPREAD_S
+                lots = max(1.0, (until - time.monotonic()) / LOT_S)
+                count = max(LEAST_PACKETS, math.ceil(len(waiting) / lots))
+                if not self._send(count):
+                    return
+
+    def _take(self) -> bool:
+        """Take all that came; False if nothing did."""
+        before = len(self._waiting)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                packet = self._in.recv(PACKET_SIZE, socket.MSG_DONTWAIT)
+                self._waiting.append(packet)
+        return len(self._waiting) > before
+
+    def _send(self, count: int) -> bool:
+        """Send so many; False after the last one."""
+        for _ in range(min(count, len(self._waiting))):
+            if not (packet := self._waiting.popleft()):
+                return False
+            # A viewer who is gone ends the live view by saying nothing more.
+            with contextlib.suppress(OSError):
+                self._out.sendto(packet, self._to)
+        return True
+
+
 class Viewer:
     """Somebody who watches: one ffmpeg sends the video, another the sound."""
 
     def __init__(self, join: Join) -> None:
         """Start both; the video begins with the next keyframe."""
-        self._programs = [
-            _spawn(command, subprocess.PIPE)
-            for command in (join.video, join.sound)
-            if command
-        ]
+        self._way = Way(join.address, join.port)
+        port = str(self._way.port)
+        video = [each.replace(PORT, port) for each in join.video]
+        try:
+            self._programs = [
+                _spawn(command, subprocess.PIPE)
+                for command in (video, join.sound)
+                if command
+            ]
+        except OSError:
+            self._way.end()
+            raise
         self._pipes = []
         for program in self._programs:
             assert program.stdin is not None  # noqa: S101
@@ -2103,11 +2201,14 @@ class Viewer:
         self.end()
         for program in self._programs:
             program.terminate()
+        self._way.end()
 
     def wait(self) -> None:
         """Wait until all is sent."""
         for program in self._programs:
             program.wait()
+        self._way.end()
+        self._way.wait()
 
 
 class Audience:
