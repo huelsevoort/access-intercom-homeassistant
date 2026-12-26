@@ -755,8 +755,12 @@ def _selected(sample_rate: int = 3, *, attrs: bool = True) -> Any:
 
 
 async def test_recorder_records_straight_from_the_stream(fake_ffmpeg: Path) -> None:
-    recorder = IntercomRecorder(HIGH, gain_db=lambda: 9.0)
+    steps: list[str] = []
+    recorder = IntercomRecorder(HIGH, gain_db=lambda: 9.0, trace=steps.append)
     packets = [p async for p in recorder.record(_selected(), True)]
+    assert steps[0] == "Recording asked for by the Home hub, goes back 0.0 s"
+    assert steps[1].startswith("Recording part 1, ")
+    assert steps[-1].startswith("Recording ended after ")
     assert packets[0].data.startswith(b"\x00\x00\x00\x0cftyp")
     assert len(packets) == 5  # init, 3 fragments, end marker
     assert packets[-1].is_last

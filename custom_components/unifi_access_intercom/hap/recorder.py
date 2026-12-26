@@ -72,11 +72,13 @@ class IntercomRecorder:
         clock: Callable[[], float] = time.monotonic,
         prebuffer: TsPrebuffer | None = None,
         note: Callable[[str], None] = lambda _text: None,
+        trace: Callable[[str], None] = lambda _text: None,
     ) -> None:
         """Record ``source``; ``gain_db`` is read at each recording start.
 
         Recordings go back at least ``lead_s`` seconds. ``prebuffer`` can
-        be shared with other doorbells of the Intercom.
+        be shared with other doorbells of the Intercom. ``trace`` gets each
+        step of a recording, for the timeline of a Ring.
         """
         self._source = source
         self._gain_db = gain_db
@@ -85,6 +87,7 @@ class IntercomRecorder:
         self._max_s = max_s
         self._clock = clock
         self._note = note
+        self._trace = trace
         self.prebuffer = prebuffer or TsPrebuffer(
             source, keep_s(lead_s), ffmpeg=ffmpeg, clock=clock, note=note
         )
@@ -128,6 +131,10 @@ class IntercomRecorder:
             selected.video.bitrate_kbps,
             replay.reach_s if replay else 0.0,
         )
+        self._trace(
+            "Recording asked for by the Home hub, "
+            f"goes back {replay.reach_s if replay else 0.0:.1f} s"
+        )
         proc = await asyncio.create_subprocess_exec(
             self._ffmpeg,
             *recording_args(
@@ -150,6 +157,7 @@ class IntercomRecorder:
             async for packet in fmp4_recording_packets(proc.stdout):
                 packets += 1
                 size += len(packet.data)
+                self._trace(f"Recording part {packets}, {len(packet.data) // 1000} kB")
                 yield packet
                 if self._clock() - started >= self._max_s:
                     _LOGGER.info("HKSV recording reached %.0f s, ending", self._max_s)
@@ -171,6 +179,7 @@ class IntercomRecorder:
             self._note(
                 f"Recording {self.recordings}: {duration:.0f} s, {packets} packets"
             )
+            self._trace(f"Recording ended after {duration:.1f} s")
             if replay is not None:
                 self.prebuffer.unsubscribe(replay)
             if feeder is not None:

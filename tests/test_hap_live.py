@@ -434,6 +434,11 @@ async def test_previews_are_counted_per_doorbell(
         "Nonex9000": 1,
     }
     assert (status.snapshots_stale, status.snapshots_failed) == (1, 1)
+    doorbell.timeline.ring("Ring")
+    steps = str(doorbell.timeline.as_diagnostics()[0]["events"])
+    assert "Picture 640x360 (event) asked for" in steps
+    assert "Picture Nonex9000 ready after 0.0 s, an older one" in steps
+    assert "Picture 640x360 failed" in steps
     assert notes == ["No picture for the Home app: no camera"]
     assert "No picture for the Home app: no camera" in caplog.text
 

@@ -991,6 +991,7 @@ class HomeKitDoorbells:
                     "rings": status.rings,
                     "rings_redelivered": status.rings_redelivered,
                     "rings_undelivered": status.rings_undelivered,
+                    "ring_timelines": acc.timeline.as_diagnostics(),
                     "live_sessions": status.live.sessions,
                     "live_failed": status.live.failed,
                     "live_abandoned": status.live.abandoned,

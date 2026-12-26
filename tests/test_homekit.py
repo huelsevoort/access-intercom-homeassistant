@@ -69,6 +69,7 @@ from custom_components.unifi_access_intercom.diagnostics import (
 )
 from custom_components.unifi_access_intercom.entity import serial_number
 from custom_components.unifi_access_intercom.hap import accessory as module
+from custom_components.unifi_access_intercom.hap.accessory import IntercomDoorbell
 from custom_components.unifi_access_intercom.hap.ffmpeg import Sources
 from custom_components.unifi_access_intercom.hap.server import DoorbellServer
 from custom_components.unifi_access_intercom.homekit import (
@@ -232,6 +233,13 @@ async def paired(
     await client.close()
 
 
+def _timeline(accessory: IntercomDoorbell) -> list[str]:
+    """What the newest Ring's timeline holds, without the seconds."""
+    events = accessory.timeline.as_diagnostics()[-1]["events"]
+    assert isinstance(events, list)
+    return [event.split(" s ", 1)[1] for event in events]
+
+
 BELL = "121/73"
 LOCK_CURRENT = "45/1D"
 LOCK_TARGET = "45/1E"
@@ -389,6 +397,29 @@ async def test_ring_without_listener_is_delivered_late(
     event = await client.next_event(timeout=3)
     assert event[:3] == (1, iids[BELL], 0)
     assert accessory.status.rings_redelivered == 1
+    assert "Ring sent late to: controller 1" in _timeline(accessory)
+
+
+async def test_a_ring_has_a_timeline_without_addresses(
+    hass: HomeAssistant,
+    paired: tuple[HomeKitDoorbells, HAPClient, dict[str, int]],
+) -> None:
+    homekit, client, iids = paired
+    accessory = homekit.doorbells[SUBENTRY_ID].server.accessory
+    await client.subscribe(1, iids[BELL])
+    accessory.pulse_motion("person")
+    accessory.ring()
+    assert _timeline(accessory) == [
+        "Connected: controller 1",
+        "Motion on (person)",
+        "Ring, sent to: controller 1",
+    ]
+    accessory._mute.set_value(True)
+    accessory.ring()
+    assert _timeline(accessory)[-1] == "Ring, sent to: silenced"
+    shown = homekit.as_diagnostics()["doorbells"]
+    assert len(shown[0]["ring_timelines"]) == 2
+    assert "127.0.0.1" not in json.dumps(shown[0]["ring_timelines"])
 
 
 async def test_ring_nobody_hears_is_counted(
@@ -402,6 +433,7 @@ async def test_ring_nobody_hears_is_counted(
     acc.ring()
     await asyncio.sleep(0.6)
     assert acc.status.rings_undelivered == 1
+    assert _timeline(acc)[-1] == "Ring, sent to: nobody"
 
 
 async def test_lock_tile_unlocks_the_door(

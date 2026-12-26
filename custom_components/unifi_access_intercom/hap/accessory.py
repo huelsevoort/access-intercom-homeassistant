@@ -44,6 +44,7 @@ from .quality import AS_ASKED, LiveQuality
 from .recorder import REPLAY_S, IntercomRecorder
 from .shared_video import LiveCounters, LiveShared
 from .talkback import SessionOpener
+from .timeline import RingTimeline
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from pyhap.accessory_driver import AccessoryDriver
     from pyhap.camera_talkback import TalkbackReceiverProtocol
     from pyhap.characteristic import Characteristic
+    from pyhap.connection import HAPConnectionHandle
     from pyhap.context import CharReadContext, CharWriteContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -323,6 +325,7 @@ class IntercomDoorbell(Camera):
         self._sources = sources
         self.hooks = hooks
         self.status = DoorbellStatus()
+        self.timeline = RingTimeline()
         self._pictures = pictures
         self._live = LiveShared(
             sources=sources,
@@ -346,6 +349,7 @@ class IntercomDoorbell(Camera):
             ffmpeg=ffmpeg,
             prebuffer=prebuffer,
             note=hooks.note,
+            trace=self.timeline.add,
         )
         self._live.buffer = self.recorder.prebuffer
         super().__init__(
@@ -475,20 +479,33 @@ class IntercomDoorbell(Camera):
         If it is silenced in Apple Home, only the recording begins.
         """
         self.status.rings += 1
+        # First, so that what follows from it comes after it.
+        listeners = self._bell_listeners()
+        who = "silenced" if self._mute.value else self._names(listeners)
+        self.timeline.ring(f"Ring, sent to: {who}")
         self.pulse_motion("ring")
         if self._mute.value:
             return
         self._bell.set_value(0)
-        if not self._bell_listeners():
+        if not listeners:
             if self._redeliver is not None:
                 self._redeliver.cancel()
             self._redeliver = self._spawn(self._redeliver_ring())
 
-    def _bell_listeners(self) -> bool:
+    def _bell_listeners(self) -> set[HAPConnectionHandle]:
         aid, iid = self.aid, self.iid_manager.get_iid(self._bell)
         if aid is None or iid is None:
-            return False
-        return bool(self.driver.topics.get(get_topic(aid, iid)))
+            return set()
+        return set(self.driver.topics.get(get_topic(aid, iid)) or ())
+
+    def _names(self, connections: set[HAPConnectionHandle]) -> str:
+        """Name controllers for the timeline, without their addresses."""
+        names = {
+            self.timeline.controller(connection.client_addr[0])
+            for connection in connections
+            if connection.client_addr
+        }
+        return ", ".join(sorted(names)) or "nobody"
 
     async def _redeliver_ring(self) -> None:
         """Send the Ring again as soon as a controller subscribes to it."""
@@ -498,8 +515,9 @@ class IntercomDoorbell(Camera):
         deadline = loop.time() + RING_REDELIVER_S
         while loop.time() < deadline:
             await asyncio.sleep(RING_REDELIVER_STEP)
-            if self._bell_listeners():
+            if listeners := self._bell_listeners():
                 self._bell.set_value(0)
+                self.timeline.add(f"Ring sent late to: {self._names(listeners)}")
                 self.status.rings_redelivered += 1
                 _LOGGER.info("Ring delivered late to a Home hub")
                 self.hooks.note("Ring delivered late to a Home hub")
@@ -533,8 +551,10 @@ class IntercomDoorbell(Camera):
             self.status.motion_sources.discard(source)
             if (timer := self._motion_timers.pop(source, None)) is not None:
                 timer.cancel()
-        if bool(self.status.motion_sources) is not before:
-            self.set_motion_detected(bool(self.status.motion_sources))
+        after = bool(self.status.motion_sources)
+        if after is not before:
+            self.timeline.add(f"Motion on ({source})" if after else "Motion off")
+            self.set_motion_detected(after)
 
     def set_door_locked(
         self,
@@ -654,6 +674,9 @@ class IntercomDoorbell(Camera):
         """Remember when a hub or iPhone last connected (diagnostics)."""
         self.status.last_controller_at = time.time()
         self.status.last_controller_address = client_addr[0] if client_addr else None
+        if client_addr:
+            name = self.timeline.controller(client_addr[0])
+            self.timeline.add(f"Connected: {name}")
         if self.hooks.on_controller is not None and client_addr:
             self.hooks.on_controller(client_addr[0])
 
@@ -767,16 +790,22 @@ class IntercomDoorbell(Camera):
             len(self.status.snapshot_sizes) < SNAPSHOT_SIZES
         ):
             self.status.snapshot_sizes[size] += 1
+        asked = self.driver.loop.time()
+        self.timeline.add(f"Picture {size} asked for")
         try:
             image, stale = await self._pictures.preview(
                 width, height, tile=image_size.get("reason") != REASON_EVENT
             )
         except PictureError as err:
             self.status.snapshots_failed += 1
+            self.timeline.add(f"Picture {size} failed")
             _LOGGER.warning("No picture for the Home app: %s", err)
             self.hooks.note(f"No picture for the Home app: {err}")
             raise
         self.status.snapshots_stale += stale
+        took = self.driver.loop.time() - asked
+        kind = ", an older one" if stale else ""
+        self.timeline.add(f"Picture {size} ready after {took:.1f} s{kind}")
         return image
 
     # --------------------------------------------------------------- stop ---
